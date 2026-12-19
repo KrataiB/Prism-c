@@ -1,2 +1,19 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Normalize text files to LF; the Zig sources, fixtures and spec are text.
+* text=auto eol=lf
+
+*.zig    text diff=zig
+*.zon    text
+*.md     text
+*.py     text
+build.zig text
+
+# Binary test vectors stay binary.
+*.bin    binary
+*.raw    binary
+*.pcap   binary
+
+# Prebuilt artifacts are never tracked.
+*.o      binary
+*.a      binary
+*.dylib  binary
+*.so     binary

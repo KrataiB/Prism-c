@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / ${{ matrix.optimize }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            optimize: Debug
+          - os: ubuntu-24.04
+            optimize: ReleaseSafe
+          - os: macos-15
+            optimize: Debug
+          - os: macos-15
+            optimize: ReleaseSafe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build
+        run: zig build -Doptimize=${{ matrix.optimize }}
+
+      - name: Test
+        run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
+
+      - name: Integration test (real loopback UDP)
+        run: zig build test-integration -Doptimize=${{ matrix.optimize }} --summary all
+
+  interop:
+    name: noise interop
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install Python cryptography
+        run: |
+          python3 -m pip install --break-system-packages 'cryptography'
+
+      - name: Cross-check the Noise handshake against an independent implementation
+        run: |
+          zig build
+          python3 tests/interop/verify_noise_interop.py ./zig-out/bin/noise_vector tests/fixtures/noise.json
+
+  format:
+    name: format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Check formatting
+        run: zig fmt --check src tests apps benchmarks build.zig

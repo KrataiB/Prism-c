@@ -1,0 +1,38 @@
+# Zig build output
+zig-out/
+.zig-cache/
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# Compiled objects and binaries that escape the build dir
+*.o
+*.a
+*.dylib
+*.so
+*.dSYM/
+
+# Coverage and profiler output
+*.profraw
+*.profdata
+coverage/
+
+# Python tooling used by the interop check
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local secrets and pairing material: never commit keys or pairing records
+*.key
+*.pem
+prism-pairing*
+.env
+.env.*
+
+# Caches
+.cache/

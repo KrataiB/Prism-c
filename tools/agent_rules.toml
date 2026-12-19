@@ -1,0 +1,8 @@
+version = 1
+policy = "rules/project.md"
+entrypoint = "AGENTS.md"
+
+[[adapters]]
+path = "CLAUDE.md"
+format = "imports"
+imports = ["AGENTS.md", "rules/project.md"]
