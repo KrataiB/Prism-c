@@ -1,6 +1,6 @@
 # Prism Protocol Specification
 
-**Low-Latency 4:2:2 Video Transport over LAN / Wireless LAN**
+**Low-Latency Video Transport over LAN / Wireless LAN**
 
 Version 1.0-draft · Draft Technical Specification · 2026-12-19
 
@@ -8,7 +8,7 @@ Status: This document specifies the Prism wire protocol. It is a draft technical
 
 ## Abstract
 
-Prism is a layered datagram protocol for transporting low-latency 8-bit 4:2:2 1080p60 video over LAN and wireless LAN. A picture is split into nine independently coded strips (P1). The media plane (P2.1) repairs packet loss strip-locally with XOR parity, protects every datagram with AEAD, and bounds replay with a sliding window and rotating key epochs. The session plane (P3) authenticates peers with a Noise IK handshake, negotiates session parameters and derives the media keys. This document specifies the wire formats, procedures, error handling, security properties and parameter registries of P1, P2.1 and P3. Measurements, models and design rationale are given in informative annexes.
+Prism is a layered datagram protocol for transporting low-latency 1080p60 video over LAN and wireless LAN. The native lossless T4 profile supports 8-bit planar 4:2:2 and opt-in 8-bit 4:2:0 NV12. A picture is split into nine independently coded strips (P1). The media plane (P2.1) repairs packet loss strip-locally with XOR parity, protects every datagram with AEAD, and bounds replay with a sliding window and rotating key epochs. The session plane (P3) authenticates peers with a Noise IK handshake, negotiates session parameters and derives the media keys. This document specifies the wire formats, procedures, error handling, security properties and parameter registries of P1, P2.1 and P3. Measurements, models and design rationale are given in informative annexes.
 
 ## 1. Introduction
 
@@ -21,7 +21,7 @@ Professional video production needs to move uncompressed-quality 4:2:2 video bet
 This document specifies:
 
 - P1: the strip wire format, strip-local XOR repair and receiver reassembly rules;
-- codec profiles and strip geometry for 1080p 4:2:2;
+- codec profiles and strip geometry for 1080p 4:2:2 and T4 4:2:0;
 - P2.1: the media plane, including framing, headers, feedback, audio, path MTU handling, AEAD, anti-replay and key epochs, receiver state and sender architecture;
 - P3: the session plane, including identity and pairing, the Noise IK handshake, framing, cookie exchange, parameter negotiation, key derivation, the control plane and session lifecycle;
 - sender and receiver procedures, error handling, conformance classes, security considerations and parameter registries.
@@ -228,7 +228,7 @@ A session negotiates one active codec_profile, a 4-bit field in every P2.1 heade
 | 0x0 | RAW | negotiated | Raw/test; intra only |
 | 0x1 | AVC_422 | 8-bit 4:2:2 | Nine independent AVC contexts; 0 B-frames; staggered IDR with K = 8 plus targeted IDR; default lossy profile |
 | 0x2 | HEVC_422 | 10-bit 4:2:2 (`p210le`) | Independent slices/strips, or one full frame if the hardware API buffers whole frames; 0 B-frames |
-| 0x3 | T4 | 8-bit lossless | All-intra vertical runs over T3; default native lossless profile |
+| 0x3 | T4 | 8-bit `yuv422p` or `nv12` | All-intra vertical runs over T3 |
 | 0x4 | L3 | lossless | All-intra radix-10 packing |
 | 0x5 | L2 | lossless | All-intra split-block packing |
 
@@ -238,14 +238,14 @@ A sender MUST include SPS and PPS inline in every AVC IDR strip so that any stri
 
 Nine strips at 1920×1080, as row boundaries (ten values, first 0, last 1080):
 
-- AVC, L2, L3: 0, 16, 144, 288, 416, 544, 688, 816, 944, 1080.
-- T3, T4: 0, 16, 165, 313, 462, 610, 759, 907, 1056, 1080.
+- Standard (`0`), including T4 NV12: 0, 16, 144, 288, 416, 544, 688, 816, 944, 1080.
+- T3/T4 (`1`), including T4 planar 4:2:2: 0, 16, 165, 313, 462, 610, 759, 907, 1056, 1080.
 
-The T3/T4 table keeps the first 16 rows and a 24-row tail, redistributing the middle rows. Implementations MUST interpret the boundaries as applying to all planes: planar 4:2:2 has full vertical chroma resolution, so Y, U and V use the same row boundaries.
+The T3/T4 table keeps the first 16 rows and a 24-row tail, redistributing the middle rows. The table gives luma row boundaries. In planar 4:2:2, U and V have full vertical resolution and MUST use the same boundaries as Y. In NV12, each Standard-geometry strip with luma rows `[start, end)` MUST use `[start / 2, end / 2)` for the interleaved chroma plane.
 
-### 6.3 4:2:2 chroma and line alignment
+### 6.3 Chroma and line alignment
 
-A 1080p picture has 1920 luma columns and 960 chroma columns per plane. Row boundaries MUST fall on even rows so that chroma rows pair correctly. Profiles that carry 10-bit data (`p210le`) MUST be negotiated explicitly; a receiver that only supports 8-bit planar 4:2:2 MUST reject a `p210le` negotiation.
+A 1080p picture has 1920 luma columns and 960 chroma columns per component. NV12 strip boundaries MUST fall on even luma rows. Its UV plane has 540 rows of 960 ordered U,V pairs and follows the Y plane in a tightly packed buffer. Profiles that carry 10-bit data (`p210le`) MUST be negotiated explicitly. A receiver configured for 8-bit planar 4:2:2 MUST reject a `p210le` negotiation.
 
 ### 6.4 Staggered periodic refresh
 
@@ -291,7 +291,9 @@ Radix-10 encoding of N samples with base: let m = N/8. Lane i stores `sum((sampl
 
 **T3.** T3 uses the L3 block format with the short final strip geometry of 6.2. Its header is `T3` plus the strip ID, so T3 and L3 reject each other's streams even for strip zero. The maximum encoded strip bound is 581,103 bytes.
 
-**T4.** T4 keeps the T3 row boundaries and block syntax and adds vertical decimal runs. A top-level tag 3 followed by a one-byte count k encodes 2..30 consecutive decimal blocks within one row (at most 15 in chroma). Each block reuses the decimal tag from its own column on the preceding row and carries only its 27-byte digit payload; columns may have different bases. A run costs 2 + 27k bytes instead of 28k, so two matches break even. No run crosses a row, plane or strip. A split or other nondecimal block clears column eligibility. A decoder MUST reject references without a prior decimal tag, invalid counts, truncated data, invalid lanes and trailing bytes.
+**T4.** T4 keeps the T3 block syntax and adds vertical decimal runs. A top-level tag 3 followed by a one-byte count k encodes 2..30 consecutive decimal blocks within one row (at most 15 in chroma). Each block reuses the decimal tag from its own column on the preceding row and carries only its 27-byte digit payload. Columns may have different bases. A run costs 2 + 27k bytes instead of 28k, so two matches break even. No run crosses a row, plane or strip. A split or other nondecimal block clears column eligibility. A decoder MUST reject references without a prior decimal tag, invalid counts, truncated data, invalid lanes and trailing bytes.
+
+Both T4 layouts start each strip with `T4` followed by the strip ID, then code Y, U and V in that order. Use the negotiated tuple to determine each plane's height. For NV12 the encoder MUST separate the U,V pairs without changing sample values, and the decoder MUST interleave the reconstructed chroma as U,V pairs. A Standard strip of height $h$ contains $30h + 2 \times 15 \times (h/2)$ blocks. At 65 bytes per literal and three header bytes, the tallest strip (144 luma rows) requires at most 421,203 bytes. The planar T3/T4 table has a worst-case bound of 581,103 bytes. Both T4 formats use the P2.1 PTS, fragmentation, FEC and feedback rules.
 
 ## 7. P2.1 Media Plane
 
@@ -351,9 +353,9 @@ DATA and PARITY datagrams use a 24-byte header followed by the payload and, if A
 | 4–7 | session_id | MUST be the negotiated ID | MUST reject mismatch with P2_ERR_SESSION |
 | 8–11 | frame_id | Monotonic 32-bit picture index; wraps modulo 2³² (~2.2 years at 60 Hz) | Compared with frame_diff (3.4) |
 | 12–15 | pts_90khz | 90 kHz ticks (1,500 per frame at 60 Hz); MUST be identical across a frame | Informational; MUST NOT drive recovery |
-| 16–17 | strip_id | 5 bits, 0..31 | MUST be below the negotiated strip count |
-| 17–19 | frag_idx | 11 bits; DATA 0..N−1 with N = ceil(S/W) ≤ 2046; PARITY MUST equal N | Bounds-checked |
-| 19–20 | mtu_width | 256..8932; MUST be constant within a strip | MUST match the negotiated value |
+| 16–17 | strip_id | 5 bits, 0..31; packed with frag_idx as BE16 `(strip_id << 11) | frag_idx` | MUST be below the negotiated strip count |
+| 16–17 | frag_idx | 11 bits; DATA 0..N−1 with N = ceil(S/W) ≤ 2046; PARITY MUST equal N | Bounds-checked |
+| 18–19 | mtu_width | 256..8932; MUST be constant within a strip | MUST match the negotiated value |
 | 20–23 | strip_size | Exact coded length, 1 ≤ S ≤ 2046·W; MUST be identical in all datagrams of the strip | MUST be consistent across the strip |
 | 24.. | payload | DATA len = min(W, S − frag_idx·W); PARITY len = min(W, S) | Exact datagram length MUST equal 24 + len + (AUTH ? 16 : 0) |
 
@@ -390,13 +392,13 @@ The P2.1 header plus AEAD tag is 40 bytes.
 
 | Path | L3/L4 overhead | Total per packet | mtu_width W | Max strip |
 | :--- | :--- | :--- | ---: | ---: |
-| RFC 9000 minimum 1200 B | 48 B (IPv6) | 88 B | 1112 | 2.28 MB |
+| QUIC 1200 B UDP payload | 48 B (IPv6) | 1248 B | 1160 | 2.37 MB |
 | Dual-stack 1500 B (default) | 28 B (IPv4) / 48 B (IPv6) | 68 / 88 B | 1390 | 2.84 MB |
 | IPv4 1500 max | 68 B | 1500 B | 1432 | 2.93 MB |
 | Mini-jumbo candidate | 68 B (+38 B L1/L2) | 3652 B | 3584 | 7.33 MB |
 | 9000 B jumbo | 68 / 88 B | 8968 / 8988 B | 8900 (8932 IPv4) | 18.21 MB |
 
-The overhead figures count IP and UDP headers plus the P2.1 header and tag. A sender MUST set the IPv4 Don't-Fragment bit or the IPv6 Don't-Fragment option to prevent silent IP fragmentation, and SHOULD perform DPLPMTUD [RFC8899] during HELLO when the path MTU is unknown.
+The overhead figures count IP and UDP headers plus the P2.1 header and tag. A sender MUST set the IPv4 Don't-Fragment bit and MUST NOT emit an IPv6 Fragment header, so that oversized datagrams fail or are dropped instead of being silently fragmented, and SHOULD perform DPLPMTUD [RFC8899] when the path MTU is unknown (8.9 MTU_PROBE).
 
 ### 7.6 Cryptographic profile
 
@@ -517,7 +519,7 @@ where e is the first 32 bytes of the client's Noise message, src_ip is 4 or 16 b
 
 The initiator retransmits HELLO_INIT with the cookie and COOKIE_PRESENT set, with the Noise message unchanged. The responder MUST verify the cookie statelessly before any DH; an invalid cookie gets a fresh HELLO_RETRY and counts as one failure. HELLO_RETRY (24 bytes) is smaller than HELLO_INIT (at least 120 bytes), so there is no amplification. Even with cookies, a responder MUST rate-limit handshake processing per source address (for example a token bucket of 10 handshakes per second per address and 1,000 per second in total).
 
-The initiator retransmits the identical bytes after 250 ms, doubling to 500, 1000 and 2000 ms, for 14 attempts. A retransmission MUST NOT advance handshake state.
+The initiator retransmits the identical bytes after 250 ms, doubling to 500, 1000 and 2000 ms, repeating while the INITIATING state's 8 s budget (8.10) allows. A retransmission MUST NOT advance handshake state.
 
 A responder MAY cache handshake state keyed by (source address, source port, first 32 bytes of the client ephemeral). A duplicate HELLO_INIT MUST receive the cached HELLO_RESP without repeating the DH work; a new ephemeral from the same address replaces the cached state. Cached state MUST be discarded after 10 seconds, and the cache MUST be bounded per source (for example 4 entries) and overall (for example 256).
 
@@ -530,15 +532,17 @@ The negotiation payload is a TLV sequence `type (u8) | length (u8) | value`. A r
 | 0x01 | VERSION | 2 | u16 = 0x0300 |
 | 0x02 | ROLE | 1 | 0 source, 1 sink, 2 bidirectional |
 | 0x03 | CODEC_PROFILES | 2 | bitmask of P2.1 profile IDs |
-| 0x04 | VIDEO_FORMAT | 9 | u16 width, u16 height, u16 fps_num, u16 fps_den, u8 pixfmt (0 yuv422p, 1 p210le) |
-| 0x05 | STRIPS | 2 | u8 strip_count, u8 geometry_id |
+| 0x04 | VIDEO_FORMAT | 9 | u16 width, u16 height, u16 fps_num, u16 fps_den, u8 pixfmt (0 yuv422p, 1 p210le, 2 nv12, 3 p010le) |
+| 0x05 | STRIPS | 2 | u8 strip_count, u8 geometry_id (0 Standard, 1 T3/T4) |
 | 0x06 | MTU_WIDTH | 2 | u16, 256..8932 |
 | 0x07 | PACING | 4 | u16 opening Mb/s, u16 steady Mb/s |
 | 0x08 | FLAGS | 1 | bit 0 REQUIRE_AUTH, bit 1 ENCRYPT, bit 2 PSK_USED, bit 3 AUDIO |
-| 0x09 | CAPABILITIES | 4 | bit 0 feedback-ext, bit 1 audio, bit 2 jumbo, bit 3 cookie-supported |
+| 0x09 | CAPABILITIES | 4 | bit 0 feedback-ext, bit 1 audio, bit 2 jumbo, bit 3 cookie-supported, bit 4 burst-fec |
 | 0xFF | PADDING | n | zero bytes, ignored |
 
 Negotiation rules: the session uses the intersection of the CODEC_PROFILES bitmasks; if the intersection is empty the responder MUST abort. VIDEO_FORMAT and STRIPS in the response MUST equal the request or the initiator aborts. MTU_WIDTH is the minimum of both offers. PACING is the responder's choice clamped to the initiator's maximum. REQUIRE_AUTH is the logical OR of both offers.
+
+For T4 (`0x3`, profile mask bit 3) with NV12 (`2`), the agreed tuple MUST specify 1920×1080, nine strips and Standard geometry (`0`). The responder MUST exclude T4 from the intersection when an NV12 offer selects a different size or strip geometry. T4 planar 4:2:2 uses `yuv422p` (`0`), nine strips, and T3/T4 geometry (`1`). Fixed-format peers configured for different T4 layouts MUST fail negotiation before media starts.
 
 ### 8.8 Key derivation into P2
 
@@ -559,7 +563,8 @@ CONTROL (0x6) datagrams use the 24-byte header with AUTH set, strip_id = 0, frag
 | Type | Name | Body |
 | ---: | :--- | :--- |
 | 0x1 | KEEPALIVE | Empty. A sender MUST send it every 1 s when idle; a peer expires a session after 5 s of silence. HELLO_CONFIRM is a KEEPALIVE. |
-| 0x2 | MTU_PROBE | u16 probe_width, padded with PADDING; used for DPLPMTUD during HELLO. |
+| 0x2 | MTU_PROBE | u16 probe_width, u16 probe_id, padded with PADDING; used for DPLPMTUD (8.9). A legacy probe carrying only probe_width is answered with probe_id 0. |
+| 0x9 | MTU_PROBE_ACK | u16 probe_id, u16 probed_width; echoes the MTU_PROBE it answers (extension, capability MTU_PROBE_ACK). Only a matching ack confirms a width; KEEPALIVE never confirms a probe. |
 | 0x3 | EPOCH_ADVANCE | u8 next_epoch; the peer MUST accept it within the grace window. |
 | 0x4 | REKEY_REQUEST | u8 reason; the peer SHOULD rehandshake within 1 s. |
 | 0x5 | CLOSE | u8 reason; the receiver MUST stop media, zeroize keys and send CLOSE back once. |
@@ -652,6 +657,7 @@ P3 (8.10) is the only state machine with normative states. The P2.1 receiver has
 | P3_ERR_COOKIE | −24 | Cookie missing or invalid | Responder; answer HELLO_RETRY |
 | P3_ERR_TIMEOUT | −25 | Handshake timeout | State machine; back off 1–30 s, retry |
 | P3_ERR_RATE | −26 | Rate limit exceeded | Responder; drop silently |
+| ERR_MESSAGE_TOO_LARGE | −107 | Datagram exceeds the path MTU with fragmentation prevented (EMSGSIZE) | Platform send adapter (7.5); caller shrinks width or runs MTU discovery |
 
 P1 has no error codes on the wire; its receiver returns strip complete / wait / bad as described in 5.4.
 
@@ -682,7 +688,7 @@ A receiver has exactly three outcomes for a bad datagram, used consistently: **d
 | 0x0 RAW | raw | negotiated | Test |
 | 0x1 AVC_422 | H.264 8-bit 4:2:2 | nine strips, 6.2 | Default lossy |
 | 0x2 HEVC_422 | HEVC 10-bit 4:2:2 | nine strips or one frame | Hardware path |
-| 0x3 T4 | native lossless | T3/T4 rows | Experimental lossless |
+| 0x3 T4 | native lossless 8-bit 4:2:2 or 4:2:0 | T3/T4 rows for `yuv422p`, Standard rows for `nv12` | Experimental lossless |
 | 0x4 L3 | native lossless | nine strips | Experimental lossless |
 | 0x5 L2 | native lossless | nine strips | Experimental lossless |
 
@@ -693,6 +699,26 @@ The P3 handshake has reproducible fixed-seed vectors: for fixed static and ephem
 ### 11.4 Conformance suite
 
 An implementation is conformant when it passes: official Noise test vectors for the negotiated suite (including prologue cases); interop against an independent Noise implementation; the negative cases (tampered response tag, wrong static key, wrong pair binding, replayed HELLO_INIT after cache expiry, oversized handshake datagram, unknown TLV skipped, duplicate TLV rejected, session ID zero mapped to one); cookie acceptance and rejection; rekey; key separation; zeroization checks; and fixed-seed vectors. Annexes E and F report current coverage.
+
+### 11.5 Reference recording format (PXV v1)
+
+A PXV file starts with a 32-byte header. All multibyte fields are unsigned and big-endian.
+
+| Byte offset | Size | Field |
+| ---: | ---: | :--- |
+| 0 | 4 | Magic `PXV1` |
+| 4 | 2 | Version `1` |
+| 6 | 1 | Pixel format, `0` (`yuv422p`) or `2` (`nv12`) |
+| 7 | 1 | Flags, zero |
+| 8 | 2 | Width |
+| 10 | 2 | Height |
+| 12 | 2 | Nominal frame-rate numerator |
+| 14 | 2 | Nominal frame-rate denominator |
+| 16 | 4 | Frame count |
+| 20 | 4 | Bytes per frame, excluding PTS |
+| 24 | 8 | Reserved zeros |
+
+Dimensions MUST be positive and even. The frame-rate numerator and denominator MUST be positive. Each record contains the frame's original 32-bit 90 kHz PTS followed by its tightly packed samples. For `yuv422p`, the payload is `Y || U || V` of size `width × height × 2`. For `nv12`, it is `Y || UV` of size `width × height × 3/2`, with U before V in each chroma pair. A reader MUST reject unknown formats and any disagreement between the geometry, frame count and file length.
 
 ## 12. Security Considerations
 
@@ -742,7 +768,7 @@ A receiver MUST NOT overrun its allocated memory, MUST NOT accept a forged frame
 | ---: | :--- | :--- |
 | 0x1 | DATA | Defined |
 | 0x2 | PARITY | Defined |
-| 0x3 | BURST_PARITY | Reserved |
+| 0x3 | BURST_PARITY | Defined (extension; requires the burst-fec capability) |
 | 0x4 | FEEDBACK | Defined |
 | 0x5 | HELLO | Defined (P3 handshake) |
 | 0x6 | CONTROL | Defined |
@@ -768,7 +794,7 @@ Bit 0 IDR, bit 1 AUTH, bit 2 ENCRYPTED (requires AUTH), bit 3 LAST_STRIP.
 
 ### 13.6 Control types
 
-0x1 KEEPALIVE, 0x2 MTU_PROBE, 0x3 EPOCH_ADVANCE, 0x4 REKEY_REQUEST, 0x5 CLOSE, 0x6 STATS; 0x7–0xFF unassigned.
+0x1 KEEPALIVE, 0x2 MTU_PROBE, 0x3 EPOCH_ADVANCE, 0x4 REKEY_REQUEST, 0x5 CLOSE, 0x6 STATS, 0x7 METADATA (extension), 0x8 TALLY (extension), 0x9 MTU_PROBE_ACK (extension); 0xA–0xFF unassigned.
 
 ### 13.7 Negotiation TLV types
 
@@ -803,7 +829,7 @@ As Section 2.
 
 ## Annex A (Informative): Measurement Basis
 
-All numbers in the annexes come from runs on the following basis unless a table says otherwise: Apple M6, arm64, macOS 27.3, Apple clang 21, FFmpeg 9.1, x264 0.165.3222, 1920×1080 8-bit 4:2:2. Test content: Xiph/NTIA sequences (Aspen, Controlled Burn, Rush Field Cuts) and three synthetic 32-picture clips (moving chart, chart with grain, fractal zoom), generated with FFmpeg. Source material was 29.97 Hz and is treated as 60 Hz payload; no sustained-60-fps run is claimed.
+All numbers in the annexes come from runs on the following basis unless a table says otherwise: Apple M6, arm64, macOS 27.3, Apple clang 21, FFmpeg 9.1, x264 0.165.3222, 1920×1080 8-bit 4:2:2. Test content: Xiph/NTIA sequences (Aspen, Controlled Burn, Rush Field Cuts) and three synthetic 32-picture clips (moving chart, chart with grain, fractal zoom), generated with FFmpeg. The source material was 29.97 Hz, treated as 60 Hz payload for these clip experiments. The [compatibility table](docs/interop-compatibility.md) records the separate sustained 1080p60 T4 loopback runs.
 
 Methods:
 

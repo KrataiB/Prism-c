@@ -1,0 +1,23 @@
+[package]
+name = "prism-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "High-level pure-Rust SDK for streaming low-latency 4:2:2 video over Prism"
+
+[lib]
+name = "prism_sdk"
+
+[features]
+default = []
+jpegxs = ["dep:oxideav-jpegxs"]
+
+[dependencies]
+prism.workspace = true
+prism-platform.workspace = true
+zeroize.workspace = true
+oxideav-jpegxs = { workspace = true, optional = true }
+
+[lints]
+workspace = true

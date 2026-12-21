@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "benchmarks/*", "tools/*", "fuzz"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.dependencies]
+prism = { path = "crates/prism" }
+prism-core = { path = "crates/prism-core" }
+prism-crypto = { path = "crates/prism-crypto" }
+prism-media = { path = "crates/prism-media" }
+prism-session = { path = "crates/prism-session" }
+prism-platform = { path = "crates/prism-platform" }
+prism-sdk = { path = "crates/prism-sdk" }
+prism-hw = { path = "crates/prism-hw" }
+
+aes-gcm = "0.11"
+chacha20poly1305 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+subtle = "2"
+zeroize = "1.9"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+getrandom = "0.4"
+libc = "0.2"
+socket2 = "0.6"
+oxideav-jpegxs = { version = "0.0.10", default-features = false }
+axum = "0.8"
+axum-server = "0.9"
+base64 = "0.22"
+eframe = "0.38"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1"
+tokio = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Inherent to the ported wire/codec code: numeric fields are bounded bit
+# patterns, casts are guarded by explicit range checks, and short math names
+# mirror the specification notation.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+many_single_char_names = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"

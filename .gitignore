@@ -1,38 +1,24 @@
-# Zig build output
-zig-out/
-.zig-cache/
-
-# Editor / OS noise
+/target
 .DS_Store
-*.swp
-*~
-.idea/
-.vscode/
-
-# Compiled objects and binaries that escape the build dir
-*.o
-*.a
-*.dylib
-*.so
-*.dSYM/
-
-# Coverage and profiler output
+**/*.rs.bk
 *.profraw
-*.profdata
-coverage/
+perf.data*
 
-# Python tooling used by the interop check
-__pycache__/
-*.py[cod]
-.venv/
-venv/
+# Local plans, notes, and agent scratch directories
+plans/
+PLAN.md
+TODO.md
+NOTES.md
+*.plan.md
+.rust-review-results/
+.claude/
+.gemini/
+visual-test-out/
+/prism-phone-session/
 
-# Local secrets and pairing material: never commit keys or pairing records
-*.key
-*.pem
-prism-pairing*
-.env
-.env.*
-
-# Caches
-.cache/
+# Non-published documentation
+docs/decisions/
+docs/migration.md
+docs/performance.md
+docs/conformance.md
+docs/compatibility.md

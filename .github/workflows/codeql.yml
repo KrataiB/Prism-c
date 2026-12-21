@@ -12,25 +12,31 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze actions
+    name: Analyze ${{ matrix.language }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: rust
+            build-mode: none
     permissions:
       security-events: write
       packages: read
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # CodeQL has no Zig extractor; the GitHub Actions workflows remain
-      # scannable, and the Zig sources are covered by tests and the Noise
-      # interoperability check instead.
-      - uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
-          languages: actions
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
           queries: security-and-quality
 
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
-          category: '/language:actions'
+          category: '/language:${{ matrix.language }}'

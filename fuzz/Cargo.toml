@@ -1,0 +1,57 @@
+[package]
+name = "prism-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "libFuzzer harnesses for the Prism protocol parsers (run as plain bins)"
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", optional = true }
+prism-core = { workspace = true, optional = true }
+prism-hw = { workspace = true, optional = true }
+prism-media = { workspace = true, optional = true }
+prism-session = { workspace = true, optional = true }
+
+[features]
+# Never enabled by workspace commands: `cargo test --all-targets` compiles the
+# harness bins as tests, and the libFuzzer main would run forever there. The
+# harness sources are empty without it; `cargo run -p prism-fuzz --bin ...
+# --features harness` (or plain `cargo build`) runs them for real.
+default = []
+harness = ["dep:libfuzzer-sys", "dep:prism-core", "dep:prism-hw", "dep:prism-media", "dep:prism-session"]
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fuzz_p1_header"
+path = "fuzz_targets/fuzz_p1_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_p2_header"
+path = "fuzz_targets/fuzz_p2_header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_lossless_decode"
+path = "fuzz_targets/fuzz_lossless_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_tlv_negotiation"
+path = "fuzz_targets/fuzz_tlv_negotiation.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_annexb_split"
+path = "fuzz_targets/fuzz_annexb_split.rs"
+test = false
+doc = false
+

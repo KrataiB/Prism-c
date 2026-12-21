@@ -1,0 +1,25 @@
+[package]
+name = "prism"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Prism protocol reference implementation: public facade"
+
+[lib]
+name = "prism"
+
+[features]
+test-util = ["prism-media/test-util", "prism-session/test-util"]
+
+[dependencies]
+prism-core.workspace = true
+prism-crypto.workspace = true
+prism-media.workspace = true
+prism-session.workspace = true
+
+[dev-dependencies]
+prism-platform.workspace = true
+
+[lints]
+workspace = true

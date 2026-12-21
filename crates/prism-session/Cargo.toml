@@ -1,0 +1,25 @@
+[package]
+name = "prism-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Prism P3 session layer: Noise handshake, identity, pairing, negotiation, admission and control"
+
+[features]
+test-util = ["prism-media/test-util"]
+
+[dependencies]
+prism-core.workspace = true
+prism-crypto.workspace = true
+prism-media.workspace = true
+zeroize.workspace = true
+
+# The unit tests in this crate call the `test-util` helpers of prism-media
+# (for example `current_key_for_test`); enabling the feature only for tests
+# keeps it out of downstream builds while letting per-crate test runs work.
+[dev-dependencies]
+prism-media = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

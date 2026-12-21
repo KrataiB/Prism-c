@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  ZIG_VERSION: 0.17.1
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   source:
@@ -18,20 +18,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
 
       - name: Verify the tag builds and passes tests
         run: |
-          zig build
-          zig build test --summary all
-          zig build test-integration --summary all
+          cargo build --workspace --all-targets
+          cargo test --workspace --all-targets
 
       - name: Create source archive
         run: |
@@ -41,7 +40,7 @@ jobs:
 
       - name: Attach to GitHub release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             prism-c-*.tar.gz

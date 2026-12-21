@@ -1,78 +1,80 @@
 # Contributing to Prism
 
-Prism is a Zig reference implementation of the Prism protocol specified in
+Prism is a Rust reference implementation of the Prism protocol specified in
 [`prism-specification.md`](prism-specification.md). Protocol behavior changes
 must cite the relevant spec clause.
 
 ## Development setup
 
-Requirements: Zig 0.17.1 or later, and Python 3 with `cryptography` for the
-Noise interoperability check.
+Requirements: Rust 1.100.1 or later (`rust-toolchain.toml` pins it), and Python
+3 with `cryptography` (locked in `tools/requirements-dev.txt`) for the Noise
+interoperability check.
 
 ```sh
-zig build              # library, POSIX adapter, demo CLI, benchmark, vector helper
-zig build test         # all unit suites (one per layer, in-file test blocks)
-zig build test-integration   # real loopback UDP end-to-end test
-zig demo -- loopback --frames 4
-zig bench
+cargo build --workspace --all-targets   # library, adapters, demo, benchmark, vector helper
+cargo test --workspace --all-targets    # all unit and integration suites
+cargo run -p prism-cli -- selftest --frames 4
+cargo run --release -p prism-bench
 ```
 
-The Noise interop check compares the Zig handshake against an independent
+The Noise interop check compares the Rust handshake against an independent
 Python implementation through the unchanged fixture:
 
 ```sh
-zig build
-python3 tests/interop/verify_noise_interop.py zig-out/bin/noise_vector tests/fixtures/noise.json
+cargo build -p noise-vector
+python3 tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
 ```
 
 ## Code layout
 
 | Path | Contents |
 | :--- | :--- |
-| `src/prism.zig` | Public facade; the only library root |
-| `src/types.zig`, `src/protocol.zig`, `src/bytes.zig` | Shared values, wire registries, byte order |
-| `src/crypto.zig` | The only module importing `std.crypto` primitives |
-| `src/p1/`, `src/codec/`, `src/pacing/` | Framing, lossless codecs, token bucket |
-| `src/media/` | P2.1 wire, keys, receiver, sender, audio |
-| `src/session/` | P3 identity, pairing, Noise, negotiation, admission, control, lifecycle |
-| `src/platform/posix/` | UDP socket and key-file adapter (the only OS surface) |
-| `apps/prism_demo.zig` | Demo CLI |
-| `benchmarks/bench_prism.zig` | Micro-benchmarks |
-| `tests/` | Integration, interop and support programs plus fixtures |
-| `docs/specs/`, `docs/decisions/` | Design documents and ADRs |
+| `crates/prism/` | Public facade; re-exports the layer crates |
+| `crates/prism-core/` | Shared values, wire registries, byte order, error types |
+| `crates/prism-crypto/` | The only crate importing cryptographic primitives |
+| `crates/prism-media/` | `p1`, `codec`, `pacing` and `media` (P2.1) |
+| `crates/prism-session/` | P3 identity/pairing, Noise, negotiation, admission, control, lifecycle |
+| `crates/prism-platform/` | UDP socket, key-file, clock and random adapters (the only OS surface) |
+| `apps/prism-cli/` | Unified Prism CLI (`prism`) |
+| `benchmarks/prism-bench/` | Micro-benchmarks |
+| `tools/noise-vector/` | Noise vector helper consumed by the Python verifier |
+| `tests/` | Interop verifier, fixtures and their documentation |
+| `docs/api-contracts.md` | Public API contract |
 
-Layer direction is `types`/`protocol`/`bytes` → `crypto` → `p1`, `codec`,
-`pacing` → `media` → `session` → `platform/posix` → `apps`. Lower layers never
-import higher ones.
+Layer direction is `prism-core` -> `prism-crypto` -> `prism-media` ->
+`prism-session` -> `prism-platform`. Lower layers never import higher ones; a
+crate's `Cargo.toml` lists only workspace-pinned lower layers it uses.
 
 ## Style
 
-- `zig fmt` is the formatter; CI runs `zig fmt --check src tests apps benchmarks build.zig`.
-- Follow `rules/project.md`: English identifiers and comments, explicit error
-  unions from the shared `Status` registry, documented ownership and buffer
-  lifetimes, bounded packet handling.
+- `rustfmt` is the formatter; CI runs `cargo fmt --all --check`.
+- Clippy must pass with `-D warnings`; workspace lints live in the root
+  `Cargo.toml`.
+- Follow `rules/project.md`: English identifiers and comments, explicit errors
+  from the shared `Status` registry, documented ownership and buffer lifetimes,
+  bounded packet handling.
 - Validate at trust boundaries: lengths against the datagram size before any
   write, magic and bounds before any state mutation (spec 5.4, 7.2, 10.2).
-- Zeroize key material at the same lifetime points the design specifies; never
-  log keys or plaintext (spec 12.4).
+- Zeroize key material when its lifetime ends; never log keys or plaintext
+  (spec 12.4).
 
 ## Tests
 
-- New behavior gets a `test` block next to the code it covers. A bug fix
-  starts with the failing case.
+- New behavior gets a `#[cfg(test)] mod tests` block next to the code it covers.
+  A bug fix starts with the failing case.
 - Assert observable results with independent expected values (literal fixtures,
   the Python verifier), not private field layout.
 - Cryptographic changes must keep the Noise interop output byte-identical
   against the independent implementation.
-- Run `zig build test`, `zig build test-integration` and the interop check
-  before opening a pull request. A skipped or unexecuted suite is not passing
-  evidence; report it as such.
+- Run `cargo test --workspace --all-targets` and the interop check before
+  opening a pull request. A skipped or unexecuted suite is not passing evidence;
+  report it as such.
 
 ## Commit and PR conventions
 
 Conventional Commits, e.g. `fix(media): reject mismatched mtu_width before AEAD`.
-Keep commits focused; a PR should describe the spec clause it implements or
-the bug it fixes, and include test evidence.
+Keep commits focused; a PR should describe the spec clause it implements or the
+bug it fixes, and include test evidence.
 
 ## Security
 

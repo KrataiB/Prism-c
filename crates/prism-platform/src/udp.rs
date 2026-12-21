@@ -1,0 +1,481 @@
+//! UDP socket adapter: the only place in the workspace that touches sockets.
+//!
+//! Distinguishes timeouts, empty datagrams, truncated datagrams (`MSG_TRUNC`
+//! via `socket2::recv_from_vectored_with_flags` on every platform), successful
+//! payloads, and I/O errors, matching `docs/api-contracts.md`.
+
+use core::cell::Cell;
+use core::mem::MaybeUninit;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::time::Duration;
+
+use prism_core::Status;
+use prism_core::types::PeerAddr;
+
+/// Received-buffer size recommended by sections 7.8 and 8.11 (4 MB).
+pub const DEFAULT_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
+
+/// A socket address in protocol-neutral form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address(SocketAddr);
+
+impl From<SocketAddr> for Address {
+    fn from(addr: SocketAddr) -> Self {
+        Self(addr)
+    }
+}
+
+impl Address {
+    /// Parses `ip` as either an IPv4 or IPv6 literal.
+    ///
+    /// # Errors
+    /// [`Status::Invalid`] for a malformed address.
+    pub fn parse(ip: &str, port: u16) -> Result<Self, Status> {
+        let addr: IpAddr = ip.parse().map_err(|_| Status::Invalid)?;
+        Ok(Self(SocketAddr::new(addr, port)))
+    }
+
+    /// Parses `ip` as an IPv4 literal.
+    ///
+    /// # Errors
+    /// [`Status::Invalid`] for a malformed address.
+    pub fn parse_ipv4(ip: &str, port: u16) -> Result<Self, Status> {
+        let v4: Ipv4Addr = ip.parse().map_err(|_| Status::Invalid)?;
+        Ok(Self(SocketAddr::new(IpAddr::V4(v4), port)))
+    }
+
+    /// Parses `ip` as an IPv6 literal.
+    ///
+    /// # Errors
+    /// [`Status::Invalid`] for a malformed address.
+    pub fn parse_ipv6(ip: &str, port: u16) -> Result<Self, Status> {
+        let v6: Ipv6Addr = ip.parse().map_err(|_| Status::Invalid)?;
+        Ok(Self(SocketAddr::new(IpAddr::V6(v6), port)))
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.0.port()
+    }
+
+    #[must_use]
+    pub fn peer(&self) -> PeerAddr {
+        PeerAddr::from(self.0)
+    }
+}
+
+/// Distinct outcomes of receiving a UDP datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecvOutcome {
+    /// Timeout expired (or no datagram available on a zero-timeout poll).
+    Timeout,
+    /// A zero-byte datagram was received.
+    Empty { from: Address },
+    /// The datagram exceeded the caller's buffer. `full_len` equals the full
+    /// datagram length when reported by the OS (`MSG_TRUNC` on Linux) or the
+    /// buffer length when only truncation flag semantics are available (macOS/BSD).
+    Truncated { from: Address, full_len: usize },
+    /// A complete non-empty datagram was written into `buf[..len]`.
+    Datagram { len: usize, from: Address },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitMode {
+    Unset,
+    NonBlocking,
+    Blocking,
+    TimeoutMs(u32),
+}
+
+/// Sets the fragmentation-prevention option required by specification 7.5
+/// (IPv4 Don't-Fragment, no IPv6 Fragment header). socket2 0.6 exposes no
+/// typed helper for these options, so this calls `setsockopt` directly.
+///
+/// # Errors
+/// [`Status::Io`] when the OS refuses the option; `Socket::open` fails
+/// closed rather than silently allowing fragmentation.
+fn set_dont_fragment(socket: &UdpSocket, ipv6: bool) -> Result<(), Status> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        #[cfg(target_os = "linux")]
+        let (v4_level, v4_opt, v4_val) = (
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (v4_level, v4_opt, v4_val) = (libc::IPPROTO_IP, libc::IP_DONTFRAG, 1);
+        let (level, optname, value) = if ipv6 {
+            (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1)
+        } else {
+            (v4_level, v4_opt, v4_val)
+        };
+        // SAFETY: `fd` is borrowed from the live `socket`; `value` outlives
+        // the call and `setsockopt` only reads `len` bytes from it.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                optname,
+                core::ptr::from_ref(&value).cast::<core::ffi::c_void>(),
+                core::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(Status::Io);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock as Winsock;
+
+        // Windows has no IPv6 don't-fragment socket option; IPv6 paths rely
+        // on the sender-side width bound (routers never fragment IPv6).
+        if !ipv6 {
+            let raw = socket.as_raw_socket();
+            #[allow(unsafe_code)]
+            // SAFETY: `raw` is the live socket handle; the 4-byte value
+            // outlives the call.
+            let rc = unsafe {
+                Winsock::setsockopt(
+                    Winsock::SOCKET(raw as usize),
+                    Winsock::IPPROTO_IP.0,
+                    Winsock::IP_DONTFRAGMENT,
+                    Some(&1i32.to_ne_bytes()),
+                )
+            };
+            if rc != 0 {
+                return Err(Status::Io);
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (socket, ipv6);
+    Ok(())
+}
+
+/// Maps a send failure to a status, keeping message-too-large distinct
+/// (specification 7.5) from generic I/O failure.
+fn map_send_error(err: &std::io::Error) -> Status {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EMSGSIZE) {
+        return Status::MessageTooLarge;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0) {
+        return Status::MessageTooLarge;
+    }
+    Status::Io
+}
+
+fn send_datagram(
+    len: usize,
+    mut attempt: impl FnMut() -> std::io::Result<usize>,
+) -> Result<(), Status> {
+    let sent = attempt();
+    #[cfg(target_os = "macos")]
+    let sent = {
+        let mut sent = sent;
+        for micros in [100, 200, 400, 800] {
+            if !sent
+                .as_ref()
+                .is_err_and(|err| err.raw_os_error() == Some(libc::ENOBUFS))
+            {
+                break;
+            }
+            // Darwin can reject a UDP send briefly while its output queue drains.
+            std::thread::sleep(Duration::from_micros(micros));
+            sent = attempt();
+        }
+        sent
+    };
+    if sent.map_err(|err| map_send_error(&err))? != len {
+        return Err(Status::Io);
+    }
+    Ok(())
+}
+
+/// A bound UDP socket. Caches the last configured receive timeout and
+/// non-blocking mode to avoid redundant `setsockopt` calls per packet.
+pub struct Socket {
+    inner: UdpSocket,
+    wait_mode: Cell<WaitMode>,
+}
+
+impl Socket {
+    /// Binds an IPv4 or IPv6 datagram socket. `port` 0 picks an ephemeral
+    /// port; `bind_ip` `None` binds the wildcard address.
+    ///
+    /// # Errors
+    /// [`Status::Io`] when the address cannot be parsed or bound.
+    pub fn open(
+        bind_ip: Option<&str>,
+        port: u16,
+        ipv6: bool,
+        rcvbuf_bytes: usize,
+    ) -> Result<Self, Status> {
+        let socket = if ipv6 {
+            let ip = bind_ip.unwrap_or("::");
+            let v6: Ipv6Addr = ip.parse().map_err(|_| Status::Io)?;
+            UdpSocket::bind(SocketAddr::new(IpAddr::V6(v6), port))
+        } else {
+            let ip = bind_ip.unwrap_or("0.0.0.0");
+            let v4: Ipv4Addr = ip.parse().map_err(|_| Status::Io)?;
+            UdpSocket::bind(SocketAddr::new(IpAddr::V4(v4), port))
+        }
+        .map_err(|_| Status::Io)?;
+        set_dont_fragment(&socket, ipv6)?;
+        if rcvbuf_bytes > 0 {
+            let sock_ref = socket2::SockRef::from(&socket);
+            let _ = sock_ref.set_recv_buffer_size(rcvbuf_bytes);
+            let _ = sock_ref.set_send_buffer_size(rcvbuf_bytes);
+        }
+        Ok(Self {
+            inner: socket,
+            wait_mode: Cell::new(WaitMode::Unset),
+        })
+    }
+
+    /// The bound local port.
+    ///
+    /// # Errors
+    /// [`Status::Io`] when the address cannot be read.
+    pub fn local_port(&self) -> Result<u16, Status> {
+        self.inner
+            .local_addr()
+            .map(|a| a.port())
+            .map_err(|_| Status::Io)
+    }
+
+    /// Sends one datagram. macOS send-buffer exhaustion is retried briefly.
+    ///
+    /// # Errors
+    /// [`Status::MessageTooLarge`] when the OS refuses the datagram for
+    /// exceeding the path MTU with fragmentation prevented;
+    /// [`Status::Io`] on other OS failure or short send.
+    pub fn send(&self, dst: Address, buf: &[u8]) -> Result<(), Status> {
+        send_datagram(buf.len(), || self.inner.send_to(buf, dst.0))
+    }
+
+    fn configure_wait(&self, timeout_ms: Option<u32>) -> Result<(), Status> {
+        let desired = match timeout_ms {
+            Some(0) => WaitMode::NonBlocking,
+            Some(ms) => WaitMode::TimeoutMs(ms),
+            None => WaitMode::Blocking,
+        };
+        let current = self.wait_mode.get();
+        if current == desired {
+            return Ok(());
+        }
+        match desired {
+            WaitMode::NonBlocking => {
+                self.inner.set_nonblocking(true).map_err(|_| Status::Io)?;
+            }
+            WaitMode::Blocking => {
+                if current == WaitMode::NonBlocking {
+                    self.inner.set_nonblocking(false).map_err(|_| Status::Io)?;
+                }
+                self.inner.set_read_timeout(None).map_err(|_| Status::Io)?;
+            }
+            WaitMode::TimeoutMs(ms) => {
+                if current == WaitMode::NonBlocking {
+                    self.inner.set_nonblocking(false).map_err(|_| Status::Io)?;
+                }
+                self.inner
+                    .set_read_timeout(Some(Duration::from_millis(u64::from(ms))))
+                    .map_err(|_| Status::Io)?;
+            }
+            WaitMode::Unset => unreachable!(),
+        }
+        self.wait_mode.set(desired);
+        Ok(())
+    }
+
+    /// Receives one datagram into `buf`, distinguishing timeout, empty,
+    /// truncated, and complete payloads.
+    ///
+    /// `Some(0)` performs a non-blocking poll; `None` blocks indefinitely.
+    ///
+    /// # Errors
+    /// [`Status::Io`] on OS failure other than timeout/would-block.
+    pub fn receive_timeout(
+        &self,
+        buf: &mut [u8],
+        timeout_ms: Option<u32>,
+    ) -> Result<RecvOutcome, Status> {
+        self.configure_wait(timeout_ms)?;
+
+        let buf_len = buf.len();
+        // `std::net::UdpSocket::recv_from` cannot expose `msg_flags`
+        // (`MSG_TRUNC`), so every platform calls
+        // `socket2::recv_from_vectored_with_flags` directly into `buf`.
+        // SAFETY: `buf` is a valid, initialized, uniquely borrowed `&mut [u8]`.
+        // `recvmsg` only writes valid initialized bytes (never uninit bytes) into it.
+        #[allow(unsafe_code)]
+        let uninit = unsafe {
+            core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf_len)
+        };
+        let mut bufs = [socket2::MaybeUninitSlice::new(uninit)];
+        let sock_ref = socket2::SockRef::from(&self.inner);
+        // Linux requires input MSG_TRUNC to report the full wire length; on
+        // macOS/BSD and Windows the kernel sets the output msg_flags instead.
+        #[cfg(target_os = "linux")]
+        let in_flags = libc::MSG_TRUNC;
+        #[cfg(not(target_os = "linux"))]
+        let in_flags = 0;
+        let res = sock_ref
+            .recv_from_vectored_with_flags(&mut bufs, in_flags)
+            .map(|(len, flags, addr)| {
+                let from = Address(addr.as_socket().expect("IPv4/IPv6 UDP socket"));
+                if flags.is_truncated() || len > buf_len {
+                    RecvOutcome::Truncated {
+                        from,
+                        full_len: len,
+                    }
+                } else if len == 0 {
+                    RecvOutcome::Empty { from }
+                } else {
+                    RecvOutcome::Datagram { len, from }
+                }
+            });
+
+        match res {
+            Ok(outcome) => Ok(outcome),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(RecvOutcome::Timeout)
+            }
+            Err(_) => Err(Status::Io),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn udp_send_recovers_from_transient_enobufs_and_bounds_persistent_failure() {
+        let mut calls = 0;
+        assert_eq!(
+            Ok(()),
+            send_datagram(1430, || {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOBUFS))
+                } else {
+                    Ok(1430)
+                }
+            })
+        );
+        assert_eq!(calls, 2);
+
+        calls = 0;
+        assert_eq!(
+            Err(Status::Io),
+            send_datagram(1430, || {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ENOBUFS))
+            })
+        );
+        assert!((2..=8).contains(&calls));
+
+        calls = 0;
+        assert_eq!(
+            Err(Status::MessageTooLarge),
+            send_datagram(1430, || {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE))
+            })
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn loopback_round_trip_empty_truncated_and_timeout() {
+        let a = Socket::open(Some("127.0.0.1"), 0, false, 0).unwrap();
+        let b = Socket::open(Some("127.0.0.1"), 0, false, 0).unwrap();
+        let dst = Address::parse("127.0.0.1", b.local_port().unwrap()).unwrap();
+
+        a.send(dst, b"prism").unwrap();
+        let mut buf = [0u8; 64];
+        match b.receive_timeout(&mut buf, Some(1000)).unwrap() {
+            RecvOutcome::Datagram { len, from } => {
+                assert_eq!(5, len);
+                assert_eq!(b"prism", &buf[..len]);
+                assert_eq!(a.local_port().unwrap(), from.port());
+                assert_eq!(4, from.peer().ip_slice().len());
+            }
+            other => panic!("expected Datagram, got {other:?}"),
+        }
+
+        a.send(dst, b"").unwrap();
+        match b.receive_timeout(&mut buf, Some(1000)).unwrap() {
+            RecvOutcome::Empty { .. } => {}
+            other => panic!("expected Empty, got {other:?}"),
+        }
+
+        // Truncation is detected on every platform now (recv_from_vectored_with_flags).
+        let big = [0xABu8; 100];
+        a.send(dst, &big).unwrap();
+        match b.receive_timeout(&mut buf, Some(1000)).unwrap() {
+            RecvOutcome::Truncated { full_len, .. } => {
+                assert!(full_len >= buf.len());
+            }
+            other => panic!("expected Truncated, got {other:?}"),
+        }
+
+        assert_eq!(
+            RecvOutcome::Timeout,
+            b.receive_timeout(&mut buf, Some(0)).unwrap()
+        );
+        assert_eq!(
+            RecvOutcome::Timeout,
+            b.receive_timeout(&mut buf, Some(1)).unwrap()
+        );
+        assert_eq!(Err(Status::Invalid), Address::parse_ipv4("not-an-ip", 1));
+    }
+
+    #[test]
+    fn send_error_maps_emsgsize_to_message_too_large() {
+        #[cfg(unix)]
+        let too_large = std::io::Error::from_raw_os_error(libc::EMSGSIZE);
+        #[cfg(windows)]
+        let too_large =
+            std::io::Error::from_raw_os_error(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0);
+        #[cfg(not(any(unix, windows)))]
+        let too_large = std::io::Error::new(std::io::ErrorKind::InvalidInput, "oversized");
+        assert_eq!(Status::MessageTooLarge, map_send_error(&too_large));
+
+        let generic = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(Status::Io, map_send_error(&generic));
+    }
+
+    #[test]
+    fn ipv6_loopback_round_trip() {
+        let a = Socket::open(Some("::1"), 0, true, 0).unwrap();
+        let b = Socket::open(Some("::1"), 0, true, 0).unwrap();
+        let dst = Address::parse_ipv6("::1", b.local_port().unwrap()).unwrap();
+
+        a.send(dst, b"prism6").unwrap();
+        let mut buf = [0u8; 64];
+        match b.receive_timeout(&mut buf, Some(1000)).unwrap() {
+            RecvOutcome::Datagram { len, from } => {
+                assert_eq!(6, len);
+                assert_eq!(b"prism6", &buf[..len]);
+                assert_eq!(a.local_port().unwrap(), from.port());
+                assert_eq!(16, from.peer().ip_slice().len());
+            }
+            other => panic!("expected Datagram, got {other:?}"),
+        }
+    }
+}

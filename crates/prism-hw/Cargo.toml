@@ -1,0 +1,31 @@
+[package]
+name = "prism-hw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional hardware codec adapter for Prism (VideoToolbox, Media Foundation, V4L2)"
+
+[lib]
+name = "prism_hw"
+
+[dependencies]
+prism-sdk.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+videotoolbox = { version = "0.23.0", features = ["compression", "decompression"] }
+apple-cf = { version = "0.12.0", default-features = false, features = ["cm", "cv", "iosurface"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+linux-raw-sys = { version = "0.12", features = ["general", "ioctl", "errno"] }
+
+[lints]
+workspace = true
