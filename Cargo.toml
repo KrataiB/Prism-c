@@ -32,7 +32,7 @@ socket2 = "0.6"
 oxideav-jpegxs = { version = "0.0.10", default-features = false }
 axum = "0.8"
 axum-server = "0.9"
-base64 = "0.22"
+base64 = "0.23"
 eframe = "0.38"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
