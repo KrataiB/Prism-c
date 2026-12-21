@@ -6,9 +6,9 @@ must cite the relevant spec clause.
 
 ## Development setup
 
-Requirements: Rust 1.100.1 or later (`rust-toolchain.toml` pins it), and Python
-3 with `cryptography` (locked in `tools/requirements-dev.txt`) for the Noise
-interoperability check.
+Requirements: Rust 1.100.1 or later (`rust-toolchain.toml` pins it), and CPython
+3.11 or later for the Noise interoperability check. Its Python dependencies are
+locked in `tools/requirements-dev.txt`.
 
 ```sh
 cargo build --workspace --all-targets   # library, adapters, demo, benchmark, vector helper
@@ -18,12 +18,18 @@ cargo run --release -p prism-bench
 ```
 
 The Noise interop check compares the Rust handshake against an independent
-Python implementation through the unchanged fixture:
+Python implementation using the checked-in fixture. From the repository root:
 
 ```sh
+python3 -m venv target/interop-venv
+PYTHON=target/interop-venv/bin/python
+"$PYTHON" -m pip install --require-hashes --only-binary=:all: -r tools/requirements-dev.txt
 cargo build -p noise-vector
-python3 tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
+"$PYTHON" tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
 ```
+
+On Windows (Git Bash), use `py -3` to create the virtual environment and use
+`target/interop-venv/Scripts/python.exe` and `target/debug/noise-vector.exe`.
 
 ## Code layout
 
@@ -69,6 +75,36 @@ crate's `Cargo.toml` lists only workspace-pinned lower layers it uses.
 - Run `cargo test --workspace --all-targets` and the interop check before
   opening a pull request. A skipped or unexecuted suite is not passing evidence;
   report it as such.
+- To match CI's debug loopback runs, append `-- --test-threads=1` to the
+  workspace and JPEG XS test commands. Competing debug tests can exhaust the
+  real-time receive budget without any network packet loss. On its disposable
+  Linux runners, CI also permits the SDK's 4 MiB socket receive-buffer request
+  via `net.core.rmem_max`; a lower host cap can drop RAW loopback packets.
+
+### Test files and outputs
+
+| What | Where to put it |
+| :--- | :--- |
+| Rust unit test | In a `#[cfg(test)]` module beside the implementation |
+| Cargo integration test | In `tests/` inside the owning crate or application |
+| Cross-language verifier | In the root `tests/interop/` |
+| Reusable synthetic fixture | In the root `tests/fixtures/`, with its provenance and purpose in [the fixtures README](tests/fixtures/README.md) |
+| Generated test files | In a per-run OS temporary directory (`tempfile.TemporaryDirectory` in Python, `std::env::temp_dir()` with a unique subdirectory in Rust). Clean up on exit. Use `$RUNNER_TEMP` for CI-only scratch files. |
+| Local files kept for inspection | In a per-run subdirectory of the ignored `visual-test-out/` at the repository root |
+
+From the repository root, give manual tools explicit paths such as
+`"$run_dir/probe.sdp"` and redirect stdout and stderr to `"$run_dir/ffmpeg.log"`:
+
+```sh
+mkdir -p visual-test-out
+run_dir=$(mktemp -d "$PWD/visual-test-out/manual.XXXXXX")
+printf '%s\n' "$run_dir"
+```
+
+`tools/visual-test.sh` creates and prints its own `visual-test-out/loopback.XXXXXX/`
+path for the received media, receiver log, and throwaway identities. Remove the
+specific run directory after inspection. Keep private captures, real credentials,
+and generated identities out of Git and CI artifacts.
 
 ## Commit and PR conventions
 

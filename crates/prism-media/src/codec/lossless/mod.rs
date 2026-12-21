@@ -1052,7 +1052,7 @@ mod tests {
         }
         scratch_hook::set(None);
     }
-    /// Seeded property test: 2000 random strips per codec must round-trip
+    /// Seeded property test: random strips across all codecs must round-trip
     /// exactly, and arbitrary bytes fed to `decode` must return `Ok` or a
     /// clean `Err` without touching memory outside the output planes.
     #[test]
@@ -1066,7 +1066,9 @@ mod tests {
             LosslessCodec::T4,
         ];
         let mut out = vec![0u8; 1 << 20];
-        for case in 0..2000 {
+        // The interpreter runs a bounded sample of every codec; native tests run all 2,000 cases.
+        let cases = if cfg!(miri) { 40 } else { 2000 };
+        for case in 0..cases {
             let codec = codecs[case % codecs.len()];
             let width: u16 = 128 * (1 + u16::from(rng.next_u8() % 4));
             let height: u16 = 1 + u16::from(rng.next_u8() % 16);

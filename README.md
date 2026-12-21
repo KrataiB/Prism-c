@@ -51,9 +51,8 @@ etc.).
 
 ## Build & Test
 
-Requires Rust 1.100 or newer (pinned by `rust-toolchain.toml`) and Python 3
-with `cryptography` (see `tools/requirements-dev.txt`) for the Noise interop
-check.
+Requires Rust 1.100.1 or newer (pinned by `rust-toolchain.toml`). The Noise
+interop check also requires CPython 3.11 or newer.
 
 ```sh
 cargo build --workspace --all-targets   # library, adapters, demo, bench, tools
@@ -62,13 +61,8 @@ cargo fmt --all --check                 # formatting
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Noise interoperability (independent Python implementation against
-`tests/fixtures/noise.json`):
-
-```sh
-cargo build -p noise-vector
-python3 tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
-```
+See [Contributing](CONTRIBUTING.md#development-setup) to install the locked
+Python dependencies and run the independent Noise interoperability check.
 
 The compatibility contract is the wire protocol and the documented storage
 formats (see [`docs/api-contracts.md`](docs/api-contracts.md)).

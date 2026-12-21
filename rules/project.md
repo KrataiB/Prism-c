@@ -78,6 +78,16 @@ policies. Apply these rules within the client's higher-priority instructions.
 
 ## Tests and tooling
 
+- Keep Rust unit tests next to the implementation and Cargo integration tests in
+  the owning crate or application's `tests/` directory. Keep cross-language
+  verifiers in `tests/interop/` and reusable synthetic inputs in `tests/fixtures/`
+  with their source and purpose documented in `tests/fixtures/README.md`.
+- Create a unique OS temporary directory for each automated run that writes
+  files. Clean it up on exit and use `$RUNNER_TEMP` for CI-only scratch files.
+  Keep local outputs that need inspection under the ignored `visual-test-out/`
+  directory, in a new subdirectory per run. Give probes, SDP files, logs, and
+  media outputs explicit paths there before starting a manual test. Keep
+  generated outputs out of the repository root and source or fixture directories.
 - Add a regression test before changing nontrivial behavior. Assert observable
   results using independent expected values rather than private field layout.
 - Use Rust's built-in test harness (`cargo test --workspace --all-targets`) for

@@ -18,9 +18,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust
         run: |
@@ -29,19 +30,24 @@ jobs:
 
       - name: Verify the tag builds and passes tests
         run: |
-          cargo build --workspace --all-targets
-          cargo test --workspace --all-targets
+          # Match the SDK receive buffer used by Linux CI.
+          if [ "$(sysctl -n net.core.rmem_max)" -lt 4194304 ]; then
+            sudo sysctl -w net.core.rmem_max=4194304
+          fi
+          cargo build --locked --workspace --all-targets
+          cargo test --locked --workspace --all-targets -- --test-threads=1
 
       - name: Create source archive
         run: |
-          git archive --format=tar.gz --prefix=prism-c-${GITHUB_REF_NAME}/ \
-            -o prism-c-${GITHUB_REF_NAME}.tar.gz HEAD
-          shasum -a 256 prism-c-${GITHUB_REF_NAME}.tar.gz > SHA256SUMS.txt
+          name="prism-c-${GITHUB_REF_NAME//\//-}"
+          git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" HEAD
+          sha256sum -- "$name.tar.gz" > SHA256SUMS.txt
 
       - name: Attach to GitHub release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
+          fail_on_unmatched_files: true
           files: |
             prism-c-*.tar.gz
             SHA256SUMS.txt

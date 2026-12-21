@@ -37,15 +37,18 @@ jobs:
           - os: windows-latest
             profile: release
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
+        shell: bash
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Cache cargo
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -62,13 +65,22 @@ jobs:
             cargo build --workspace --all-targets
           fi
 
+      - name: Allow the SDK receive buffer on Linux
+        if: runner.os == 'Linux'
+        run: |
+          # The SDK requests 4 MiB; the kernel otherwise caps it at the host limit.
+          if [ "$(sysctl -n net.core.rmem_max)" -lt 4194304 ]; then
+            sudo sysctl -w net.core.rmem_max=4194304
+          fi
+
       - name: Test (unit and integration, including real loopback UDP)
         shell: bash
         run: |
           if [ "${{ matrix.profile }}" = release ]; then
             cargo test --workspace --all-targets --release
           else
-            cargo test --workspace --all-targets
+            # Real-time loopback tests share CPU with other debug tests otherwise.
+            cargo test --workspace --all-targets -- --test-threads=1
           fi
 
       - name: Test (JPEG XS feature)
@@ -77,34 +89,41 @@ jobs:
           if [ "${{ matrix.profile }}" = release ]; then
             cargo test -p prism-sdk --features jpegxs --release
           else
-            cargo test -p prism-sdk --features jpegxs
+            cargo test -p prism-sdk --features jpegxs -- --test-threads=1
           fi
 
   interop:
     name: noise interop
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      - name: Install Python cryptography
+      - name: Install locked Python dependencies
         run: |
-          python3 -m pip install --break-system-packages -r tools/requirements-dev.txt
+          python3 -m venv "$RUNNER_TEMP/prism-interop-venv"
+          "$RUNNER_TEMP/prism-interop-venv/bin/python" -m pip install \
+            --require-hashes --only-binary=:all: -r tools/requirements-dev.txt
 
       - name: Cross-check the Noise handshake against an independent implementation
         run: |
           cargo build -p noise-vector
-          python3 tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
+          "$RUNNER_TEMP/prism-interop-venv/bin/python" tests/interop/verify_noise_interop.py \
+            target/debug/noise-vector tests/fixtures/noise.json
 
   bridge-interop:
     name: FFmpeg bridge interoperability
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust and FFmpeg
         run: |
@@ -113,8 +132,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
 
+      - name: Allow the RTP test receive buffer on the runner
+        run: |
+          # Linux otherwise clamps SO_RCVBUF below the buffer requested by the fixture.
+          if [ "$(sysctl -n net.core.rmem_max)" -lt 2097152 ]; then
+            sudo sysctl -w net.core.rmem_max=2097152
+          fi
+
       - name: Check numbered H.264 frames and timestamps over loopback
         run: |
+          export TMPDIR="$RUNNER_TEMP"
           cargo build --locked --release -p prism-cli
           python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe srt --frames 60 --export
           python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe rtp --frames 60 --export
@@ -127,7 +154,9 @@ jobs:
     name: format and clippy
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         run: |
@@ -144,7 +173,9 @@ jobs:
     name: fuzz harnesses (bounded)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         run: |
@@ -155,20 +186,23 @@ jobs:
         run: |
           cargo build -p prism-fuzz --bins --features harness
           for bin in fuzz_p1_header fuzz_p2_header fuzz_lossless_decode fuzz_tlv_negotiation fuzz_annexb_split; do
-            "target/debug/$bin" -runs=50000
+            "target/debug/$bin" -artifact_prefix="$RUNNER_TEMP/" -runs=50000
           done
 
   miri:
     name: miri (pure protocol crates)
     runs-on: ubuntu-24.04
+    env:
+      MIRI_TOOLCHAIN: nightly-2026-12-21
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         run: |
-          rustup toolchain install nightly --profile minimal --component miri
-          rustup default nightly
-          cargo miri setup
+          rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri
+          cargo +"$MIRI_TOOLCHAIN" miri setup
 
       - name: Miri on the pure protocol crates
-        run: cargo miri test -p prism-core -p prism-media -p prism-session
+        run: cargo +"$MIRI_TOOLCHAIN" miri test -p prism-core -p prism-media -p prism-session

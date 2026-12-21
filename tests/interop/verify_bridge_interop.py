@@ -15,6 +15,9 @@ import threading
 import time
 
 
+RTP_RECEIVE_BUFFER = 2 * 1024 * 1024
+
+
 def free_addresses(edge):
     with contextlib.ExitStack() as reserved:
         def address(rtp=False):
@@ -42,6 +45,8 @@ class RtpRelay:
         while True:
             self.rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.rtcp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            # FFmpeg can release several queued pictures in one probe burst.
+            self.rtp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, RTP_RECEIVE_BUFFER)
             self.rtp.bind(("127.0.0.1", 0))
             self.port = self.rtp.getsockname()[1]
             try:
@@ -188,7 +193,7 @@ def main():
                         " RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
                     )
                     start("sink", ff + ["-protocol_whitelist", "file,udp,rtp",
-                                        "-listen_timeout", "3", "-buffer_size", "2097152",
+                                        "-listen_timeout", "3", "-buffer_size", str(RTP_RECEIVE_BUFFER),
                                         "-i", sink_sdp,
                                         *media, "-frames:v", frames, output])
                 else:
@@ -245,7 +250,9 @@ def main():
                              *(["--sdp", source_sdp] if args.edge == "rtp" else [])])
             time.sleep(.5)
             if args.edge == "rtp":
-                start("source", ff + ["-re", "-i", source, *media, "-f", "rtp",
+                # FFmpeg 6.1 uses a half-second burst when the value is unset or zero.
+                start("source", ff + ["-re", "-readrate_initial_burst", "0.001",
+                                      "-i", source, *media, "-f", "rtp",
                                       *(["-rtpflags", "send_bye"] if expect_bye else []),
                                       external_source_url])
 

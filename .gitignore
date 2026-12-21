@@ -13,7 +13,7 @@ NOTES.md
 .rust-review-results/
 .claude/
 .gemini/
-visual-test-out/
+/visual-test-out/
 /prism-phone-session/
 
 # Non-published documentation

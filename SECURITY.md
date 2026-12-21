@@ -9,6 +9,15 @@ Prism is pre-1.0; only the `main` branch receives security fixes.
 | main | ✅ |
 | tagged releases | best effort |
 
+## Automated checks
+
+GitHub Actions runs zizmor on the workflow definitions and RustSec on
+`Cargo.lock`, without uploading to GitHub Code Scanning. These checks do not
+replace CodeQL source analysis. CodeQL runs on public repositories and on
+eligible private repositories only after an administrator enables GitHub Code
+Security and sets the `ENABLE_CODEQL` Actions variable to `true`. A private
+personal-account repository cannot enable that service in place.
+
 ## Reporting a vulnerability
 
 Do **not** open a public issue for a security problem.

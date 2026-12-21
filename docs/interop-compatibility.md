@@ -157,7 +157,10 @@ sink, median was 291.81 ms and p95 was 317.17 ms. Both runs decoded all
 
 The bridge carries 90 kHz timestamps through its local MPEG-TS pipe. Use the
 RTP wire timestamps when checking pacing. FFmpeg's RTP demuxer may represent
-the first interval differently in a remuxed recording.
+the first interval differently in a remuxed recording. Use FFmpeg 6.1 or newer
+for the RTP fixture's read-rate control. On Linux, CI raises `net.core.rmem_max`
+to at least 2 MiB on the disposable runner so the kernel honors the verifier's
+bounded receive-buffer request.
 
 ```sh
 cargo build --locked --release -p prism-cli
@@ -179,9 +182,10 @@ cargo test --release --locked -p prism-sdk --test sdk_integration
 ```
 
 The Linux CI definition includes the 60-frame FFmpeg, MP4, and bridge
-shutdown checks. The Lima run covered the release CLI and SDK suites and
-real CLI handshake cancellation. The FFmpeg, OBS, and DNS-SD measurements
-above ran on macOS.
+shutdown checks. All five bridge cases and the shutdown check also passed in
+an Ubuntu 24.04 arm64 VM with FFmpeg 6.1.1. An earlier Lima run covered the
+release CLI and SDK suites and real CLI handshake cancellation. The FFmpeg,
+OBS, and DNS-SD measurements above ran on macOS.
 
 On macOS the workspace test command passed with its default test
 parallelism (276 passed, three opt-in UHD hardware tests ignored). The

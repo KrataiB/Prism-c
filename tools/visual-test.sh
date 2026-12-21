@@ -8,7 +8,7 @@
 #                        [--frames N] [--drop-rate P] [--release]
 #                        [--no-play] [--no-open]
 #
-# Output (kept for inspection): visual-test-out/
+# Output (kept for inspection): visual-test-out/loopback.XXXXXX/
 #   received.pxv   lossless received frames (verify with: prism info)
 #   received.mp4   H.264 copy for any regular video player
 #   frame.png      one received frame as a still image
@@ -37,8 +37,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-OUT="$ROOT/visual-test-out"
-mkdir -p "$OUT"
 RECV_PID=""
 
 cleanup() {
@@ -59,6 +57,10 @@ if [ ! -x "$BIN" ]; then
   echo "building prism-cli ($PROFILE)..."
   (cd "$ROOT" && cargo build -p prism-cli --profile "$PROFILE")
 fi
+
+mkdir -p "$ROOT/visual-test-out"
+OUT="$(mktemp -d "$ROOT/visual-test-out/loopback.XXXXXX")"
+echo "test output: $OUT"
 
 # Pick a free loopback UDP port.
 PORT="$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"

@@ -955,7 +955,7 @@ mod tests {
             std::env::remove_var("PRISM_V4L2_ENCODER");
         }
         match result {
-            Err(VtError::Unsupported(_)) | Err(VtError::Codec(_)) => {}
+            Err(VtError::Unsupported(_) | VtError::Codec(_)) => {}
             Err(e) => panic!("unexpected error: {e:?}"),
             Ok(_) => panic!("bogus device must not open"),
         }
