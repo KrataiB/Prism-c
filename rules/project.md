@@ -103,11 +103,9 @@ instructions when they apply.
 
 ## Git, publication, and completion
 
-- Preserve the current working tree. Keep changes off `main`.
-- Use one existing working branch for the task and all follow-up changes.
-- If the user authorizes a pull request, check for an open pull request from that branch.
-  Update the open pull request if one exists. Otherwise, open a pull request from the same branch.
-- Commit, push, open or update a pull request, or publish only when the user authorizes the action.
+- Preserve the current working tree. Use `main` for all project work and follow-up changes.
+- Verify each published revision through the GitHub Actions run for `main`.
+- Commit, push, or publish only when the user authorizes the action.
 - Get authorization to send external messages or activate remote protections.
   Enable hooks only when the user asks.
 - Avoid destructive cleanup of user-supplied paths. Inspect a path before you replace its contents.

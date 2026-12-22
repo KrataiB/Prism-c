@@ -3,7 +3,6 @@ name: Security checks
 on:
   push:
     branches: [main]
-  pull_request:
   schedule:
     - cron: '23 4 * * 1'
 
@@ -37,8 +36,15 @@ jobs:
           persist-credentials: false
       - name: Check Cargo.lock against RustSec
         run: |
-          cargo install cargo-audit --version 0.23.0 --locked --root "$RUNNER_TEMP/rustsec"
-          "$RUNNER_TEMP/rustsec/bin/cargo-audit" audit
+          package=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          archive="$RUNNER_TEMP/$package.tgz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' --output "$archive" \
+            "https://github.com/RustSec/rustsec/releases/download/cargo-audit/v0.23.0/$package.tgz"
+          printf '%s  %s\n' 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59' "$archive" \
+            | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/cargo-audit"
+          "$RUNNER_TEMP/$package/cargo-audit" audit
 
   analyze:
     # Private repositories need an organization with GitHub Code Security enabled.

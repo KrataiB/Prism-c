@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -188,21 +187,3 @@ jobs:
           for bin in fuzz_p1_header fuzz_p2_header fuzz_lossless_decode fuzz_tlv_negotiation fuzz_annexb_split; do
             "target/debug/$bin" -artifact_prefix="$RUNNER_TEMP/" -runs=50000
           done
-
-  miri:
-    name: miri (pure protocol crates)
-    runs-on: ubuntu-24.04
-    env:
-      MIRI_TOOLCHAIN: nightly-2026-12-21
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        run: |
-          rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri
-          cargo +"$MIRI_TOOLCHAIN" miri setup
-
-      - name: Miri on the pure protocol crates
-        run: cargo +"$MIRI_TOOLCHAIN" miri test -p prism-core -p prism-media -p prism-session

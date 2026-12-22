@@ -86,8 +86,10 @@ that the crate uses.
 - For a bug fix, first write a test that fails.
 - Assert observable results with independent expected values. Use literal fixtures or the Python verifier where applicable.
 - Preserve byte-for-byte agreement with the independent Noise verifier when you change cryptographic implementation code.
-- Verify the workspace tests and interoperability checks on the pull request's
-  GitHub Actions run.
+- Verify workspace tests and interoperability checks in the GitHub Actions run
+  for the commit on `main`.
+- The full Miri suite runs nightly in the [Miri workflow](.github/workflows/miri.yml).
+  Run that workflow manually on `main` when a change needs immediate Miri results.
 - Report skipped tests and tests that did not run separately from passing tests.
 
 CI appends `-- --test-threads=1` to the workspace and JPEG XS debug test commands.
@@ -122,12 +124,12 @@ path. It stores the received media, receiver log, and synthetic identities
 there. Delete that run directory after inspection. Keep private captures,
 real credentials, and generated identities out of Git and CI artifacts.
 
-## Commits and pull requests
+## Commits
 
 Use Conventional Commits. For example, use `fix(media): reject mismatched mtu_width before AEAD`.
-Keep each commit focused. In the pull request, describe the specification
-section or the bug. Include test evidence. Follow the branch and pull request
-rules. [Project rules](rules/project.md#git-publication-and-completion)
+Work on `main`. Keep each commit focused and describe the specification section
+or bug in the commit message. Verify the published commit in GitHub Actions.
+[Project rules](rules/project.md#git-publication-and-completion)
 
 ## Security
 
