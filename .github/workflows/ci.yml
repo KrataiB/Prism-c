@@ -73,6 +73,22 @@ jobs:
             sudo sysctl -w net.core.rmem_max=4194304
           fi
 
+      - name: Diagnose the Raw UDP round trip
+        if: runner.os == 'Linux' && matrix.profile == 'debug'
+        shell: bash
+        env:
+          PRISM_CI_RAW_DIAGNOSTICS: '1'
+        run: |
+          udp_counters() { awk '/^Udp:/' /proc/net/snmp; }
+          trap udp_counters EXIT
+          udp_counters
+          for attempt in {1..5}; do
+            printf 'Raw UDP run %s\n' "$attempt"
+            cargo test --locked -p prism-sdk --test sdk_integration \
+              raw_codec_round_trip_is_lossless -- --exact --test-threads=1 --nocapture
+          done
+          cargo test --locked -p prism-sdk --test sdk_integration -- --test-threads=1 --show-output
+
       - name: Test (unit and integration, including real loopback UDP)
         shell: bash
         run: |
@@ -102,7 +118,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Install locked Python dependencies
@@ -113,7 +129,7 @@ jobs:
 
       - name: Cross-check the Noise handshake against an independent implementation
         run: |
-          cargo build -p noise-vector
+          cargo build --locked -p noise-vector
           "$RUNNER_TEMP/prism-interop-venv/bin/python" tests/interop/verify_noise_interop.py \
             target/debug/noise-vector tests/fixtures/noise.json
 
@@ -127,7 +143,7 @@ jobs:
 
       - name: Install Rust and FFmpeg
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
@@ -179,7 +195,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Build and run each harness for a bounded number of runs

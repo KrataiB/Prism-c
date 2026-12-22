@@ -90,8 +90,9 @@ instructions when they apply.
 - Use Rust's built-in test harness (`cargo test --workspace --all-targets`) for
   the unit and integration suites and the locked Python interop verifier
   (`tests/interop/verify_noise_interop.py`, `tools/requirements-dev.txt`).
-- Run the relevant tests and the repository checks for the change. Missing required
-  dependencies and skipped required suites are failures, not passing evidence.
+- Run project tests and repository verification checks only in GitHub Actions.
+  Use results from the commit under review. Treat missing required dependencies
+  and skipped required suites as failures.
 - Install development tools explicitly in an isolated environment using the declared
   dependency lock. Builds must not install packages or modify global settings.
 - Keep formatter/compiler versions and CI definitions consistent

@@ -11,13 +11,15 @@ use std::sync::OnceLock;
 
 use prism_sdk::VideoFrame;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, IMFTransform, MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_TRANSCODE_ONLY,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION, MFCreateAlignedMemoryBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_TRANSCODE_ONLY, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, Result as WinResult};
@@ -130,6 +132,36 @@ fn mf_error(context: &str, err: &windows::core::Error) -> VtError {
     VtError::Codec(format!("{context}: {err}"))
 }
 
+#[allow(unsafe_code)]
+fn encoder_media_type(subtype: GUID, cfg: &VtEncoderConfig) -> Result<IMFMediaType, VtError> {
+    let frame_size = (u64::from(cfg.width) << 32) | u64::from(cfg.height);
+    let frame_rate = (u64::from(cfg.fps_num) << 32) | u64::from(cfg.fps_den);
+    // SAFETY: MF creates the media type and copies the supplied attribute values.
+    unsafe {
+        let media_type = MFCreateMediaType().map_err(|e| mf_error("MFCreateMediaType", &e))?;
+        media_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| mf_error("major type", &e))?;
+        media_type
+            .SetGUID(&MF_MT_SUBTYPE, &raw const subtype)
+            .map_err(|e| mf_error("subtype", &e))?;
+        media_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
+            .map_err(|e| mf_error("frame size", &e))?;
+        media_type
+            .SetUINT64(&MF_MT_FRAME_RATE, frame_rate)
+            .map_err(|e| mf_error("frame rate", &e))?;
+        media_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(|e| mf_error("interlace mode", &e))?;
+        Ok(media_type)
+    }
+}
+
+fn sample_time(pts_90khz: u32) -> i64 {
+    i64::from(pts_90khz) * 10_000 / 90
+}
+
 /// Media Foundation encoder.
 pub struct VtEncoder {
     mft: IMFTransform,
@@ -142,7 +174,7 @@ impl VtEncoder {
     /// Creates an encoder from a Media Foundation transform for the profile.
     ///
     /// # Errors
-    /// [`VtError::InvalidConfig`] for invalid geometry or frame rate,
+    /// [`VtError::InvalidConfig`] for invalid geometry, frame rate, or zero bitrate.
     /// [`VtError::Unsupported`] when no transform exists for the profile.
     pub fn new(cfg: VtEncoderConfig) -> Result<Self, VtError> {
         crate::validate_encoder_config(&cfg)?;
@@ -154,15 +186,16 @@ impl VtEncoder {
                 "Media Foundation encoder uses 8-bit NV12 input",
             ));
         }
-        codec_guid(cfg.profile, true).ok_or(VtError::Unsupported(
+        let subtype = codec_guid(cfg.profile, true).ok_or(VtError::Unsupported(
             "ProRes encoding is not available here",
         ))?;
+        if cfg.bitrate_bps == 0 {
+            return Err(VtError::InvalidConfig(
+                "Media Foundation requires a positive bitrate",
+            ));
+        }
         MfRuntime::acquire().map_err(|e| VtError::Codec(e.to_string()))?;
-        let mft = find_transform(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFVideoFormat_NV12,
-            codec_guid(cfg.profile, true).unwrap(),
-        )?;
+        let mft = find_transform(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_NV12, subtype)?;
         Ok(Self {
             mft,
             cfg,
@@ -173,46 +206,31 @@ impl VtEncoder {
 
     #[allow(unsafe_code)]
     fn configure(&mut self) -> Result<(), VtError> {
-        let (w, h) = (u64::from(self.cfg.width), u64::from(self.cfg.height));
-        let subtype = codec_guid(self.cfg.profile, true)
-            .ok_or(VtError::Unsupported("unsupported profile"))?;
-        // SAFETY: every media type below is created by MF and handed to a valid
-        // transform owned by `self`.
+        let (subtype, profile) = match self.cfg.profile {
+            VtProfile::H264High => (MFVideoFormat_H264, eAVEncH264VProfile_High.0 as u32),
+            VtProfile::HevcMain => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
+            _ => return Err(VtError::Unsupported("unsupported profile")),
+        };
+        let in_type = encoder_media_type(MFVideoFormat_NV12, &self.cfg)?;
+        let out_type = encoder_media_type(subtype, &self.cfg)?;
+        // SAFETY: both media types were created by MF and are valid for the
+        // lifetime of these calls. Stream 0 is the selected transform's stream.
         unsafe {
-            let in_type: IMFMediaType =
-                MFCreateMediaType().map_err(|e| mf_error("MFCreateMediaType", &e))?;
-            in_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| mf_error("major type", &e))?;
-            in_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-                .map_err(|e| mf_error("input subtype", &e))?;
-            in_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, (w << 32) | h)
-                .map_err(|e| mf_error("frame size", &e))?;
-            self.mft
-                .SetInputType(0, &in_type, 0)
-                .map_err(|e| mf_error("encoder SetInputType", &e))?;
-
-            let out_type: IMFMediaType =
-                MFCreateMediaType().map_err(|e| mf_error("MFCreateMediaType", &e))?;
-            out_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| mf_error("major type", &e))?;
-            out_type
-                .SetGUID(&MF_MT_SUBTYPE, &raw const subtype)
-                .map_err(|e| mf_error("output subtype", &e))?;
-            out_type
-                .SetUINT64(&MF_MT_FRAME_SIZE, (w << 32) | h)
-                .map_err(|e| mf_error("frame size", &e))?;
-            if self.cfg.bitrate_bps > 0 {
-                out_type
-                    .SetUINT32(&MF_MT_AVG_BITRATE, self.cfg.bitrate_bps)
-                    .map_err(|e| mf_error("avg bitrate", &e))?;
+            if let Ok(attrs) = self.mft.GetAttributes() {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
+            out_type
+                .SetUINT32(&MF_MT_AVG_BITRATE, self.cfg.bitrate_bps)
+                .map_err(|e| mf_error("avg bitrate", &e))?;
+            out_type
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
+                .map_err(|e| mf_error("codec profile", &e))?;
             self.mft
                 .SetOutputType(0, &out_type, 0)
                 .map_err(|e| mf_error("encoder SetOutputType", &e))?;
+            self.mft
+                .SetInputType(0, &in_type, 0)
+                .map_err(|e| mf_error("encoder SetInputType", &e))?;
             self.mft
                 .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
                 .map_err(|e| mf_error("flush", &e))?;
@@ -262,8 +280,12 @@ impl VtEncoder {
         // SAFETY: `sample` carries the initialized NV12 bytes created above.
         unsafe {
             sample
-                .SetSampleTime(i64::from(frame.pts_90khz) * 1000 / 90)
+                .SetSampleTime(sample_time(frame.pts_90khz))
                 .map_err(|e| mf_error("sample time", &e))?;
+            let duration = 10_000_000 * i64::from(self.cfg.fps_den) / i64::from(self.cfg.fps_num);
+            sample
+                .SetSampleDuration(duration)
+                .map_err(|e| mf_error("sample duration", &e))?;
             if force_keyframe && let Ok(attrs) = self.mft.GetAttributes() {
                 let _ = attrs.SetUINT32(&CODECAPI_AVENCVIDEOFORCEKEYFRAME, 1);
             }
@@ -288,50 +310,16 @@ impl VtEncoder {
         // SAFETY: stream 0 is the transform's only output stream.
         let info = unsafe { self.mft.GetOutputStreamInfo(0) }
             .map_err(|e| mf_error("GetOutputStreamInfo", &e))?;
-        let buf_size = info.cbSize.max(1 << 20);
-        // SAFETY: buffer and sample are created by MF and kept alive for the call.
-        let buffer = unsafe { MFCreateMemoryBuffer(buf_size) }
-            .map_err(|e| mf_error("MFCreateMemoryBuffer", &e))?;
-        let sample: IMFSample =
-            unsafe { MFCreateSample() }.map_err(|e| mf_error("MFCreateSample", &e))?;
-        // SAFETY: both COM objects are valid.
-        unsafe { sample.AddBuffer(&buffer) }.map_err(|e| mf_error("AddBuffer", &e))?;
-        let mut output = MFT_OUTPUT_DATA_BUFFER {
-            dwStreamID: 0,
-            pSample: std::mem::ManuallyDrop::new(Some(sample.clone())),
-            dwStatus: 0,
-            pEvents: std::mem::ManuallyDrop::new(None),
-        };
-        let mut status = 0u32;
-        // SAFETY: `output` is one initialized entry for stream 0.
-        let call_res = unsafe {
-            self.mft
-                .ProcessOutput(0, std::slice::from_mut(&mut output), &raw mut status)
-        };
-        // Reclaim both ManuallyDrop slots so COM refcounts never leak.
-        let _ = std::mem::ManuallyDrop::into_inner(output.pEvents);
-        let out_sample = std::mem::ManuallyDrop::into_inner(output.pSample).unwrap_or(sample);
-        match call_res {
-            Ok(()) => {}
+        let sample = output_buffer(info.dwFlags, info.cbSize.max(1 << 20), info.cbAlignment)?;
+        let sample = match process_output(&self.mft, sample) {
+            Ok(Some(sample)) => sample,
+            Ok(None) => return Err(VtError::Codec("encoder produced no sample".to_owned())),
             Err(e) if hresult_code(&e) == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                 return Err(VtError::Codec("encoder needs more input".to_owned()));
             }
             Err(e) => return Err(mf_error("ProcessOutput", &e)),
-        }
-        // SAFETY: ProcessOutput succeeded, so `out_sample` holds the bitstream.
-        unsafe {
-            let guard = out_sample
-                .ConvertToContiguousBuffer()
-                .map_err(|e| mf_error("ConvertToContiguousBuffer", &e))?;
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut len = 0u32;
-            guard
-                .Lock(&raw mut ptr, None, Some(&raw mut len))
-                .map_err(|e| mf_error("Lock", &e))?;
-            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-            let _ = guard.Unlock();
-            Ok(bytes)
-        }
+        };
+        sample_bytes(&sample)
     }
 }
 
@@ -361,6 +349,64 @@ fn create_sample(data: &[u8]) -> Result<IMFSample, VtError> {
             .AddBuffer(&buffer)
             .map_err(|e| mf_error("AddBuffer", &e))?;
         Ok(sample)
+    }
+}
+
+#[allow(unsafe_code)]
+fn output_buffer(flags: u32, size: u32, alignment: u32) -> Result<Option<IMFSample>, VtError> {
+    if flags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0 {
+        return Ok(None);
+    }
+    // SAFETY: MF owns both objects and AddBuffer retains its own reference.
+    unsafe {
+        let buffer = MFCreateAlignedMemoryBuffer(size, alignment.max(1) - 1)
+            .map_err(|e| mf_error("MFCreateAlignedMemoryBuffer", &e))?;
+        let sample = MFCreateSample().map_err(|e| mf_error("MFCreateSample", &e))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| mf_error("AddBuffer", &e))?;
+        Ok(Some(sample))
+    }
+}
+
+#[allow(unsafe_code)]
+fn process_output(mft: &IMFTransform, sample: Option<IMFSample>) -> WinResult<Option<IMFSample>> {
+    let mut output = MFT_OUTPUT_DATA_BUFFER {
+        dwStreamID: 0,
+        pSample: std::mem::ManuallyDrop::new(sample),
+        dwStatus: 0,
+        pEvents: std::mem::ManuallyDrop::new(None),
+    };
+    let mut status = 0;
+    let buffers = std::slice::from_mut(&mut output);
+    // SAFETY: output supplies one initialized entry for stream 0. Reclaim
+    // both interface slots even when the transform returns an error.
+    let result = unsafe { mft.ProcessOutput(0, buffers, &raw mut status) };
+    let _ = std::mem::ManuallyDrop::into_inner(output.pEvents);
+    let sample = std::mem::ManuallyDrop::into_inner(output.pSample);
+    result.map(|()| sample)
+}
+
+#[allow(unsafe_code)]
+fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, VtError> {
+    // SAFETY: the sample holds an MF-owned buffer. Lock exposes its initialized
+    // bytes until Unlock. No pointer to that storage survives this function.
+    unsafe {
+        let buffer = sample
+            .ConvertToContiguousBuffer()
+            .map_err(|e| mf_error("ConvertToContiguousBuffer", &e))?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len = 0u32;
+        buffer
+            .Lock(&raw mut ptr, None, Some(&raw mut len))
+            .map_err(|e| mf_error("Lock", &e))?;
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(ptr, len as usize).to_vec()
+        };
+        buffer.Unlock().map_err(|e| mf_error("Unlock", &e))?;
+        Ok(bytes)
     }
 }
 
@@ -453,71 +499,67 @@ impl VtDecoder {
         // SAFETY: `sample` is valid input for stream 0.
         unsafe {
             sample
-                .SetSampleTime(i64::from(pts_90khz) * 1000 / 90)
+                .SetSampleTime(sample_time(pts_90khz))
                 .map_err(|e| mf_error("sample time", &e))?;
             mft.ProcessInput(0, &sample, 0)
                 .map_err(|e| mf_error("ProcessInput", &e))?;
         }
-        self.drain_decoded(pts_90khz)
+        drain_decoded(mft)
     }
+}
 
-    #[allow(unsafe_code)]
-    fn drain_decoded(&mut self, pts_90khz: u32) -> Result<Option<VideoFrame>, VtError> {
-        let Some(mft) = self.mft.as_ref() else {
-            return Ok(None);
-        };
-        // SAFETY: stream 0 is the transform's only output stream.
+#[allow(unsafe_code)]
+fn drain_decoded(mft: &IMFTransform) -> Result<Option<VideoFrame>, VtError> {
+    for _ in 0..2 {
+        // SAFETY: stream 0 is the transform's output stream. Query its
+        // requirements again after a format change.
         let info = unsafe { mft.GetOutputStreamInfo(0) }
             .map_err(|e| mf_error("GetOutputStreamInfo", &e))?;
-        let buf_size = info.cbSize.max(1920 * 1080 * 3);
-        // SAFETY: MF objects are valid for the call.
-        unsafe {
-            let buffer =
-                MFCreateMemoryBuffer(buf_size).map_err(|e| mf_error("MFCreateMemoryBuffer", &e))?;
-            let sample = MFCreateSample().map_err(|e| mf_error("MFCreateSample", &e))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| mf_error("AddBuffer", &e))?;
-            let mut output = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(Some(sample.clone())),
-                dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
-            };
-            let mut status = 0u32;
-            let call_res = mft.ProcessOutput(0, std::slice::from_mut(&mut output), &raw mut status);
-            let _ = std::mem::ManuallyDrop::into_inner(output.pEvents);
-            let out_sample = std::mem::ManuallyDrop::into_inner(output.pSample).unwrap_or(sample);
-            match call_res {
-                Ok(()) => {}
-                Err(e)
-                    if hresult_code(&e) == MF_E_TRANSFORM_NEED_MORE_INPUT
-                        || hresult_code(&e) == MF_E_MORE_DATA =>
-                {
-                    return Ok(None);
-                }
-                Err(e) => return Err(mf_error("ProcessOutput", &e)),
+        let size = info.cbSize.max(1920 * 1080 * 3);
+        let sample = output_buffer(info.dwFlags, size, info.cbAlignment)?;
+        match process_output(mft, sample) {
+            Ok(Some(sample)) => return decoded_frame(mft, &sample).map(Some),
+            Ok(None) => return Ok(None),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => set_decoder_output_type(mft)?,
+            Err(e)
+                if hresult_code(&e) == MF_E_TRANSFORM_NEED_MORE_INPUT
+                    || hresult_code(&e) == MF_E_MORE_DATA =>
+            {
+                return Ok(None);
             }
-            let (width, height) = mft
-                .GetOutputCurrentType(0)
-                .ok()
-                .and_then(|mt| mt.GetUINT64(&MF_MT_FRAME_SIZE).ok())
-                .map_or((1920, 1080), |packed| {
-                    ((packed >> 32) as u16, (packed & 0xFFFF) as u16)
-                });
-            let guard = out_sample
-                .ConvertToContiguousBuffer()
-                .map_err(|e| mf_error("ConvertToContiguousBuffer", &e))?;
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut len = 0u32;
-            guard
-                .Lock(&raw mut ptr, None, Some(&raw mut len))
-                .map_err(|e| mf_error("Lock", &e))?;
-            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-            let _ = guard.Unlock();
-            Ok(crate::nv12::to_yuv422p(&bytes, width, height, pts_90khz))
+            Err(e) => return Err(mf_error("ProcessOutput", &e)),
         }
     }
+    Err(VtError::Codec(
+        "decoder output type did not stabilize".to_owned(),
+    ))
+}
+
+#[allow(unsafe_code)]
+fn decoded_frame(mft: &IMFTransform, sample: &IMFSample) -> Result<VideoFrame, VtError> {
+    // SAFETY: the successful output sample and the transform's output type
+    // remain valid until their respective interfaces are released.
+    let (size, time) = unsafe {
+        let media_type = mft
+            .GetOutputCurrentType(0)
+            .map_err(|e| mf_error("GetOutputCurrentType", &e))?;
+        let size = media_type
+            .GetUINT64(&MF_MT_FRAME_SIZE)
+            .map_err(|e| mf_error("decoded frame size", &e))?;
+        let time = sample
+            .GetSampleTime()
+            .map_err(|e| mf_error("sample time", &e))?;
+        (size, time)
+    };
+    let width = u16::try_from(size >> 32)
+        .map_err(|_| VtError::Codec("decoded frame width exceeds SDK limit".to_owned()))?;
+    let height = u16::try_from(size as u32)
+        .map_err(|_| VtError::Codec("decoded frame height exceeds SDK limit".to_owned()))?;
+    let pts = u32::try_from((i128::from(time) * 90 + 5_000) / 10_000)
+        .map_err(|_| VtError::Codec("decoded sample time exceeds SDK range".to_owned()))?;
+    let bytes = sample_bytes(sample)?;
+    crate::nv12::to_yuv422p(&bytes, width, height, pts)
+        .ok_or_else(|| VtError::Codec("invalid decoded NV12 frame".to_owned()))
 }
 
 #[allow(unsafe_code)]
@@ -525,6 +567,9 @@ fn configure_decoder(mft: &IMFTransform, profile: VtProfile) -> Result<(), VtErr
     let subtype = codec_guid(profile, false).ok_or(VtError::Unsupported("unsupported profile"))?;
     // SAFETY: the media types are MF-owned and `mft` is a valid transform.
     unsafe {
+        if let Ok(attrs) = mft.GetAttributes() {
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+        }
         let in_type: IMFMediaType =
             MFCreateMediaType().map_err(|e| mf_error("MFCreateMediaType", &e))?;
         in_type
@@ -535,22 +580,36 @@ fn configure_decoder(mft: &IMFTransform, profile: VtProfile) -> Result<(), VtErr
             .map_err(|e| mf_error("input subtype", &e))?;
         mft.SetInputType(0, &in_type, 0)
             .map_err(|e| mf_error("decoder SetInputType", &e))?;
-        let out_type: IMFMediaType =
-            MFCreateMediaType().map_err(|e| mf_error("MFCreateMediaType", &e))?;
-        out_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| mf_error("major type", &e))?;
-        out_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-            .map_err(|e| mf_error("output subtype", &e))?;
-        mft.SetOutputType(0, &out_type, 0)
-            .map_err(|e| mf_error("decoder SetOutputType", &e))?;
+        set_decoder_output_type(mft)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
             .map_err(|e| mf_error("begin streaming", &e))?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
             .map_err(|e| mf_error("start of stream", &e))?;
     }
     Ok(())
+}
+
+#[allow(unsafe_code)]
+fn set_decoder_output_type(mft: &IMFTransform) -> Result<(), VtError> {
+    // SAFETY: the transform owns stream 0 and returns valid COM media types.
+    unsafe {
+        for index in 0.. {
+            let media_type = match mft.GetOutputAvailableType(0, index) {
+                Ok(media_type) => media_type,
+                Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+                Err(e) => return Err(mf_error("GetOutputAvailableType", &e)),
+            };
+            let subtype = media_type
+                .GetGUID(&MF_MT_SUBTYPE)
+                .map_err(|e| mf_error("output subtype", &e))?;
+            if subtype == MFVideoFormat_NV12 {
+                return mft
+                    .SetOutputType(0, &media_type, 0)
+                    .map_err(|e| mf_error("decoder SetOutputType", &e));
+            }
+        }
+    }
+    Err(VtError::Unsupported("decoder does not offer NV12 output"))
 }
 
 #[cfg(test)]

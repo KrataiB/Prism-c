@@ -212,6 +212,8 @@ fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
     // A full RAW picture can overrun the loopback queue in a debug build.
     tx_cfg.pacing_mbps = Some(100);
     tx_cfg.drop_rate = drop_rate;
+    let diagnostics = codec == CodecKind::Raw
+        && std::env::var("PRISM_CI_RAW_DIAGNOSTICS").as_deref() == Ok("1");
 
     let rx_thread = thread::spawn(move || {
         let mut rx = bound.accept().unwrap();
@@ -219,7 +221,21 @@ fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
             prism_sdk::FramePolicy::DropIncomplete,
             Duration::from_secs(2),
         );
-        let got = rx.recv_frame(2000).unwrap().unwrap_or_else(|| {
+        let started = std::time::Instant::now();
+        let mut got = rx.recv_frame(2000).unwrap();
+        if diagnostics && got.is_none() {
+            eprintln!("Raw first read timed out: {:?}", rx.stats());
+            let remaining = Duration::from_secs(5).saturating_sub(started.elapsed());
+            got = rx.recv_frame(remaining.as_millis() as u32).unwrap();
+        }
+        if diagnostics {
+            eprintln!(
+                "Raw receive elapsed {:?}: {:?}",
+                started.elapsed(),
+                rx.stats()
+            );
+        }
+        let got = got.unwrap_or_else(|| {
             panic!("expected {codec:?} frame; receiver stats: {:?}", rx.stats())
         });
         rx.close();
@@ -227,7 +243,11 @@ fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
     });
 
     let mut tx = Sender::connect(tx_cfg).unwrap();
-    tx.send_frame(&VideoFrame::synthetic_1080p(0)).unwrap();
+    let started = std::time::Instant::now();
+    let report = tx.send_frame(&VideoFrame::synthetic_1080p(0)).unwrap();
+    if diagnostics {
+        eprintln!("Raw send elapsed {:?}: {report:?}", started.elapsed());
+    }
     let got = rx_thread.join().unwrap();
     tx.close();
     got

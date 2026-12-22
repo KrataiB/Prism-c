@@ -10,7 +10,8 @@ Use Rust 1.100.1 or later. The file `rust-toolchain.toml` pins the version.
 Use CPython 3.11 or later for the Noise interoperability check.
 `tools/requirements-dev.txt` locks the Python dependencies.
 
-Run these commands from the repository root.
+Run project verification in GitHub Actions. The commands below are for runner
+execution from the repository root. [Project rules](rules/project.md#tests-and-tooling)
 
 ```sh
 cargo build --workspace --all-targets
@@ -20,7 +21,8 @@ cargo run --release -p prism-bench
 ```
 
 The Noise verifier checks the Rust handshake against an independent Python
-implementation and the checked-in fixture. Run these commands from the repository root.
+implementation and the checked-in fixture. The CI job runs the equivalent of
+these commands from the repository root.
 
 ```sh
 python3 -m venv target/interop-venv
@@ -71,7 +73,7 @@ that the crate uses.
 ## Style
 
 - Format Rust with `rustfmt`. CI runs `cargo fmt --all --check`.
-- Run Clippy with `-D warnings`. The root `Cargo.toml` defines the workspace lints.
+- CI runs Clippy with `-D warnings`. The root `Cargo.toml` defines the workspace lints.
 - Use English in identifiers and comments. Use the errors in the `Status` registry.
 - Document ownership and buffer lifetimes. Keep packet processing bounded.
 - Check lengths against the datagram size before you write output.
@@ -84,15 +86,15 @@ that the crate uses.
 - For a bug fix, first write a test that fails.
 - Assert observable results with independent expected values. Use literal fixtures or the Python verifier where applicable.
 - Preserve byte-for-byte agreement with the independent Noise verifier when you change cryptographic implementation code.
-- Run `cargo test --workspace --all-targets` before you open a pull request.
-- Run the interop check before you open a pull request.
+- Verify the workspace tests and interoperability checks on the pull request's
+  GitHub Actions run.
 - Report skipped tests and tests that did not run separately from passing tests.
 
-Append `-- --test-threads=1` to the workspace and JPEG XS test commands to match
-CI's debug loopback runs. Concurrent debug tests can exhaust the receive budget
-with zero network packet loss. On disposable Linux runners, CI uses
-`net.core.rmem_max` to permit the SDK's 4 MiB socket receive buffer. A lower
-limit can cause packet loss in RAW loopback tests.
+CI appends `-- --test-threads=1` to the workspace and JPEG XS debug test commands.
+Concurrent debug tests can exhaust the receive budget with zero network packet
+loss. On disposable Linux runners, CI uses `net.core.rmem_max` to permit the
+SDK's 4 MiB socket receive buffer. A lower limit can cause packet loss in RAW
+loopback tests.
 
 ### Test files and outputs
 

@@ -228,9 +228,10 @@ mod tests {
         for profile in PROFILES {
             let mut cfg = base_cfg();
             cfg.profile = profile;
+            let require_h264 = profile == VtProfile::H264High && windows_ci();
             let mut enc = match VtEncoder::new(cfg) {
                 Ok(enc) => enc,
-                Err(VtError::Unsupported(_) | VtError::Codec(_)) => continue,
+                Err(VtError::Unsupported(_) | VtError::Codec(_)) if !require_h264 => continue,
                 Err(e) => panic!("{profile:?}: unexpected constructor error {e:?}"),
             };
 
@@ -248,9 +249,8 @@ mod tests {
                     assert_eq!(decoded.width, 320, "{profile:?}");
                     assert_eq!(decoded.height, 240, "{profile:?}");
                 }
-                // A decoder may legally buffer until it sees an IDR with
-                // parameter sets, and raw ProRes needs a format description.
-                Ok(None) | Err(VtError::Unsupported(_)) => {}
+                Ok(None) => assert!(!require_h264, "Windows H.264 IDR must decode"),
+                Err(VtError::Unsupported(_)) if !require_h264 => {}
                 Err(e) => panic!("{profile:?}: unexpected decode error {e:?}"),
             }
         }
@@ -271,13 +271,18 @@ mod tests {
         }
     }
 
+    fn windows_ci() -> bool {
+        cfg!(target_os = "windows") && std::env::var_os("GITHUB_ACTIONS").is_some()
+    }
+
     #[test]
     fn decoder_preserves_distinct_pts_across_frames() {
+        let require_h264 = windows_ci();
         let mut cfg = base_cfg();
         cfg.profile = VtProfile::H264High;
         let mut enc = match VtEncoder::new(cfg) {
             Ok(enc) => enc,
-            Err(VtError::Unsupported(_) | VtError::Codec(_)) => return,
+            Err(VtError::Unsupported(_) | VtError::Codec(_)) if !require_h264 => return,
             Err(e) => panic!("unexpected encoder error: {e:?}"),
         };
         let mut dec = VtDecoder::new(VtProfile::H264High);
@@ -287,13 +292,19 @@ mod tests {
             let frame = VideoFrame::blank(320, 240, pts).expect("blank frame");
             let unit = enc.encode_frame(&frame, i == 0).expect("encode");
             match dec.decode_annexb(&unit.data, unit.pts_90khz) {
-                Ok(Some(decoded)) => seen.push(decoded.pts_90khz),
+                Ok(Some(decoded)) => {
+                    assert_eq!((decoded.width, decoded.height), (320, 240));
+                    seen.push(decoded.pts_90khz);
+                }
                 Ok(None) => {}
-                Err(VtError::Unsupported(_)) => return,
+                Err(VtError::Unsupported(_)) if !require_h264 => return,
                 Err(e) => panic!("unexpected decode error: {e:?}"),
             }
         }
-        if seen.len() >= 2 {
+        if require_h264 {
+            assert!(seen.len() >= 2, "Windows H.264 produced {seen:?}");
+            assert_eq!(seen, pts_seq[..seen.len()]);
+        } else if seen.len() >= 2 {
             assert_eq!(seen.windows(2).filter(|w| w[0] == w[1]).count(), 0);
         }
     }
