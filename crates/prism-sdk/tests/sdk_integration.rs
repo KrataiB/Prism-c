@@ -218,7 +218,9 @@ fn round_trip(codec: CodecKind, frame: &VideoFrame) -> prism_sdk::ReceivedFrame 
             prism_sdk::FramePolicy::DropIncomplete,
             Duration::from_secs(2),
         );
-        let got = rx.recv_frame(2000).unwrap().unwrap_or_else(|| {
+        // Raw must send the full uncompressed picture on shared debug runners.
+        let timeout_ms = if codec == CodecKind::Raw { 5_000 } else { 2_000 };
+        let got = rx.recv_frame(timeout_ms).unwrap().unwrap_or_else(|| {
             panic!("expected {codec:?} frame; receiver stats: {:?}", rx.stats())
         });
         rx.close();
