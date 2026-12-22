@@ -10,6 +10,7 @@
 use std::sync::OnceLock;
 
 use prism_sdk::VideoFrame;
+use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
@@ -507,7 +508,8 @@ impl VtDecoder {
 
 #[allow(unsafe_code)]
 fn drain_decoded(mft: &IMFTransform) -> Result<Option<VideoFrame>, VtError> {
-    for _ in 0..2 {
+    let mut remaining_changes = 2;
+    loop {
         // SAFETY: stream 0 is the transform's output stream. Query its
         // requirements again after a format change.
         let info = unsafe { mft.GetOutputStreamInfo(0) }
@@ -517,7 +519,13 @@ fn drain_decoded(mft: &IMFTransform) -> Result<Option<VideoFrame>, VtError> {
         match process_output(mft, sample) {
             Ok(Some(sample)) => return decoded_frame(mft, &sample).map(Some),
             Ok(None) => return Ok(None),
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => set_decoder_output_type(mft)?,
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                if remaining_changes == 0 {
+                    return Err(mf_error("decoder output type did not stabilize", &e));
+                }
+                set_decoder_output_type(mft, false)?;
+                remaining_changes -= 1;
+            }
             Err(e)
                 if hresult_code(&e) == MF_E_TRANSFORM_NEED_MORE_INPUT
                     || hresult_code(&e) == MF_E_MORE_DATA =>
@@ -527,9 +535,6 @@ fn drain_decoded(mft: &IMFTransform) -> Result<Option<VideoFrame>, VtError> {
             Err(e) => return Err(mf_error("ProcessOutput", &e)),
         }
     }
-    Err(VtError::Codec(
-        "decoder output type did not stabilize".to_owned(),
-    ))
 }
 
 #[allow(unsafe_code)]
@@ -577,7 +582,7 @@ fn configure_decoder(mft: &IMFTransform, profile: VtProfile) -> Result<(), VtErr
             .map_err(|e| mf_error("input subtype", &e))?;
         mft.SetInputType(0, &in_type, 0)
             .map_err(|e| mf_error("decoder SetInputType", &e))?;
-        set_decoder_output_type(mft)?;
+        set_decoder_output_type(mft, true)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
             .map_err(|e| mf_error("begin streaming", &e))?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
@@ -587,13 +592,16 @@ fn configure_decoder(mft: &IMFTransform, profile: VtProfile) -> Result<(), VtErr
 }
 
 #[allow(unsafe_code)]
-fn set_decoder_output_type(mft: &IMFTransform) -> Result<(), VtError> {
-    // SAFETY: the transform owns stream 0 and returns valid COM media types.
+fn set_decoder_output_type(mft: &IMFTransform, initial: bool) -> Result<(), VtError> {
+    // SAFETY: the transform owns stream 0. Enumerated and newly created media
+    // types are valid COM objects and live through SetOutputType.
     unsafe {
         for index in 0.. {
             let media_type = match mft.GetOutputAvailableType(0, index) {
                 Ok(media_type) => media_type,
-                Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+                Err(e) if e.code() == MF_E_NO_MORE_TYPES || initial && e.code() == E_NOTIMPL => {
+                    break;
+                }
                 Err(e) => return Err(mf_error("GetOutputAvailableType", &e)),
             };
             let subtype = media_type
@@ -604,6 +612,18 @@ fn set_decoder_output_type(mft: &IMFTransform) -> Result<(), VtError> {
                     .SetOutputType(0, &media_type, 0)
                     .map_err(|e| mf_error("decoder SetOutputType", &e));
             }
+        }
+        if initial {
+            let media_type = MFCreateMediaType().map_err(|e| mf_error("MFCreateMediaType", &e))?;
+            media_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| mf_error("major type", &e))?;
+            media_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                .map_err(|e| mf_error("output subtype", &e))?;
+            return mft
+                .SetOutputType(0, &media_type, 0)
+                .map_err(|e| mf_error("decoder SetOutputType", &e));
         }
     }
     Err(VtError::Unsupported("decoder does not offer NV12 output"))
@@ -643,6 +663,41 @@ mod tests {
         let annexb = to_annexb(&avcc);
         assert_eq!(annexb, [0, 0, 0, 1, 0x65, 0xAA, 0xBB]);
         assert_eq!(split_annexb(&annexb), vec![&nal[..]]);
+    }
+
+    #[test]
+    fn h264_decoder_updates_dimensions_on_a_new_sequence() {
+        let mut decoder = VtDecoder::new(VtProfile::H264High);
+        for (width, height, first_pts) in [(320, 240, 0), (640, 480, 12_000)] {
+            let encoder = VtEncoder::new(VtEncoderConfig {
+                width: u32::from(width),
+                height: u32::from(height),
+                fps_num: 30,
+                fps_den: 1,
+                profile: VtProfile::H264High,
+                bitrate_bps: 1_000_000,
+                keyframe_interval: 30,
+                require_hardware: false,
+            });
+            let mut encoder = match encoder {
+                Ok(encoder) => encoder,
+                Err(VtError::Unsupported(_)) if !crate::tests::windows_ci() => return,
+                Err(e) => panic!("H.264 encoder: {e:?}"),
+            };
+            let mut decoded_sequence = false;
+            for index in 0..4 {
+                let pts = first_pts + index * 3_000;
+                let frame = VideoFrame::blank(width, height, pts).unwrap();
+                let unit = encoder.encode_frame(&frame, index == 0).unwrap();
+                if let Some(frame) = decoder.decode_annexb(&unit.data, pts).unwrap()
+                    && frame.pts_90khz >= first_pts
+                {
+                    assert_eq!((frame.width, frame.height), (width, height));
+                    decoded_sequence = true;
+                }
+            }
+            assert!(decoded_sequence, "expected decoded {width}x{height} output");
+        }
     }
 
     #[test]

@@ -273,7 +273,7 @@ mod tests {
         }
     }
 
-    fn windows_ci() -> bool {
+    pub(super) fn windows_ci() -> bool {
         cfg!(target_os = "windows") && std::env::var_os("GITHUB_ACTIONS").is_some()
     }
 
