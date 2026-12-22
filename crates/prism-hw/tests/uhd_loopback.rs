@@ -80,7 +80,7 @@ fn video_uhd_round_trip(width: u16, height: u16) {
             .decode_pixel_buffer(&unit.payload, unit.pts_90khz)
             .unwrap()
             .unwrap();
-        rx.report_decode(unit.frame_id, 0, true).unwrap();
+        rx.finish_access_unit(unit, true).unwrap();
         assert_eq!(
             (usize::from(width), usize::from(height)),
             (decoded.width(), decoded.height())
@@ -155,16 +155,16 @@ fn videotoolbox_sustained_prism_loopback() {
                     let origin = *start.get_or_insert_with(|| start_rx.recv().unwrap());
                     let native = decoder.decode_pixel_buffer(&unit.payload, unit.pts_90khz);
                     let ok = matches!(native, Ok(Some(_)));
-                    rx.report_decode(unit.frame_id, 0, ok).unwrap();
+                    let frame_id = unit.frame_id;
+                    rx.finish_access_unit(unit, ok).unwrap();
                     if ok {
                         completed += 1;
-                        let scheduled = origin
-                            + Duration::from_nanos(u64::from(unit.frame_id) * 1_000_000_000 / 60);
+                        let scheduled =
+                            origin + Duration::from_nanos(u64::from(frame_id) * 1_000_000_000 / 60);
                         let interval = Instant::now().saturating_duration_since(scheduled);
                         let bucket = (interval.as_micros() / 100).min(1000) as usize;
                         histogram[bucket] += 1;
                     }
-                    rx.recycle_access_unit(unit);
                 }
                 Ok(None) | Err(SdkError::Closed) => break,
                 Err(error) => panic!("soak receive failed: {error}"),

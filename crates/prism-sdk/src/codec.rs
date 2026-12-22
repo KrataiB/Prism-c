@@ -508,17 +508,9 @@ impl VideoCodec for ExternalCodec {
 pub fn build_codec(kind: CodecKind) -> Result<Box<dyn VideoCodec>> {
     match kind {
         CodecKind::Raw => Ok(Box::new(RawCodec)),
-        CodecKind::L2 => Ok(Box::new(LosslessAdapter::new(
-            CodecProfile::L2,
-            LosslessCodec::L2,
-        ))),
-        CodecKind::L3 => Ok(Box::new(LosslessAdapter::new(
-            CodecProfile::L3,
-            LosslessCodec::L3,
-        ))),
-        CodecKind::T4 => Ok(Box::new(LosslessAdapter::new(
-            CodecProfile::T4,
-            LosslessCodec::T4,
+        CodecKind::L2 | CodecKind::L3 | CodecKind::T4 => Ok(Box::new(LosslessAdapter::new(
+            kind.profile(),
+            kind.lossless_codec().expect("native lossless codec"),
         ))),
         #[cfg(feature = "jpegxs")]
         CodecKind::JpegXs(cfg) => Ok(Box::new(JpegXsCodec::new(cfg)?)),

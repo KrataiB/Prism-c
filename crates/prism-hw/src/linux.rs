@@ -694,57 +694,10 @@ impl V4l2M2m {
     }
 }
 
-fn yuv422p_to_nv12(frame: &VideoFrame) -> Vec<u8> {
-    let w = usize::from(frame.width);
-    let h = usize::from(frame.height);
-    let cw = w / 2;
-    let ch = h / 2;
-    let mut out = vec![0u8; w * h + 2 * cw * ch];
-    out[..w * h].copy_from_slice(&frame.y[..w * h]);
-    let uv = &mut out[w * h..];
-    for r in 0..ch {
-        let (r0, r1) = (r * 2, (r * 2) + 1);
-        for x in 0..cw {
-            let u = (u16::from(frame.u[r0 * cw + x]) + u16::from(frame.u[r1 * cw + x]) + 1) >> 1;
-            let v = (u16::from(frame.v[r0 * cw + x]) + u16::from(frame.v[r1 * cw + x]) + 1) >> 1;
-            uv[(r * cw + x) * 2] = u as u8;
-            uv[(r * cw + x) * 2 + 1] = v as u8;
-        }
-    }
-    out
-}
-
-fn nv12_to_yuv422p(data: &[u8], width: u16, height: u16, pts_90khz: u32) -> Option<VideoFrame> {
-    if width == 0 || height == 0 || (width & 1) != 0 || (height & 1) != 0 {
-        return None;
-    }
-    let w = usize::from(width);
-    let h = usize::from(height);
-    let cw = w / 2;
-    let ch = h / 2;
-    if data.len() < w * h + 2 * cw * ch {
-        return None;
-    }
-    let y = data[..w * h].to_vec();
-    let uv = &data[w * h..];
-    let mut u = vec![0u8; cw * h];
-    let mut v = vec![0u8; cw * h];
-    for r in 0..ch {
-        for x in 0..cw {
-            let uu = uv[(r * cw + x) * 2];
-            let vv = uv[(r * cw + x) * 2 + 1];
-            u[(2 * r) * cw + x] = uu;
-            u[((2 * r) + 1) * cw + x] = uu;
-            v[(2 * r) * cw + x] = vv;
-            v[((2 * r) + 1) * cw + x] = vv;
-        }
-    }
-    VideoFrame::from_planes(width, height, y, u, v, pts_90khz).ok()
-}
-
 /// V4L2 encoder.
 pub struct VtEncoder {
     engine: V4l2M2m,
+    nv12: Vec<u8>,
     profile: VtProfile,
     bitrate_bps: u32,
 }
@@ -774,6 +727,7 @@ impl VtEncoder {
         let engine = V4l2M2m::open(fd, cfg.width, cfg.height, coded, Some(cfg.bitrate_bps))?;
         Ok(Self {
             engine,
+            nv12: Vec::new(),
             profile: cfg.profile,
             bitrate_bps: cfg.bitrate_bps,
         })
@@ -811,10 +765,11 @@ impl VtEncoder {
             ));
         }
         let t0 = std::time::Instant::now();
+        crate::nv12::from_yuv422p(frame, &mut self.nv12)?;
         if force_keyframe {
             set_control(self.engine.fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)?;
         }
-        let data = self.engine.process(&yuv422p_to_nv12(frame))?;
+        let data = self.engine.process(&self.nv12)?;
         let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let is_idr = crate::annexb::contains_refresh(&data, self.profile.is_hevc());
         Ok(EncodedUnit {
@@ -905,7 +860,7 @@ impl VtDecoder {
             u16::try_from(engine.height)
                 .map_err(|_| VtError::InvalidConfig("decoder height overflow"))?,
         );
-        Ok(nv12_to_yuv422p(&raw, w, h, pts_90khz))
+        Ok(crate::nv12::to_yuv422p(&raw, w, h, pts_90khz))
     }
 }
 
@@ -924,14 +879,15 @@ mod tests {
     #[test]
     fn nv12_conversion_preserves_luma() {
         let frame = VideoFrame::synthetic_1080p(0);
-        let nv12 = yuv422p_to_nv12(&frame);
+        let mut nv12 = Vec::new();
+        crate::nv12::from_yuv422p(&frame, &mut nv12).unwrap();
         assert_eq!(nv12.len(), 1920 * 1080 + 2 * 960 * 540);
-        let back = nv12_to_yuv422p(&nv12, 1920, 1080, 0).expect("nv12 conversion");
+        let back = crate::nv12::to_yuv422p(&nv12, 1920, 1080, 0).expect("nv12 conversion");
         assert_eq!(back.y, frame.y);
 
         let small = VideoFrame::blank(320, 240, 15).expect("blank");
-        let small_nv12 = yuv422p_to_nv12(&small);
-        let small_back = nv12_to_yuv422p(&small_nv12, 320, 240, 15).expect("320x240");
+        crate::nv12::from_yuv422p(&small, &mut nv12).unwrap();
+        let small_back = crate::nv12::to_yuv422p(&nv12, 320, 240, 15).expect("320x240");
         assert_eq!(
             (small_back.width, small_back.height, small_back.pts_90khz),
             (320, 240, 15)

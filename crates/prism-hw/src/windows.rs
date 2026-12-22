@@ -134,6 +134,7 @@ fn mf_error(context: &str, err: &windows::core::Error) -> VtError {
 pub struct VtEncoder {
     mft: IMFTransform,
     cfg: VtEncoderConfig,
+    nv12: Vec<u8>,
     configured: bool,
 }
 
@@ -165,6 +166,7 @@ impl VtEncoder {
         Ok(Self {
             mft,
             cfg,
+            nv12: Vec::new(),
             configured: false,
         })
     }
@@ -255,8 +257,8 @@ impl VtEncoder {
             self.configure()?;
         }
         let t0 = std::time::Instant::now();
-        let nv12 = yuv422p_to_nv12(frame);
-        let sample = create_sample(&nv12)?;
+        crate::nv12::from_yuv422p(frame, &mut self.nv12)?;
+        let sample = create_sample(&self.nv12)?;
         // SAFETY: `sample` carries the initialized NV12 bytes created above.
         unsafe {
             sample
@@ -360,26 +362,6 @@ fn create_sample(data: &[u8]) -> Result<IMFSample, VtError> {
             .map_err(|e| mf_error("AddBuffer", &e))?;
         Ok(sample)
     }
-}
-
-fn yuv422p_to_nv12(frame: &VideoFrame) -> Vec<u8> {
-    let w = usize::from(frame.width);
-    let h = usize::from(frame.height);
-    let cw = w / 2;
-    let ch = h / 2;
-    let mut out = vec![0u8; w * h + 2 * cw * ch];
-    out[..w * h].copy_from_slice(&frame.y[..w * h]);
-    let uv = &mut out[w * h..];
-    for r in 0..ch {
-        let (r0, r1) = (r * 2, (r * 2) + 1);
-        for x in 0..cw {
-            let u = (u16::from(frame.u[r0 * cw + x]) + u16::from(frame.u[r1 * cw + x]) + 1) >> 1;
-            let v = (u16::from(frame.v[r0 * cw + x]) + u16::from(frame.v[r1 * cw + x]) + 1) >> 1;
-            uv[(r * cw + x) * 2] = u as u8;
-            uv[(r * cw + x) * 2 + 1] = v as u8;
-        }
-    }
-    out
 }
 
 /// Normalizes MF output (Annex B from encoders, AVCC from some transforms).
@@ -533,7 +515,7 @@ impl VtDecoder {
                 .map_err(|e| mf_error("Lock", &e))?;
             let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             let _ = guard.Unlock();
-            Ok(nv12_to_yuv422p(&bytes, width, height, pts_90khz))
+            Ok(crate::nv12::to_yuv422p(&bytes, width, height, pts_90khz))
         }
     }
 }
@@ -571,34 +553,6 @@ fn configure_decoder(mft: &IMFTransform, profile: VtProfile) -> Result<(), VtErr
     Ok(())
 }
 
-fn nv12_to_yuv422p(data: &[u8], width: u16, height: u16, pts_90khz: u32) -> Option<VideoFrame> {
-    if width == 0 || height == 0 || (width & 1) != 0 || (height & 1) != 0 {
-        return None;
-    }
-    let w = usize::from(width);
-    let h = usize::from(height);
-    let cw = w / 2;
-    let ch = h / 2;
-    if data.len() < w * h + 2 * cw * ch {
-        return None;
-    }
-    let y = data[..w * h].to_vec();
-    let uv = &data[w * h..];
-    let mut u = vec![0u8; cw * h];
-    let mut v = vec![0u8; cw * h];
-    for r in 0..ch {
-        for x in 0..cw {
-            let uu = uv[(r * cw + x) * 2];
-            let vv = uv[(r * cw + x) * 2 + 1];
-            u[(2 * r) * cw + x] = uu;
-            u[((2 * r) + 1) * cw + x] = uu;
-            v[(2 * r) * cw + x] = vv;
-            v[((2 * r) + 1) * cw + x] = vv;
-        }
-    }
-    VideoFrame::from_planes(width, height, y, u, v, pts_90khz).ok()
-}
-
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests {
@@ -608,15 +562,16 @@ mod tests {
     #[test]
     fn nv12_conversion_preserves_luma_and_chroma_row_pairs() {
         let frame = VideoFrame::synthetic_1080p(0);
-        let nv12 = yuv422p_to_nv12(&frame);
+        let mut nv12 = Vec::new();
+        crate::nv12::from_yuv422p(&frame, &mut nv12).unwrap();
         assert_eq!(nv12.len(), 1920 * 1080 + 2 * 960 * 540);
-        let back = nv12_to_yuv422p(&nv12, 1920, 1080, 0).expect("nv12 conversion");
+        let back = crate::nv12::to_yuv422p(&nv12, 1920, 1080, 0).expect("nv12 conversion");
         assert_eq!(back.y, frame.y);
         assert_eq!(back.u[..960], frame.u[..960]);
 
         let small = VideoFrame::blank(320, 240, 42).expect("blank");
-        let small_nv12 = yuv422p_to_nv12(&small);
-        let small_back = nv12_to_yuv422p(&small_nv12, 320, 240, 42).expect("320x240 nv12");
+        crate::nv12::from_yuv422p(&small, &mut nv12).unwrap();
+        let small_back = crate::nv12::to_yuv422p(&nv12, 320, 240, 42).expect("320x240 nv12");
         assert_eq!(
             (small_back.width, small_back.height, small_back.pts_90khz),
             (320, 240, 42)

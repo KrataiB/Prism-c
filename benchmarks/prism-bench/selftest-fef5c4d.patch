@@ -1,0 +1,180 @@
+diff --git a/apps/prism-cli/src/main.rs b/apps/prism-cli/src/main.rs
+--- a/apps/prism-cli/src/main.rs
++++ b/apps/prism-cli/src/main.rs
+@@ -258,7 +258,7 @@ fn stats_ms(vals: &[u64]) -> (f64, f64, f64) {
+     (
+         s[s.len() / 2] as f64 / 1e6,
+         s[(s.len() * 95) / 100] as f64 / 1e6,
+-        s[s.len() - 1] as f64 / 1e6,
++        s[(s.len() * 99) / 100] as f64 / 1e6,
+     )
+ }
+
+@@ -572,19 +572,38 @@ fn send_software_frame(
+     }
+ }
+
++struct SoftwareFrame {
++    id: u32,
++    complete: bool,
++    first_strip_at: Option<Instant>,
++    frame: InputFrame,
++}
++
++impl SoftwareFrame {
++    fn from_received<F>(
++        received: prism_sdk::ReceivedFrame<F>,
++        wrap: impl FnOnce(F) -> InputFrame,
++    ) -> Self {
++        Self {
++            id: received.frame_id,
++            complete: received.is_complete(),
++            first_strip_at: received.first_strip_at,
++            frame: wrap(received.frame),
++        }
++    }
++}
++
+ fn recv_software_frame(
+     rx: &mut Receiver,
+     pixel_format: PixelFormat,
+     timeout_ms: u32,
+-) -> prism_sdk::Result<Option<(u32, bool, InputFrame)>> {
++) -> prism_sdk::Result<Option<SoftwareFrame>> {
+     if pixel_format == PixelFormat::Nv12 {
+-        rx.recv_frame_buffer(timeout_ms).map(|received| {
+-            received.map(|r| (r.frame_id, r.is_complete(), InputFrame::Nv12(r.frame)))
+-        })
++        rx.recv_frame_buffer(timeout_ms)
++            .map(|received| received.map(|r| SoftwareFrame::from_received(r, InputFrame::Nv12)))
+     } else {
+-        rx.recv_frame(timeout_ms).map(|received| {
+-            received.map(|r| (r.frame_id, r.is_complete(), InputFrame::Planar(r.frame)))
+-        })
++        rx.recv_frame(timeout_ms)
++            .map(|received| received.map(|r| SoftwareFrame::from_received(r, InputFrame::Planar)))
+     }
+ }
+
+@@ -660,6 +679,7 @@ fn cmd_selftest(opt: &Opts) -> Result<ExitCode, String> {
+         let mut pixel_errors = 0usize;
+         let mut pts_errors = 0usize;
+         let mut e2e_ns = Vec::with_capacity(num_frames);
++        let mut first_strip_ns = Vec::with_capacity(num_frames);
+         let mut psnr: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(num_frames));
+         match resolved {
+             ResolvedCodec::Hw(profile) => {
+@@ -720,8 +740,13 @@ fn cmd_selftest(opt: &Opts) -> Result<ExitCode, String> {
+             }
+             ResolvedCodec::Sw(_) => loop {
+                 match recv_software_frame(&mut rx, pixel_format, 400) {
+-                    Ok(Some((frame_id, complete, frame))) => {
+-                        let fidx = frame_id as usize;
++                    Ok(Some(SoftwareFrame {
++                        id,
++                        complete,
++                        first_strip_at,
++                        frame,
++                    })) => {
++                        let fidx = id as usize;
+                         if fidx >= num_frames {
+                             continue;
+                         }
+@@ -732,6 +757,14 @@ fn cmd_selftest(opt: &Opts) -> Result<ExitCode, String> {
+                             let s_ns = rx_starts[fidx].load(Ordering::Acquire);
+                             if s_ns > 0 && now_ns >= s_ns {
+                                 e2e_ns.push(now_ns - s_ns);
++                                if let Some(strip_at) = first_strip_at {
++                                    let strip_ns =
++                                        u64::try_from(strip_at.duration_since(origin).as_nanos())
++                                            .unwrap_or(u64::MAX);
++                                    if let Some(latency) = strip_ns.checked_sub(s_ns) {
++                                        first_strip_ns.push(latency);
++                                    }
++                                }
+                             }
+                             let reference = selftest_reference(&rx_refs, fidx, format)?;
+                             pts_errors += usize::from(frame.pts_90khz() != reference.pts_90khz());
+@@ -768,7 +801,15 @@ fn cmd_selftest(opt: &Opts) -> Result<ExitCode, String> {
+         }
+         let st = rx.stats();
+         rx.close();
+-        Ok((complete_frames, pixel_errors, pts_errors, e2e_ns, psnr, st))
++        Ok((
++            complete_frames,
++            pixel_errors,
++            pts_errors,
++            e2e_ns,
++            first_strip_ns,
++            psnr,
++            st,
++        ))
+     });
+
+     let mut tx = connect_sender(tx_cfg, pixel_format).map_err(|e| e.to_string())?;
+@@ -811,15 +852,16 @@ fn cmd_selftest(opt: &Opts) -> Result<ExitCode, String> {
+     let final_rate = tx.rate_recommendation();
+     tx.close();
+
+-    let (complete_frames, pixel_errors, pts_errors, e2e_ns, psnr, rx_st) = rx_handle
+-        .join()
+-        .map_err(|_| "receiver thread panicked".to_owned())??;
++    let (complete_frames, pixel_errors, pts_errors, e2e_ns, first_strip_ns, psnr, rx_st) =
++        rx_handle
++            .join()
++            .map_err(|_| "receiver thread panicked".to_owned())??;
+     let wire_ipv4 = tx_st.wire_payload_bytes + tx_st.packets_sent * 28;
+     #[allow(clippy::cast_precision_loss)]
+     let wire_mbps = wire_ipv4 as f64 * 8.0
+         / (num_frames as f64 / (f64::from(fps_num) / f64::from(fps_den)))
+         / 1e6;
+-    let (e2e_med, e2e_p95, _) = stats_ms(&e2e_ns);
++    let (e2e_med, e2e_p95, e2e_p99) = stats_ms(&e2e_ns);
+     let frame_budget_ns = 1_000_000_000 * u64::from(fps_den) / u64::from(fps_num);
+     let e2e_deadline_misses =
+         num_frames - e2e_ns.iter().filter(|&&ns| ns <= frame_budget_ns).count();
+@@ -831,6 +873,8 @@ fn cmd_selftest(opt: &Opts) -> Result<ExitCode, String> {
+     let passed = complete_frames == num_frames && pixel_errors == 0 && pts_errors == 0;
+
+     if opt.json {
++        let (first_strip_med, first_strip_p95, first_strip_p99) = stats_ms(&first_strip_ns);
++        let first_strip_sampled = !first_strip_ns.is_empty();
+         println!(
+             "{}",
+             json!({
+@@ -849,8 +893,13 @@ fn cmd_selftest(opt: &Opts) -> Result<ExitCode, String> {
+                 "packets_dropped": tx_st.packets_dropped,
+                 "strips_repaired": rx_st.strips_repaired,
+                 "wire_ipv4_mbps": wire_mbps,
+                 "e2e_ms_med": e2e_med,
+                 "e2e_ms_p95": e2e_p95,
++                "e2e_ms_p99": e2e_p99,
++                "first_strip_samples": first_strip_ns.len(),
++                "first_strip_ms_med": first_strip_sampled.then_some(first_strip_med),
++                "first_strip_ms_p95": first_strip_sampled.then_some(first_strip_p95),
++                "first_strip_ms_p99": first_strip_sampled.then_some(first_strip_p99),
+                 "psnr_y_db": avg_psnr_y,
+                 "psnr_u_db": avg_psnr_u,
+                 "psnr_v_db": avg_psnr_v,
+@@ -1106,7 +1155,7 @@ fn recv(opt: &Opts, cancelled: &AtomicBool) -> Result<ExitCode, String> {
+                     break;
+                 }
+                 match recv_software_frame(&mut rx, pixel_format, 100) {
+-                    Ok(Some((_, _, frame))) => {
++                    Ok(Some(SoftwareFrame { frame, .. })) => {
+                         last_frame = Instant::now();
+                         got += 1;
+                         if let Some(out) = sink.as_mut() {
+@@ -1467,6 +1516,12 @@ fn doctor_bounds_a_hung_ffmpeg() {
+         assert!(checks.iter().all(|(_, ok, _)| !ok));
+     }
+
++    #[test]
++    fn latency_summary_reports_p99_without_using_the_maximum() {
++        let samples: Vec<_> = (1..=200).rev().map(|ms| ms * 1_000_000).collect();
++        assert_eq!(stats_ms(&samples), (101.0, 191.0, 199.0));
++    }
++
+     #[test]
+     fn receiver_uses_default_bind_unless_explicitly_supplied() {
+         let mut opt = Opts::default();

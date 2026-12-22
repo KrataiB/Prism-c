@@ -346,11 +346,33 @@ impl FrameSource {
     }
 }
 
+fn read_frame_planes<const N: usize>(
+    input: &mut impl Read,
+    mut planes: [&mut [u8]; N],
+) -> Result<bool, String> {
+    let (first, rest) = planes[0].split_at_mut(1);
+    match input.read_exact(first) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(format!("ffmpeg pipe read failed: {e}")),
+    }
+    input
+        .read_exact(rest)
+        .map_err(|e| format!("incomplete ffmpeg frame: {e}"))?;
+    for plane in &mut planes[1..] {
+        input
+            .read_exact(plane)
+            .map_err(|e| format!("incomplete ffmpeg frame: {e}"))?;
+    }
+    Ok(true)
+}
+
 /// Persistent `ffmpeg` decoder reading 1080p raw frames from stdout.
 pub struct FfmpegReader {
     child: FfmpegChild,
     stdout: ChildStdout,
     buf: Vec<u8>,
+    frame_bytes: usize,
     format: VideoFormat,
     timestamps: Option<FrameTimestamps>,
     idx: usize,
@@ -391,7 +413,8 @@ impl FfmpegReader {
         Ok(Self {
             child,
             stdout,
-            buf: vec![0; format.frame_bytes().map_err(|e| e.to_string())?],
+            buf: Vec::new(),
+            frame_bytes: format.frame_bytes().map_err(|e| e.to_string())?,
             format,
             timestamps,
             idx: 0,
@@ -399,35 +422,44 @@ impl FfmpegReader {
     }
 
     pub fn next_raw_frame(&mut self) -> Result<Option<(u32, &[u8])>, String> {
-        match self.stdout.read_exact(&mut self.buf[..1]) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(format!("ffmpeg pipe read failed: {e}")),
+        self.buf.resize(self.frame_bytes, 0);
+        if !read_frame_planes(&mut self.stdout, [self.buf.as_mut_slice()])? {
+            return Ok(None);
         }
-        self.stdout
-            .read_exact(&mut self.buf[1..])
-            .map_err(|e| format!("incomplete ffmpeg frame: {e}"))?;
+        Ok(Some((self.next_pts()?, &self.buf)))
+    }
+
+    fn next_pts(&mut self) -> Result<u32, String> {
         let pts = match &mut self.timestamps {
             Some(timestamps) => timestamps.next_pts()?,
             None => nominal_pts(self.idx, self.format.fps_num, self.format.fps_den),
         };
         self.idx += 1;
-        Ok(Some((pts, &self.buf)))
+        Ok(pts)
     }
 
     fn next_frame(&mut self) -> Result<Option<InputFrame>, String> {
         let format = self.format;
-        self.next_raw_frame()?
-            .map(|(pts, bytes)| {
-                if format.pixel_format == PixelFormat::Nv12 {
-                    FrameBuffer::new(format, pts, bytes.to_vec()).map(InputFrame::Nv12)
-                } else {
-                    VideoFrame::from_tight_yuv422p(format.width, format.height, bytes, pts)
-                        .map(InputFrame::Planar)
-                }
+        if format.pixel_format == PixelFormat::Nv12 {
+            let mut bytes = vec![0; self.frame_bytes];
+            if !read_frame_planes(&mut self.stdout, [bytes.as_mut_slice()])? {
+                return Ok(None);
+            }
+            FrameBuffer::new(format, self.next_pts()?, bytes)
+                .map(|frame| Some(InputFrame::Nv12(frame)))
                 .map_err(|e| e.to_string())
-            })
-            .transpose()
+        } else {
+            let mut frame =
+                VideoFrame::blank(format.width, format.height, 0).map_err(|e| e.to_string())?;
+            if !read_frame_planes(
+                &mut self.stdout,
+                [frame.y.as_mut_slice(), &mut frame.u, &mut frame.v],
+            )? {
+                return Ok(None);
+            }
+            frame.pts_90khz = self.next_pts()?;
+            Ok(Some(InputFrame::Planar(frame)))
+        }
     }
 
     pub fn finish(mut self) -> Result<(), String> {
@@ -742,4 +774,28 @@ pub fn build_multiview_mp4(
         return Err("ffmpeg multiview generation failed".to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_frame_planes;
+
+    #[test]
+    fn reads_planes_without_crossing_frame_boundaries() {
+        let mut input = b"abcdUVefghWX".as_slice();
+        let (mut y, mut u, mut v) = ([0; 4], [0], [0]);
+        assert!(read_frame_planes(&mut input, [&mut y, &mut u, &mut v]).unwrap());
+        assert_eq!((y, u, v), (*b"abcd", *b"U", *b"V"));
+        assert!(read_frame_planes(&mut input, [&mut y, &mut u, &mut v]).unwrap());
+        assert_eq!((y, u, v), (*b"efgh", *b"W", *b"X"));
+        assert!(!read_frame_planes(&mut input, [&mut y, &mut u, &mut v]).unwrap());
+    }
+
+    #[test]
+    fn reports_truncated_chroma_as_an_incomplete_frame() {
+        let mut input = b"abcdU".as_slice();
+        let (mut y, mut u, mut v) = ([0; 4], [0], [0]);
+        let error = read_frame_planes(&mut input, [&mut y, &mut u, &mut v]).unwrap_err();
+        assert!(error.starts_with("incomplete ffmpeg frame:"), "{error}");
+    }
 }

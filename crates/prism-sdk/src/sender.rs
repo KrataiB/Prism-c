@@ -10,7 +10,7 @@ use prism::media::wire as media_wire;
 use prism::pacing::pacer::{PaceClock, Pacer};
 use prism::protocol::{self, GeometryId, HsType, MsgType, PixelFormat};
 use prism::types::{Status, frame_diff};
-use prism::{control, negotiation, session};
+use prism::{control, session};
 use prism_platform::clock;
 use prism_platform::random::OsRandom;
 use prism_platform::udp;
@@ -99,6 +99,38 @@ fn access_unit_fec(bytes: usize, mtu: u16, preferred: FecMode, fallback: FecMode
     }
 }
 
+fn send_ready_strips(
+    count: u8,
+    top: &[u8],
+    encode: impl Fn(u8) -> Result<Vec<u8>> + Sync,
+    mut emit: impl FnMut(u8, &[u8], bool) -> Result<()>,
+) -> Result<u64> {
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let (ready, completed) = std::sync::mpsc::sync_channel(usize::from(count - 1));
+        for id in 1..count {
+            let ready = ready.clone();
+            let encode = &encode;
+            scope.spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(id)))
+                    .unwrap_or_else(|_| Err(SdkError::Codec("encoder thread panicked".to_owned())));
+                let _ = ready.send((id, outcome, Instant::now()));
+            });
+        }
+        drop(ready);
+        emit(0, top, false)?;
+        let mut last_ready = started;
+        for position in 1..count {
+            let (id, data, encoded_at) = completed.recv().map_err(|_| {
+                SdkError::Codec("encoder workers stopped before finishing the picture".to_owned())
+            })?;
+            last_ready = last_ready.max(encoded_at);
+            emit(id, &data?, position + 1 == count)?;
+        }
+        Ok(u64::try_from(last_ready.duration_since(started).as_nanos()).unwrap_or(u64::MAX))
+    })
+}
+
 /// Per-frame transmission summary returned by [`Sender::send_frame`] or
 /// [`Sender::send_access_unit`].
 ///
@@ -147,6 +179,7 @@ pub struct Sender {
     frame_id: u32,
     stale_idr_mask: u64,
     strip_buf: Vec<u8>,
+    native_lossless: Option<geometry::LosslessCodec>,
     codec_scratch: lossless::Scratch,
     nv12_scratch: lossless::Nv12Scratch,
     parity_scratch: Vec<u8>,
@@ -209,39 +242,8 @@ impl Sender {
         )?;
         let peer_addr = udp::Address::from(peer_sockaddr);
 
-        let is_psk = cfg.suite.uses_psk();
-        let psk = cfg.psk.as_ref().map(|p| **p);
-        let pacing_hint = cfg.pacing_hint();
-        let local_params = negotiation::Params {
-            version: protocol::P3_VERSION,
-            role: protocol::Role::Source,
-            codec_profiles: 1u16 << (codec.profile() as u8),
-            width: cfg.width,
-            height: cfg.height,
-            fps_num: cfg.fps_num,
-            fps_den: cfg.fps_den,
-            pixfmt: codec.pixel_format(),
-            strip_count: codec.strip_count(),
-            geometry_id: codec.geometry_id(),
-            mtu_width: cfg.mtu_width,
-            pacing_open_mbps: pacing_hint,
-            pacing_steady_mbps: pacing_hint,
-            flags: protocol::neg_flag::REQUIRE_AUTH
-                | protocol::neg_flag::ENCRYPT
-                | if is_psk {
-                    protocol::neg_flag::PSK_USED
-                } else {
-                    0
-                },
-            capabilities: protocol::capability::FEEDBACK_EXT
-                | protocol::capability::COOKIE_SUPPORTED
-                | protocol::capability::MTU_PROBE_ACK
-                | if matches!(cfg.fec, FecMode::BurstXor { .. }) {
-                    protocol::capability::BURST_FEC
-                } else {
-                    0
-                },
-        };
+        let local_params = cfg.negotiation_params(codec.as_ref(), protocol::Role::Source);
+        let psk = cfg.psk.as_deref().copied();
 
         let mut rng = OsRandom;
         let mut init_s = session::Session::new(&session::Config {
@@ -320,11 +322,19 @@ impl Sender {
             None => None,
         };
         let strip_count = codec.strip_count();
+        let native_lossless = cfg.codec.lossless_codec();
         let max_strip = if strip_count == 1 {
             0
         } else {
             codec.max_strip_size() as usize
         };
+        let mut strip_buf = Vec::new();
+        strip_buf
+            .try_reserve_exact(max_strip)
+            .map_err(|_| Status::OutOfMemory)?;
+        if native_lossless.is_some() {
+            strip_buf.resize(max_strip, 0);
+        }
         Ok(Self {
             sock,
             peer_addr,
@@ -364,7 +374,8 @@ impl Sender {
             drop_rng: 0x1234_5678,
             frame_id: 0,
             stale_idr_mask: 0,
-            strip_buf: Vec::with_capacity(max_strip),
+            strip_buf,
+            native_lossless,
             codec_scratch: lossless::Scratch::default(),
             nv12_scratch: lossless::Nv12Scratch::default(),
             parity_scratch: Vec::with_capacity(
@@ -721,74 +732,58 @@ impl Sender {
             let codec_arc = Arc::clone(&self.codec);
             let codec_ref = codec_arc.as_ref();
             let s0_view = frame.planar_strip(geom_id, 0)?;
+            let s0_len = codec_ref.encode_strip(0, s0_view, &mut self.strip_buf)?;
             let mut s0_buf = std::mem::take(&mut self.strip_buf);
-            let s0_len = codec_ref.encode_strip(0, s0_view, &mut s0_buf)?;
-            coded_bytes += s0_len;
-
-            let (encoded_rest, s0_send_res): (Vec<Result<Vec<u8>>>, Result<()>) =
-                thread::scope(|scope| {
-                    let handles: Vec<_> = (1..strip_count)
-                        .map(|b| {
-                            let view_res = frame.planar_strip(geom_id, b);
-                            scope.spawn(move || -> Result<Vec<u8>> {
-                                let view = view_res?;
-                                let mut out = Vec::new();
-                                codec_ref.encode_strip(b, view, &mut out)?;
-                                Ok(out)
-                            })
-                        })
-                        .collect();
-
-                    let send_res =
-                        self.emit_strip(fid, pts, 0, &s0_buf[..s0_len], is_idr_flags[0], false);
-                    let rest = handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().map_err(|_| {
-                                SdkError::Codec("encoder thread panicked".to_owned())
-                            })?
-                        })
-                        .collect();
-                    (rest, send_res)
-                });
+            s0_buf.truncate(s0_len);
+            let top_encode_ns = u64::try_from(enc_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let result = send_ready_strips(
+                strip_count,
+                &s0_buf,
+                |id| {
+                    let view = frame.planar_strip(geom_id, id)?;
+                    let mut output = Vec::new();
+                    let len = codec_ref.encode_strip(id, view, &mut output)?;
+                    output.truncate(len);
+                    Ok(output)
+                },
+                |id, data, last| {
+                    coded_bytes += data.len();
+                    self.emit_strip(fid, pts, id, data, is_idr_flags[usize::from(id)], last)
+                },
+            );
             self.strip_buf = s0_buf;
-            s0_send_res?;
-            encode_ns = u64::try_from(enc_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-            for (offset, res) in encoded_rest.into_iter().enumerate() {
-                let b = (offset + 1) as u8;
-                let data = res?;
-                coded_bytes += data.len();
-                self.emit_strip(
-                    fid,
-                    pts,
-                    b,
-                    &data,
-                    is_idr_flags[usize::from(b)],
-                    b + 1 == strip_count,
-                )?;
-            }
+            encode_ns = top_encode_ns.saturating_add(result?);
         } else {
             for b in 0..strip_count {
                 let t0 = Instant::now();
                 let mut buf = std::mem::take(&mut self.strip_buf);
                 let enc_res = match frame {
                     Picture::Packed(nv12) if self.codec.pixel_format() == PixelFormat::Nv12 => {
-                        let (y_rows, uv_rows) = nv12_strip_ranges(b)?;
-                        let (y, uv) = nv12.planes();
-                        buf.resize(self.codec.max_strip_size() as usize, 0);
-                        lossless::encode_t4_nv12(
-                            b,
-                            &y[y_rows],
-                            &uv[uv_rows],
-                            &mut buf,
-                            &mut self.nv12_scratch,
-                        )
-                        .map_err(SdkError::from)
+                        nv12_strip_ranges(b).and_then(|(y_rows, uv_rows)| {
+                            let (y, uv) = nv12.planes();
+                            lossless::encode_t4_nv12(
+                                b,
+                                &y[y_rows],
+                                &uv[uv_rows],
+                                &mut buf,
+                                &mut self.nv12_scratch,
+                            )
+                            .map_err(SdkError::from)
+                        })
                     }
                     _ => frame.planar_strip(geom_id, b).and_then(|view| {
-                        self.codec
-                            .encode_with_scratch(b, view, &mut buf, &mut self.codec_scratch)
+                        if let Some(codec) = self.native_lossless {
+                            lossless::encode_with_scratch(
+                                codec,
+                                b,
+                                view,
+                                &mut buf,
+                                &mut self.codec_scratch,
+                            )
+                            .map_err(SdkError::from)
+                        } else {
+                            self.codec.encode_strip(b, view, &mut buf)
+                        }
                     }),
                 };
                 encode_ns += u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1105,6 +1100,40 @@ fn _status_anchor(_: Status) {}
 #[cfg(test)]
 mod tests {
     use super::negotiated_rate_mbps;
+
+    #[test]
+    fn ready_strip_is_emitted_before_a_blocked_sibling() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        let (release, blocked) = mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let mut seen = Vec::new();
+        super::send_ready_strips(
+            3,
+            &[0],
+            |id| {
+                if id == 1 {
+                    blocked
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                }
+                Ok(vec![id])
+            },
+            |id, payload, last| {
+                assert_eq!(payload, [id]);
+                seen.push((id, last));
+                if id == 2 {
+                    release.send(()).unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, [(0, false), (2, false), (1, true)]);
+    }
 
     #[test]
     fn adaptive_repair_falls_back_only_for_the_large_access_unit() {

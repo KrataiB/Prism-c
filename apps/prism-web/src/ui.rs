@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-use crate::http::frame_to_rgba;
 use crate::{Hub, status_fields};
 
 struct HubApp {
@@ -90,9 +89,57 @@ pub fn run(hub: Arc<Hub>) -> eframe::Result {
     )
 }
 
-/// Lives in the player window and pulls frames from the Prism receiver: the
-/// SDK receiver is `!Send`, so it stays on this (main) thread and is polled
-/// once per repaint with a zero timeout.
+fn to_color_image(frame: &prism_sdk::VideoFrame) -> egui::ColorImage {
+    let size = [usize::from(frame.width), usize::from(frame.height)];
+    let mut pixels = Vec::with_capacity(size[0] * size[1]);
+    for (pair, (&u, &v)) in frame
+        .y
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(frame.u.iter().zip(&frame.v))
+    {
+        let u = f32::from(u) - 128.0;
+        let v = f32::from(v) - 128.0;
+        for &y in pair {
+            let y = 1.164 * (f32::from(y) - 16.0);
+            pixels.push(egui::Color32::from_rgb(
+                (y + 1.596 * v).clamp(0.0, 255.0) as u8,
+                (y - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) as u8,
+                (y + 2.017 * u).clamp(0.0, 255.0) as u8,
+            ));
+        }
+    }
+    egui::ColorImage::new(size, pixels)
+}
+
+#[cfg(test)]
+#[test]
+fn player_texture_keeps_pixel_order_and_opaque_alpha() {
+    let frame = prism_sdk::VideoFrame::from_planes(
+        2,
+        2,
+        vec![16, 126, 235, 16],
+        vec![128; 2],
+        vec![128; 2],
+        0,
+    )
+    .unwrap();
+    let image = to_color_image(&frame);
+    assert_eq!(image.resolution(), [2, 2]);
+    assert_eq!(
+        image.pixels(),
+        [
+            egui::Color32::BLACK,
+            egui::Color32::from_gray(128),
+            egui::Color32::from_gray(254),
+            egui::Color32::BLACK,
+        ]
+    );
+}
+
+/// The player owns its SDK receiver and drains queued frames with a zero
+/// timeout on each repaint.
 pub struct StreamSource {
     pub rx: prism_sdk::Receiver,
     pub max: u64,
@@ -125,8 +172,7 @@ impl eframe::App for PlayerApp {
             }
         }
         if let Some(frame) = incoming {
-            let size = [usize::from(frame.width), usize::from(frame.height)];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame_to_rgba(&frame));
+            let image = to_color_image(&frame);
             match &mut self.texture {
                 Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
                 None => {

@@ -91,10 +91,7 @@ mod scratch_hook {
     }
 }
 
-fn ensure_scratch<T: Default + Clone>(
-    buf: &mut Vec<T>,
-    len: usize,
-) -> core::result::Result<(), ()> {
+fn grow_scratch<T: Default + Clone>(buf: &mut Vec<T>, len: usize) -> core::result::Result<(), ()> {
     if buf.len() < len {
         #[cfg(test)]
         if scratch_hook::should_fail() {
@@ -102,10 +99,20 @@ fn ensure_scratch<T: Default + Clone>(
         }
         buf.try_reserve_exact(len - buf.len()).map_err(|_| ())?;
         buf.resize(len, T::default());
-    } else {
-        buf[..len].fill(T::default());
     }
     Ok(())
+}
+
+fn ensure_scratch<T: Default + Clone>(
+    buf: &mut Vec<T>,
+    len: usize,
+) -> core::result::Result<(), ()> {
+    if buf.len() < len {
+        grow_scratch(buf, len)
+    } else {
+        buf[..len].fill(T::default());
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -433,8 +440,8 @@ pub fn encode_t4_nv12(
     scratch: &mut Nv12Scratch,
 ) -> Result<usize> {
     let (specs, chroma_len) = nv12_specs(strip_id, y.len(), uv.len())?;
-    ensure_scratch(&mut scratch.u, chroma_len).map_err(|()| Status::OutOfMemory)?;
-    ensure_scratch(&mut scratch.v, chroma_len).map_err(|()| Status::OutOfMemory)?;
+    grow_scratch(&mut scratch.u, chroma_len).map_err(|()| Status::OutOfMemory)?;
+    grow_scratch(&mut scratch.v, chroma_len).map_err(|()| Status::OutOfMemory)?;
     for ((u, v), pair) in scratch
         .u
         .iter_mut()
@@ -447,7 +454,7 @@ pub fn encode_t4_nv12(
     encode_planes(
         LosslessCodec::T4,
         strip_id,
-        [y, &scratch.u, &scratch.v],
+        [y, &scratch.u[..chroma_len], &scratch.v[..chroma_len]],
         specs,
         out,
         &mut scratch.blocks,
@@ -469,13 +476,17 @@ pub fn decode_t4_nv12(
     scratch: &mut Nv12Scratch,
 ) -> Result<()> {
     let (specs, chroma_len) = nv12_specs(strip_id, y.len(), uv.len())?;
-    ensure_scratch(&mut scratch.u, chroma_len).map_err(|()| Status::OutOfMemory)?;
-    ensure_scratch(&mut scratch.v, chroma_len).map_err(|()| Status::OutOfMemory)?;
+    grow_scratch(&mut scratch.u, chroma_len).map_err(|()| Status::OutOfMemory)?;
+    grow_scratch(&mut scratch.v, chroma_len).map_err(|()| Status::OutOfMemory)?;
     let result = decode_planes(
         LosslessCodec::T4,
         strip_id,
         input,
-        [y, &mut scratch.u, &mut scratch.v],
+        [
+            y,
+            &mut scratch.u[..chroma_len],
+            &mut scratch.v[..chroma_len],
+        ],
         specs,
         &mut scratch.blocks,
     );

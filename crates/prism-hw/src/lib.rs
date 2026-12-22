@@ -18,6 +18,8 @@ pub mod annexb;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+mod nv12;
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod unsupported;
 #[cfg(target_os = "windows")]

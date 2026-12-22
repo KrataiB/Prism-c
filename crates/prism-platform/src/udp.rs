@@ -79,6 +79,73 @@ pub enum RecvOutcome {
     Datagram { len: usize, from: Address },
 }
 
+const BATCH_SIZE: usize = if cfg!(target_os = "linux") { 16 } else { 1 };
+
+/// Caller-owned scratch space for a bounded batch of UDP receives.
+/// A payload borrow is valid until the next mutable operation on the batch.
+pub struct ReceiveBatch {
+    buffers: [Vec<u8>; BATCH_SIZE],
+    outcomes: [RecvOutcome; BATCH_SIZE],
+    next: usize,
+    len: usize,
+}
+
+impl ReceiveBatch {
+    /// Initializes packet storage for datagrams up to `packet_bytes` bytes.
+    ///
+    /// # Errors
+    /// [`Status::Invalid`] for a zero size or [`Status::OutOfMemory`] on allocation failure.
+    pub fn new(packet_bytes: usize) -> Result<Self, Status> {
+        if packet_bytes == 0 {
+            return Err(Status::Invalid);
+        }
+        let mut buffers = std::array::from_fn(|_| Vec::new());
+        for buffer in &mut buffers {
+            buffer
+                .try_reserve_exact(packet_bytes)
+                .map_err(|_| Status::OutOfMemory)?;
+            buffer.resize(packet_bytes, 0);
+        }
+        Ok(Self {
+            buffers,
+            outcomes: [RecvOutcome::Timeout; BATCH_SIZE],
+            next: 0,
+            len: 0,
+        })
+    }
+
+    /// Returns the next receive outcome without consuming its packet.
+    #[must_use]
+    pub fn peek(&self) -> Option<RecvOutcome> {
+        (self.next < self.len).then(|| self.outcomes[self.next])
+    }
+
+    /// Removes the next result and borrows its payload if it was received in full.
+    pub fn pop(&mut self) -> Option<(RecvOutcome, &[u8])> {
+        let outcome = self.peek()?;
+        let buffer = &self.buffers[self.next];
+        self.next += 1;
+        let len = match outcome {
+            RecvOutcome::Datagram { len, .. } => len,
+            _ => 0,
+        };
+        Some((outcome, &buffer[..len]))
+    }
+}
+
+fn received(from: Address, len: usize, capacity: usize, truncated: bool) -> RecvOutcome {
+    if truncated || len > capacity {
+        RecvOutcome::Truncated {
+            from,
+            full_len: len,
+        }
+    } else if len == 0 {
+        RecvOutcome::Empty { from }
+    } else {
+        RecvOutcome::Datagram { len, from }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitMode {
     Unset,
@@ -295,6 +362,98 @@ impl Socket {
         Ok(())
     }
 
+    /// Waits up to `timeout_ms` for the first datagram, then drains immediately
+    /// available packets into the batch. Zero polls. A timeout leaves the batch
+    /// empty. The portable implementation receives one datagram per call.
+    ///
+    /// # Errors
+    /// [`Status::State`] if unread outcomes remain, or [`Status::Io`] on a socket error.
+    pub fn fill_batch(&self, batch: &mut ReceiveBatch, timeout_ms: u32) -> Result<(), Status> {
+        if batch.peek().is_some() {
+            return Err(Status::State);
+        }
+        batch.next = 0;
+        batch.len = 0;
+        #[cfg(target_os = "linux")]
+        self.fill_linux_batch(batch, timeout_ms)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let outcome = self.receive_timeout(&mut batch.buffers[0], Some(timeout_ms))?;
+            if outcome != RecvOutcome::Timeout {
+                batch.outcomes[0] = outcome;
+                batch.len = 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fill_linux_batch(&self, batch: &mut ReceiveBatch, timeout_ms: u32) -> Result<(), Status> {
+        use std::os::fd::AsRawFd;
+
+        self.configure_wait(Some(timeout_ms))?;
+        let mut addresses: [socket2::SockAddrStorage; BATCH_SIZE] =
+            std::array::from_fn(|_| socket2::SockAddrStorage::zeroed());
+        let mut iovecs: [libc::iovec; BATCH_SIZE] = std::array::from_fn(|index| libc::iovec {
+            iov_base: batch.buffers[index].as_mut_ptr().cast(),
+            iov_len: batch.buffers[index].len(),
+        });
+        let mut messages: [libc::mmsghdr; BATCH_SIZE] = std::array::from_fn(|index| {
+            let address = &mut addresses[index];
+            // SAFETY: msghdr contains raw pointers, integer fields and ABI
+            // padding. Zero initializes unused fields, including musl's private padding.
+            #[allow(unsafe_code)]
+            let mut header: libc::msghdr = unsafe { core::mem::zeroed() };
+            header.msg_name = core::ptr::from_mut(address).cast();
+            header.msg_namelen = address.size_of();
+            header.msg_iov = &raw mut iovecs[index];
+            header.msg_iovlen = 1;
+            libc::mmsghdr {
+                msg_hdr: header,
+                msg_len: 0,
+            }
+        });
+        // SAFETY: Each message has a distinct live address and iovec, and
+        // each iovec points to a distinct writable packet buffer. A null
+        // recvmmsg timeout leaves the configured socket deadline in charge.
+        #[allow(unsafe_code)]
+        let count = unsafe {
+            libc::recvmmsg(
+                self.inner.as_raw_fd(),
+                messages.as_mut_ptr(),
+                BATCH_SIZE as libc::c_uint,
+                (libc::MSG_WAITFORONE | libc::MSG_TRUNC) as _,
+                core::ptr::null_mut(),
+            )
+        };
+        if count < 0 {
+            return match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Ok(()),
+                _ => Err(Status::Io),
+            };
+        }
+        for (index, (message, address)) in messages
+            .into_iter()
+            .zip(addresses)
+            .take(count as usize)
+            .enumerate()
+        {
+            // SAFETY: The kernel initialized the returned IPv4/IPv6 addresses
+            // and reports their length in the corresponding message header.
+            #[allow(unsafe_code)]
+            let from = unsafe { socket2::SockAddr::new(address, message.msg_hdr.msg_namelen) };
+            let from = Address(from.as_socket().ok_or(Status::Io)?);
+            batch.outcomes[index] = received(
+                from,
+                message.msg_len as usize,
+                batch.buffers[index].len(),
+                message.msg_hdr.msg_flags & libc::MSG_TRUNC != 0,
+            );
+        }
+        batch.len = count as usize;
+        Ok(())
+    }
+
     /// Receives one datagram into `buf`, distinguishing timeout, empty,
     /// truncated, and complete payloads.
     ///
@@ -331,16 +490,7 @@ impl Socket {
             .recv_from_vectored_with_flags(&mut bufs, in_flags)
             .map(|(len, flags, addr)| {
                 let from = Address(addr.as_socket().expect("IPv4/IPv6 UDP socket"));
-                if flags.is_truncated() || len > buf_len {
-                    RecvOutcome::Truncated {
-                        from,
-                        full_len: len,
-                    }
-                } else if len == 0 {
-                    RecvOutcome::Empty { from }
-                } else {
-                    RecvOutcome::Datagram { len, from }
-                }
+                received(from, len, buf_len, flags.is_truncated())
             });
 
         match res {
@@ -443,6 +593,64 @@ mod tests {
             b.receive_timeout(&mut buf, Some(1)).unwrap()
         );
         assert_eq!(Err(Status::Invalid), Address::parse_ipv4("not-an-ip", 1));
+    }
+
+    #[test]
+    fn batch_preserves_order_and_distinct_receive_outcomes() {
+        for (ip, v6) in [("127.0.0.1", false), ("::1", true)] {
+            let tx = Socket::open(Some(ip), 0, v6, 0).unwrap();
+            let rx = Socket::open(Some(ip), 0, v6, 0).unwrap();
+            let dst = Address::parse(ip, rx.local_port().unwrap()).unwrap();
+            let from = Address::parse(ip, tx.local_port().unwrap()).unwrap();
+            tx.send(dst, b"a").unwrap();
+            tx.send(dst, b"").unwrap();
+            tx.send(dst, &[5; 80]).unwrap();
+            tx.send(dst, b"b").unwrap();
+
+            let mut batch = ReceiveBatch::new(16).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                rx.fill_batch(&mut batch, 100).unwrap();
+                assert_eq!(batch.len, 4);
+            }
+            for expected in [b"a".as_slice(), b"", &[5; 80], b"b"] {
+                if batch.peek().is_none() {
+                    rx.fill_batch(&mut batch, 100).unwrap();
+                }
+                let (outcome, payload) = batch.pop().unwrap();
+                match expected.len() {
+                    0 => assert_eq!(outcome, RecvOutcome::Empty { from }),
+                    1 => {
+                        assert_eq!(outcome, RecvOutcome::Datagram { len: 1, from });
+                        assert_eq!(payload, expected);
+                    }
+                    _ => {
+                        let RecvOutcome::Truncated {
+                            full_len,
+                            from: addr,
+                        } = outcome
+                        else {
+                            panic!("expected a truncated datagram");
+                        };
+                        assert_eq!(addr, from);
+                        #[cfg(target_os = "linux")]
+                        assert_eq!(full_len, 80);
+                        #[cfg(not(target_os = "linux"))]
+                        assert!(full_len >= 16);
+                        assert_eq!(payload, []);
+                    }
+                }
+            }
+            rx.fill_batch(&mut batch, 0).unwrap();
+            assert!(batch.pop().is_none());
+            tx.send(dst, b"c").unwrap();
+            rx.fill_batch(&mut batch, 100).unwrap();
+            assert_eq!(
+                batch.pop(),
+                Some((RecvOutcome::Datagram { len: 1, from }, b"c".as_slice()))
+            );
+            assert!(batch.pop().is_none());
+        }
     }
 
     #[test]

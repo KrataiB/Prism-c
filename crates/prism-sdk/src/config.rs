@@ -9,7 +9,10 @@ use prism::codec::geometry;
 use prism::crypto::{KeyPair, Zeroizing};
 use prism::identity;
 use prism::media::sender::{FecMode, max_strip_bytes};
-use prism::protocol::{self, BurstGroupSize, CipherSuite, CodecProfile, GeometryId, PixelFormat};
+use prism::negotiation;
+use prism::protocol::{
+    self, BurstGroupSize, CipherSuite, CodecProfile, GeometryId, PixelFormat, Role,
+};
 use prism_platform::key_store;
 use prism_platform::random::OsRandom;
 
@@ -40,6 +43,15 @@ pub enum CodecKind {
 }
 
 impl CodecKind {
+    pub(crate) const fn lossless_codec(self) -> Option<geometry::LosslessCodec> {
+        match self {
+            Self::L2 => Some(geometry::LosslessCodec::L2),
+            Self::L3 => Some(geometry::LosslessCodec::L3),
+            Self::T4 => Some(geometry::LosslessCodec::T4),
+            _ => None,
+        }
+    }
+
     /// Wire [`CodecProfile`] carried in P2.1 headers and P3 negotiation.
     #[must_use]
     pub const fn profile(self) -> CodecProfile {
@@ -294,6 +306,41 @@ impl StreamConfig {
         };
         self.pacing_mbps
             .map_or(default, |rate| u16::try_from(rate).unwrap_or(u16::MAX))
+    }
+
+    pub(crate) fn negotiation_params(
+        &self,
+        codec: &dyn crate::VideoCodec,
+        role: Role,
+    ) -> negotiation::Params {
+        let pacing = self.pacing_hint();
+        let mut flags = protocol::neg_flag::REQUIRE_AUTH | protocol::neg_flag::ENCRYPT;
+        if self.suite.uses_psk() {
+            flags |= protocol::neg_flag::PSK_USED;
+        }
+        let mut capabilities = protocol::capability::FEEDBACK_EXT
+            | protocol::capability::COOKIE_SUPPORTED
+            | protocol::capability::MTU_PROBE_ACK;
+        if matches!(self.fec, FecMode::BurstXor { .. }) {
+            capabilities |= protocol::capability::BURST_FEC;
+        }
+        negotiation::Params {
+            version: protocol::P3_VERSION,
+            role,
+            codec_profiles: 1 << (codec.profile() as u8),
+            width: self.width,
+            height: self.height,
+            fps_num: self.fps_num,
+            fps_den: self.fps_den,
+            pixfmt: codec.pixel_format(),
+            strip_count: codec.strip_count(),
+            geometry_id: codec.geometry_id(),
+            mtu_width: self.mtu_width,
+            pacing_open_mbps: pacing,
+            pacing_steady_mbps: pacing,
+            flags,
+            capabilities,
+        }
     }
 
     /// Creates a sane 1080p60 configuration with Noise IK + AES-128-GCM and interleaved `G8` burst FEC.

@@ -581,8 +581,7 @@ fn run_export(cfg: BridgeConfig, cancelled: &AtomicBool) -> Result<usize, String
                         cancelled,
                     )?;
                     last_write = Instant::now();
-                    let _ = rx.report_decode(au.frame_id, 0, true);
-                    rx.recycle_access_unit(au);
+                    let _ = rx.finish_access_unit(au, true);
                     transferred += 1;
                 }
                 Ok(None) if last_write.elapsed() >= idle_limit => break,

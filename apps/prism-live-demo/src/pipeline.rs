@@ -392,9 +392,8 @@ fn receive(
                         let finished = Instant::now();
                         let (id, pts) = (unit.frame_id, unit.pts_90khz);
                         let ok = result.as_ref().is_ok_and(Option::is_some);
-                        rx.report_decode(id, 0, ok)
+                        rx.finish_access_unit(unit, ok)
                             .map_err(|e| format!("Decode feedback: {e}"))?;
-                        rx.recycle_access_unit(unit);
                         if let Ok(Some(buffer)) = result {
                             let picture = if preview_clock.take(finished) {
                                 let frame = preview_pixel_buffer(&buffer, pts, 960)

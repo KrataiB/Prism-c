@@ -1,6 +1,7 @@
-//! Micro-benchmarks: the five lossless codecs end to end (encode + decode +
-//! byte-exact check) and P1 packetization. Emits one JSON line per
-//! measurement.
+//! Release probes for the lossless codecs and P1/P2.1 media paths.
+//! Emits one JSON line per measurement.
+
+mod stream;
 
 use std::hint::black_box;
 use std::process::ExitCode;
@@ -22,10 +23,11 @@ fn report(name: &str, times: &mut [u64], bytes_per_sample: usize, working_bytes:
     }
     let median = times[times.len() / 2];
     let p95 = times[(times.len() * 95) / 100];
+    let p99 = times[(times.len() * 99) / 100];
     #[allow(clippy::cast_precision_loss)]
     let mib_per_s = bytes_per_sample as f64 * times.len() as f64 * 1e9 / total as f64 / 1_048_576.0;
     println!(
-        "{{\"name\":\"{name}\",\"samples\":{},\"bytes_per_sample\":{bytes_per_sample},\"median_ns\":{median},\"p95_ns\":{p95},\"MiB_per_s\":{mib_per_s:.3},\"working_buffer_bytes\":{working_bytes},\"process_peak_rss_bytes\":{}}}",
+        "{{\"name\":\"{name}\",\"samples\":{},\"bytes_per_sample\":{bytes_per_sample},\"median_ns\":{median},\"p95_ns\":{p95},\"p99_ns\":{p99},\"MiB_per_s\":{mib_per_s:.3},\"working_buffer_bytes\":{working_bytes},\"process_peak_rss_bytes\":{}}}",
         times.len(),
         prism_platform::process::peak_rss_bytes(),
     );
@@ -126,6 +128,7 @@ fn main() -> ExitCode {
         PIXELS * 2 + packet.len(),
     );
 
+    ok &= stream::run();
     if ok {
         ExitCode::SUCCESS
     } else {

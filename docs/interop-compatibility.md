@@ -1,67 +1,89 @@
 # Interop compatibility
 
-Observed results for the proposed release. Each row describes the environment
-and any remaining acceptance criteria.
+This page records the test environment, the result, and any open checks.
+The bridge tests used an Apple M6, macOS 27.3, and Rust 1.100.1. The RTP
+tests used Homebrew FFmpeg 9.1 with RTP, MPEG-TS, H.264, and libx264. The
+Homebrew build lacks libsrt. The SRT tests used `8.0-homebridge-darwin-arm64`.
+The test checked the isolated binary against its published SHA-256.
+[Homebridge v2.2.2](https://github.com/homebridge/ffmpeg-for-homebridge/releases/tag/v2.2.2)
 
-Bridge measurements ran on an Apple M6 with macOS 27.3 and Rust 1.100.1.
-RTP used Homebrew FFmpeg 9.1 with RTP, MPEG-TS, H.264, and libx264. SRT used
-the isolated `8.0-homebridge-darwin-arm64` build from
-[Homebridge v2.2.2](https://github.com/homebridge/ffmpeg-for-homebridge/releases/tag/v2.2.2),
-verified against its published SHA-256. The Homebrew binary on this machine
-lacks libsrt.
+## Streaming rewrite results
 
-| Profile | Direction | External tool | Result | Evidence / how to repeat |
+| Check | Result |
+| --- | --- |
+| macOS workspace | 291 tests passed in debug and release. Three opt-in VideoToolbox tests passed separately. |
+| Lint and additional tests | Formatting, Clippy, the optional JPEG XS suite, and five bounded fuzz harnesses passed. Miri passed the core, media, and session suites during the rewrite. It also passed the final owned-strip recycling test. |
+| Mixed-revision storage and T4 | The `fef5c4d` and rewrite CLIs loaded each other's generated identity and `peers.txt` files. Each direction delivered four exact pictures per T4 layout. The PXV v1 bytes, PTS, and reported metadata matched. Both revisions parsed and serialized the same literal v1 pairing record byte for byte. |
+| UDP rekey | The test completed a full rekey with cookie retry. It checked media before and after confirmation. The receiver used the new session ID after confirmation. |
+| Independent Noise | The locked verifier passed for all four suites. |
+| FFmpeg on macOS | All four RTP and MP4 cases decoded 60 numbered pictures with matching hashes. The SRT bridge delivered 60 matching pictures at intervals of 1,500 ticks. Both SRT demuxers reported an I/O error after the last picture. |
+| Discovery and cancellation | The tests checked service withdrawal, a stalled child process, and port reuse. |
+| Browser | The hub started, stopped, and switched viewer slots. The phone monitor displayed a synthetic feed. It returned to its waiting state on disconnect. A physical phone camera and cross-host browser setup still require tests. |
+| VideoToolbox | 4K and 8K passed. The adaptive 1080p60 test decoded 10,800 pictures in three minutes. Its p95 from scheduled send time to decode was in the 10.3 ms histogram bucket. It recorded 22 send deadline misses. |
+| Native live demo | The demo rendered 1080p video and decoded 344 of 346 pictures with zero reported errors. |
+| Linux | The arm64 Lima VM passed release tests for the UDP batch, SDK, CLI, and Linux adapter. The Linux CLI sent four pictures per T4 layout to the macOS CLI by explicit address over the virtual link. PXV bytes and PTS matched. The SDK and UDP adapter also passed x86-64 GNU and musl cross-compilation. V4L2 runtime tests require a video device. |
+| Windows | The CLI and Media Foundation adapter compiled for `x86_64-pc-windows-msvc`. Runtime tests require a Windows host. |
+| Receiver pause | An SDK loopback test queues an access unit before the receiver pauses past the silence interval. A zero-timeout poll returns the access unit after the pause. A separate test checks that sender silence still closes the receiver. |
+
+Open field checks include two physical peers on wired and Wi-Fi links.
+Cross-host discovery and explicit-address fallback with multicast blocked
+also require tests. [Performance measurements](performance.md)
+
+## Earlier interoperability results
+
+| Profile | Direction | Tool | Result | Evidence |
 | --- | --- | --- | --- | --- |
-| Prism LAN | send -> recv | `prism` CLI | pass on loopback | 600/600 frames over separate CLI processes. A separate 60-frame PXV fixture with variable PTS matched all 248,832,272 bytes after T4 transfer. `auto` selected hardware HEVC 4:2:2 and all 60 frames decoded. |
-| Prism LAN, T4 NV12 | send -> recv | `prism` CLI | pass on IPv4 loopback | Four 1080p NV12 pictures with distinct U and V and irregular PTS matched the source PXV byte for byte across two processes. `pack --pix-format nv12` matched all 12,441,600 sample bytes from FFmpeg 9.1. |
-| Prism LAN, T4 NV12 | SDK UDP | `prism-sdk` | pass on IPv4 loopback | Burst FEC recovered a dropped data datagram. A skipped last strip yielded eight of nine strips at the display deadline under `HoldPrevious`, with the current PTS and the previous bottom Y and UV rows. |
-| Prism LAN, T4 mixed formats | P3 handshake | `prism-sdk` | rejected as specified | Both `yuv422p`/`nv12` pairings returned `P3Negotiation` on the responder, and the sender timed out without establishing a media session. |
-| Prism LAN | send -> recv | `prism` CLI, advertised | partial | Paired `recv --from camera --advertise studio` and `send --to studio` delivered 5/5 T4 frames with wildcard and ephemeral loopback binds. Apple's DNS-SD browser observed withdrawal after a finite receive and after Ctrl-C while waiting for a sender. The saved aliases delivered 5/5 frames with an explicit IP and discovery unused. Cross-host discovery and a run with multicast blocked remain open. |
-| Prism LAN | send -> recv | `prism` CLI, H.264 external | pass | `--codec h264` both sides: 60 frames received, output is 1920x1080 H.264 (`ffprobe`) |
-| Prism LAN | send -> recv | `prism` CLI, H.264 -> MP4 | pass on loopback | `recv --codec h264 --output x.mp4` accepted a hardware H.264 sender and a separate libx264 RTP ingest. The RTP fixture produced 60/60 strictly decoded pictures matching the source hashes and order, with 60 fps MP4 PTS. |
-| RTP | export -> FFmpeg | FFmpeg 9.1 | partial | Direct and captured delivery strictly decoded pictures 0–599 in order, with all 600 hashes matching the source at 1920×1080. SDP identified H264/90000. All wire intervals were 1,500 ticks, and the capture showed RTCP sender reports. The FFmpeg recording represented the first interval as a 1-tick step followed by a 1,499-tick step. Export leaves end-of-stream to the receiver's timeout. The test sink logged a timeout after the final picture and exited 0. |
-| RTP | FFmpeg -> ingest | FFmpeg 9.1 | pass on loopback | Strict decode received pictures 0–599 in order at 1920×1080, with 600 matching hashes and 1,500-tick RTP intervals. Sender reports and BYE were captured. The ingest bridge drained all 600 pictures on BYE without a frame limit. Dropping an incomplete access unit leaves the next picture's timestamp intact. |
-| SRT | OBS -> ingest | OBS Studio 33.0.3 | pass on loopback | An OBS Media Source with moving test video streamed into the ingest listener. OBS reported 3,984 frames output and the bridge forwarded 3,975 access units in the 66-second repeat. |
-| SRT | export -> OBS | OBS Studio 33.0.3 | pass on loopback | The export bridge sent 3,975 access units. A strict decode of the OBS recording produced 4,117 H.264 frames at 1920×1080 and 60 fps. Moving pictures spanned 65.30 seconds with a longest observed motion gap of 300 ms. Both OBS instances and bridges exited 0. The receiving OBS and ingest FFmpeg logged I/O errors at SRT close. |
-| SRT | FFmpeg <-> bridge | libsrt-enabled FFmpeg | partial | Both bridges transferred 600 access units. Strict decode received pictures 0–599 in order at 1920×1080 and 60 fps, with 600 matching decoded frame hashes and 1,500-tick PTS spacing. All commands exited 0. Both FFmpeg demuxers reported an I/O error when the SRT sender closed after the final picture. |
-| RTP | export -> VLC | VLC 3.0.24 | pass on loopback | VLC opened the H.264 SDP on an even RTP port and saved 20 distinct decoded snapshots during a 600-picture run. The source and both bridges exited 0. The test stopped VLC after collecting the snapshots. An earlier odd-port attempt received no pictures. |
-| Prism LAN | two machines | real hardware | pending | No two-machine test was run. |
-| Prism LAN | direct-address fallback with multicast blocked | real network | pending | Explicit-address pairing worked on the local host. A test with multicast blocked remains open. |
-| CLI and SDK | release and bridge cancellation | Ubuntu 26.04.1 arm64, Lima | pass | 32 CLI tests, 11 SDK unit tests, 17 SDK integration tests, and the SDK doctest passed. Both real CLI bridge directions exited 1 on Ctrl-C and released their ports. |
-| CLI and SDK | Windows | Windows | pending | Execution requires a Windows host. |
+| Prism LAN | send → receive | `prism` CLI | Pass on loopback | Separate CLI processes delivered 600/600 frames. A 60-frame T4 test with variable PTS matched all 248,832,272 PXV bytes. With `auto`, hardware HEVC 4:2:2 decoded all 60 frames. |
+| T4 NV12 | send → receive | `prism` CLI | Pass on IPv4 loopback | Four 1080p pictures used distinct U and V samples and irregular PTS. Their PXV files matched byte for byte. `pack --pix-format nv12` matched all 12,441,600 sample bytes from FFmpeg 9.1. |
+| T4 NV12 | SDK over UDP | `prism-sdk` | Pass on IPv4 loopback | Burst FEC recovered a dropped data datagram. With the last strip absent, `HoldPrevious` displayed eight received strips at the deadline. It kept the current PTS and reused the previous bottom Y and UV rows. |
+| T4 mixed layouts | P3 handshake | `prism-sdk` | Rejected as specified | Both `yuv422p`/`nv12` combinations gave the responder `P3Negotiation`. The sender timed out before it opened a media session. |
+| Prism LAN discovery | send → receive | `prism` CLI | Partial | `recv --from camera --advertise studio` and `send --to studio` delivered 5/5 T4 frames with wildcard and ephemeral loopback binds. Apple's DNS-SD browser saw service withdrawal after a finite receive and after Ctrl-C during sender wait. Saved aliases delivered 5/5 frames with an explicit IP and without discovery. Cross-host discovery and blocked-multicast tests remain open. |
+| H.264 external | send → receive | `prism` CLI | Pass | Both peers used `--codec h264`. The receiver delivered 60 frames. `ffprobe` reported 1920×1080 H.264. |
+| H.264 recording | receive → MP4 | `prism` CLI | Pass on loopback | `recv --codec h264 --output x.mp4` accepted a hardware sender and a separate libx264 RTP ingest. The RTP case decoded 60/60 pictures in order with matching hashes and 60 fps MP4 PTS. |
+| RTP | export → FFmpeg | FFmpeg 9.1 | Partial | Direct and captured runs decoded pictures 0–599 in order at 1920×1080. All 600 hashes matched. SDP reported H264/90000. The RTP intervals were 1,500 ticks. The capture contained RTCP sender reports. The FFmpeg recording used initial PTS intervals of 1 and 1,499 ticks. The receiver uses a timeout for export end-of-stream. The sink logged a timeout after the last picture and exited 0. |
+| RTP | FFmpeg → ingest | FFmpeg 9.1 | Pass on loopback | The test decoded pictures 0–599 in order at 1920×1080 with 600 matching hashes. RTP intervals were 1,500 ticks. The capture contained sender reports and BYE. On BYE, the bridge drained all 600 pictures without a frame limit. Dropping an incomplete access unit preserved the next picture's timestamp. |
+| SRT | OBS → ingest | OBS Studio 33.0.3 | Pass on loopback | An OBS Media Source sent moving test video to the listener. In 66 seconds, OBS reported 3,984 output frames and the bridge forwarded 3,975 access units. |
+| SRT | export → OBS | OBS Studio 33.0.3 | Pass on loopback | The bridge sent 3,975 access units. The OBS recording decoded to 4,117 H.264 frames at 1920×1080 and 60 fps. The moving pictures spanned 65.30 seconds. The longest motion gap measured 300 ms. Both OBS instances and both bridges exited 0. The receiving OBS and ingest FFmpeg logged I/O errors at SRT close. |
+| SRT | FFmpeg ↔ bridge | FFmpeg with libsrt | Partial | Both bridges transferred 600 access units. The sink decoded pictures 0–599 in order at 1920×1080 and 60 fps. All hashes matched. PTS intervals were 1,500 ticks. All commands exited 0. Both FFmpeg demuxers logged an I/O error when the sender closed after the last picture. |
+| RTP | export → VLC | VLC 3.0.24 | Pass on loopback | VLC opened the H.264 SDP on an even port. It saved 20 distinct decoded snapshots during a 600-picture run. The source and both bridges exited 0. The test stopped VLC after it saved the snapshots. An earlier attempt with an odd port delivered zero pictures. |
+| CLI and SDK | release and bridge cancellation | Ubuntu 26.04.1 arm64, Lima | Pass | 32 CLI tests, 11 SDK unit tests, 17 SDK integration tests, and the SDK doctest passed. Both bridge directions exited 1 on Ctrl-C and released their ports. |
 
-## Prism LAN measurement (3 minutes, 1080p60, T4)
+## Earlier T4 loopback measurements
 
-The loopback test uses a common clock for send start through completed decode
-at the default 1,390-byte fragment width. The receiver checks every decoded
-picture against the synthetic source, regenerating reference pixels by frame
-ID. A picture that completes after 16.67 ms or is absent contributes an
-`e2e_deadline_misses` event. `send_deadline_misses` is the separate adaptive
-encoder counter.
+### Planar 4:2:2 over three minutes
 
-Repeat with `target/release/prism selftest --codec t4 --frames 10800 --json`.
+The sender and receiver use the same clock. The test measures from send start
+to completed decode. It uses the default 1,390-byte fragment width. The
+receiver regenerates source pixels from each frame ID and checks every decoded
+picture. `e2e_deadline_misses` counts missing pictures and completions after
+16.67 ms. `send_deadline_misses` is the adaptive encoder counter.
 
-The updated release build delivered 10,800 of 10,800 pictures with zero pixel
-errors and zero expired strips. Median latency was 5.04 ms and p95 was
-9.79 ms against the 16.67 ms target. There were 111 end-to-end deadline
-misses (1.03% of pictures). The adaptive send counter reported zero with
-adaptive mode disabled. The run sent 8,264,415 packets at 532.23 Mb/s
-including FEC and IPv4/UDP headers. It took 179.99 seconds, used 57.61 MiB
-peak resident memory, and the host's UDP full-buffer drop counter stayed
-unchanged during the run.
+Repeat the test with this command.
 
-Before streaming the synthetic source on demand, the release command needed
-roughly 42 GiB of source pixels. One run delivered 10,799 of 10,800 pictures,
-with seven expired strips, zero pixel errors in delivered pictures, and
-11.14 ms p95. This occurred on a 16 GiB host with other local work running.
+```sh
+target/release/prism selftest --codec t4 --frames 10800 --json
+```
 
-### Matched T4 NV12 and planar 4:2:2 loopback
+The release build delivered 10,800 of 10,800 pictures. It recorded zero pixel
+errors and zero expired strips. Median latency was 5.04 ms and p95 was 9.79 ms.
+The run had 111 end-to-end deadline misses (1.03%). Adaptive mode was off and
+its send counter reported zero misses.
 
-Run each release command in a fresh process on IPv4 loopback. Both use the
-same 1920×1080 synthetic moving-bar source. The NV12 input takes the same
-luma and the even chroma rows from that source and stores each chroma pair
-as U,V. Each receiver checks its decoded frame against the corresponding
-input layout and PTS.
+The sender sent 8,264,415 packets at 532.23 Mb/s, including FEC and IPv4/UDP
+headers. The run took 179.99 seconds and used 57.61 MiB peak resident memory.
+The host's UDP full-buffer drop counter stayed constant.
+
+Before the source generated pictures on demand, the command needed about
+42 GiB for source pixels. One run delivered 10,799 of 10,800 pictures with
+seven expired strips. All delivered pictures had exact pixels. The p95 was
+11.14 ms. This run used a 16 GiB host with other local work in progress.
+
+### Matched NV12 and planar 4:2:2 runs
+
+Run each command in a fresh process on IPv4 loopback. Both cases use the same
+1920×1080 moving-bar pattern. The NV12 input uses the luma and even chroma rows
+from that pattern. It stores each chroma pair in U,V order. Each receiver checks
+the decoded pixels and PTS against the source.
 
 ```sh
 cargo build --release --locked -p prism-cli
@@ -69,98 +91,102 @@ target/release/prism selftest --codec t4 --pix-format nv12 --frames 10800 --json
 target/release/prism selftest --codec t4 --pix-format yuv422p --frames 10800 --json
 ```
 
-The two runs use the default 1,390-byte fragment width and interleaved G8
-burst FEC. p50 and p95 measure elapsed time from send start to decoded
-frame return. The deadline is one 60 Hz frame interval (16.67 ms), measured
-from the same start time. Missing frames also count as deadline misses.
-Forward bitrate counts the coded media, parity, Prism framing and IPv4/UDP
+The runs use the default 1,390-byte fragment width and interleaved G8 burst FEC.
+The p50 and p95 values measure from send start to decoded frame return. The
+16.67 ms deadline uses the same start time. Missing frames count as misses.
+Forward bitrate includes coded media, parity, Prism framing, and IPv4/UDP
 headers over the nominal 180-second stream.
 
-The release runs took 180.00 seconds each on Apple M6, macOS 27.3, with
-Rust 1.100.1. Both received all 10,800 pictures with zero expired strips.
+Both runs took 180.00 seconds on Apple M6 with macOS 27.3 and Rust 1.100.1.
+They delivered all pictures with zero expired strips.
 
 | T4 input | Complete frames | Sample errors | PTS errors | p50 | p95 | Deadline misses (16.67 ms) | Forward bitrate with FEC |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | NV12 4:2:0 | 10,800/10,800 | 0 | 0 | 4.84 ms | 5.90 ms | 24 (0.22%) | 488.03 Mb/s |
 | Planar 4:2:2 | 10,800/10,800 | 0 | 0 | 4.82 ms | 6.53 ms | 22 (0.20%) | 532.23 Mb/s |
 
-NV12 used 8.31% less forward bitrate for this source. The latency distribution
-and deadline counts describe this host and loopback workload.
+NV12 used 8.31% less forward bitrate for this source. These latency and
+deadline results apply to this host and loopback workload.
 
 ## Fault checks
 
+### Codec, packet, and session checks
+
 - The T4 NV12 codec rejected a short output buffer and invalid strip magic.
-  The worst-case 144-row strip consumed exactly 421,203 coded bytes and
-  round-tripped. Literal fixtures cover both P3 T4 tuples, both PXV v1
-  format bytes, malformed headers, and truncation.
-- The NV12 CLI interoperability check runs with
-  `python3 -B tests/interop/verify_t4_nv12.py target/release/prism`.
-  It compares playback pipe bytes, checks T4 selftest and two-process
-  recording, repacks NV12 through planar PXV, checks the format mismatch
-  diagnostic, and interrupts a receiver both before and after connection.
+  The worst-case 144-row strip used 421,203 coded bytes and decoded exactly.
+  Literal fixtures check both P3 T4 tuples, both PXV v1 format bytes,
+  malformed headers, and truncation.
+- Run `python3 -B tests/interop/verify_t4_nv12.py target/release/prism`.
+  This check compares playback bytes and tests `selftest` and two-process recording.
+  It repacks NV12 through planar PXV and checks the format mismatch error.
+  It interrupts a receiver before and after connection.
+- The UDP relay test used seed 5260 to select strips. It dropped one repairable
+  packet and three packets from another picture. It also duplicated one packet
+  and changed the order of one packet. The CLI reported one FEC repair.
+  The receiver omitted picture 10. The other 59 pictures matched pixels and PTS.
+- An SDK session resumed after 5.3 seconds without video. It rejected an
+  access unit one byte larger than the negotiated limit with a 512-byte
+  fragment width. It transferred data again after timeout and rebind to the
+  same receiver address.
+- The CLI rejected an incorrect pairing code. It accepted repeated saves of
+  the same key. It kept the saved record when another key used the same name.
 
-- Seed 5260 selected the strips for a real UDP relay test. The relay dropped
-  one repairable packet and three packets from another picture, duplicated one
-  packet, and reordered one. The CLI reported one FEC repair. The receiver
-  omitted only picture 10, and all 59 delivered pictures matched the source
-  pixels and PTS.
-- An SDK session resumed after 5.3 seconds without video, rejected an access
-  unit one byte above its negotiated size at a 512-byte fragment width, and
-  transferred again after timeout and rebind on the same receiver address.
-- The CLI refused an incorrect pairing code, accepted repeated saves of the
-  same key, and preserved the saved record when another key used the same name.
-- Missing FFmpeg, missing libsrt, invalid SDP and occupied RTP or RTCP ports
-  produced explicit errors and exit 1. When FFmpeg exited before the first
-  RTP packet, ingest reported the child exit. A bounded Prism receiver also
-  exited 1 after receiving zero requested frames. In two runs, Ctrl-C during
-  active RTP export returned in under 10 ms, reaped FFmpeg, and freed the
-  ports for reuse. During initial setup, both bridge directions exited 1
-  within 0.11 seconds after Ctrl-C and reaped FFmpeg. The advertised receiver
-  exited 1, withdrew its service, and freed the UDP port in 1.22 seconds.
-  With an FFmpeg stand-in that never read stdin, active RTP ingest exited 1
-  in 5.06 to 5.10 seconds on pipe timeout and 12 to 21 ms on Ctrl-C. Each
-  run reaped the child and freed the Prism, RTP, and RTCP ports. Active SRT export diagnosed
-  the same pipe stall and exited 1 in 5.42 seconds from sender launch. It
-  reaped the child and freed the Prism port.
+### Bridge and process checks
+
+- Missing FFmpeg, missing libsrt, invalid SDP, and occupied RTP or RTCP ports
+  produced explicit errors and exit 1. The ingest bridge reported an FFmpeg
+  exit before the first RTP packet. A bounded receiver also exited 1 when
+  it delivered zero requested frames.
+- In two active RTP export runs, Ctrl-C returned in under 10 ms. The bridge
+  reaped FFmpeg and freed the ports. At initial setup, both bridge directions
+  exited 1 within 0.11 seconds of Ctrl-C and reaped FFmpeg. The advertised
+  receiver exited 1, withdrew its service, and released its UDP port in
+  1.22 seconds.
+- One FFmpeg stand-in did not read stdin. Active RTP ingest exited 1 after a
+  pipe timeout in 5.06 to 5.10 seconds. Ctrl-C stopped it in 12 to 21 ms.
+  Both cases reaped the child and released the Prism, RTP, and RTCP ports.
+  Active SRT export detected the same stall and exited 1 after 5.42 seconds
+  from sender launch. It reaped the child and freed the Prism port.
 - `doctor` reported H.264, MPEG-TS, and RTP ready with both FFmpeg builds.
-  Homebrew FFmpeg exited 1 for missing SRT. The libsrt build exited 0. A
-  stand-in that exited 32 and one that hung each produced doctor exit 1.
-  The hung probe returned in 3.01 seconds with all three child processes reaped.
-- Parallel SDK release runs reproduced macOS `ENOBUFS` (errno 55) on a
-  1,430-byte send. In a separate RAW run, 3,365 successful sends yielded
-  2,871 received datagrams and seven completed strips. A T4 run received
-  2,276 datagrams and expired one picture with eight of nine strips assembled
-  after a 103.80 ms budget. The UDP adapter now bounds retries for transient
-  `ENOBUFS`. The RAW, L2 and L3 round trips request 100 Mb/s and the T4
-  default-budget test requests 600 Mb/s to limit queue pressure. The
-  zero-timeout and loss-expiry cases send only the pictures needed for their
-  assertions. The feedback test waits for its UDP feedback to arrive.
-- Two parallel CLI RTP tests intermittently timed out waiting for their
-  Prism peer. The fixtures now carry the bound RTP and RTCP sockets into
-  the ingest worker, closing the gap between choosing the ports and
-  starting the bridge.
+  It returned 1 for Homebrew FFmpeg because that build lacks SRT. It returned
+  0 for the build with libsrt. It returned 1 for a stand-in that exited 32
+  and for a stand-in that stopped responding. The latter check took 3.01
+  seconds and reaped all three child processes.
 
-## Bridge transit
+### Local queue checks
 
-A single-host RTP run measured 67.31 ms median and 72.29 ms p95 between
-source and export RTP marker receipt at the harness. This spans two bridges
-and one Prism session, including their buffering.
+- Parallel SDK release tests reproduced macOS `ENOBUFS` (errno 55) on a
+  1,430-byte send. A separate RAW run sent 3,365 datagrams successfully.
+  The receiver read 2,871 datagrams and completed seven strips.
+- A T4 run read 2,276 datagrams. One picture expired after 103.80 ms with
+  eight of nine strips. The UDP adapter limits retries for transient `ENOBUFS`.
+  The RAW, L2, and L3 tests request 100 Mb/s. The T4 default-budget test
+  requests 600 Mb/s to limit queue pressure. The zero-timeout and expiry
+  tests send only the pictures that they check. The feedback test waits
+  for UDP feedback.
+- Two parallel CLI RTP tests sometimes timed out during peer setup. Their
+  fixtures now pass bound RTP and RTCP sockets directly to the ingest worker.
+  This preserves the port reservations during setup.
 
-Two single-host SRT runs used 120 ms of configured latency on each external
-leg and measured from completed source MPEG-TS pipe writes to mux submission
-in the receiving FFmpeg. The default sink probe yielded 294.94 ms median and
-2,844.71 ms p95 over all 600 pictures. With `-analyzeduration 100000` on the
-sink, median was 291.81 ms and p95 was 317.17 ms. Both runs decoded all
-600 pictures and matched the source hashes.
+## Bridge latency
 
-## Repeating the checks
+A single-host RTP harness measured the time between source and export RTP
+marker receipt. The median was 67.31 ms and p95 was 72.29 ms. This interval
+includes two bridges, one Prism session, and their buffers.
 
-The bridge carries 90 kHz timestamps through its local MPEG-TS pipe. Use the
-RTP wire timestamps when checking pacing. FFmpeg's RTP demuxer may represent
-the first interval differently in a remuxed recording. Use FFmpeg 6.1 or newer
-for the RTP fixture's read-rate control. On Linux, CI raises `net.core.rmem_max`
-to at least 2 MiB on the disposable runner so the kernel honors the verifier's
-bounded receive-buffer request.
+Two single-host SRT runs configured 120 ms of latency on each external leg.
+They measured from complete MPEG-TS pipe writes to mux submission in the
+receiving FFmpeg. The default sink measured 294.94 ms median and 2,844.71 ms
+p95 across 600 pictures. With `-analyzeduration 100000`, it measured 291.81 ms
+median and 317.17 ms p95. Both runs decoded and matched all 600 picture hashes.
+
+## Repeat the checks
+
+The bridge carries 90 kHz timestamps through its local MPEG-TS pipe. Use RTP
+wire timestamps to check pacing. The FFmpeg RTP demuxer may represent the
+first interval differently in a remuxed recording. Use FFmpeg 6.1 or later for
+read-rate control. On disposable Linux runners, CI sets `net.core.rmem_max` to
+at least 2 MiB. This lets the kernel use the verifier's requested receive buffer.
 
 ```sh
 cargo build --locked --release -p prism-cli
@@ -181,14 +207,13 @@ cargo test --release --locked -p prism-cli -p prism-sdk
 cargo test --release --locked -p prism-sdk --test sdk_integration
 ```
 
-The Linux CI definition includes the 60-frame FFmpeg, MP4, and bridge
-shutdown checks. All five bridge cases and the shutdown check also passed in
-an Ubuntu 24.04 arm64 VM with FFmpeg 6.1.1. An earlier Lima run covered the
-release CLI and SDK suites and real CLI handshake cancellation. The FFmpeg,
-OBS, and DNS-SD measurements above ran on macOS.
+Linux CI defines 60-frame FFmpeg tests, an MP4 test, and a bridge shutdown test.
+An Ubuntu 24.04 arm64 VM with FFmpeg 6.1.1 passed all five bridge cases and the
+shutdown check. An earlier Lima run passed the release CLI and SDK suites and
+the CLI handshake cancellation check. The FFmpeg, OBS, and DNS-SD measurements
+above ran on macOS.
 
-On macOS the workspace test command passed with its default test
-parallelism (276 passed, three opt-in UHD hardware tests ignored). The
-release CLI, SDK, and platform suites passed, as did the standalone SDK
-release integration command (17 tests). The formatting and Clippy checks
-and all four independent Noise interoperability vectors passed.
+An earlier macOS workspace run passed 276 tests with default test parallelism
+and skipped three opt-in UHD hardware tests. The release CLI, SDK, and platform
+suites passed. The standalone SDK release integration suite passed 17 tests.
+Formatting, Clippy, and all four independent Noise vectors passed.

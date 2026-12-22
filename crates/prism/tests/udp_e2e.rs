@@ -308,6 +308,82 @@ fn udp_e2e_full_lifecycle() {
     control::on_control(&mut resp_s, &pkt[..mlen], now, Some(&mut reply)).unwrap();
     assert_eq!(1, resp_s.media().unwrap().current_epoch());
 
+    // Leave the responder's new handshake pending while old media arrives.
+    let now = now + 1_000_000_000;
+    let len = init_s.start_rekey(&mut rng, now, &mut pkt).unwrap();
+    tx_sock.send(rx_addr, &pkt[..len]).unwrap();
+    let (mlen, from) = recv_datagram(&rx_sock, &mut pkt, 500).unwrap();
+    let session::HelloInitOutcome::Retry(len) = resp_s
+        .on_hello_init(&mut rng, &pkt[..mlen], &from.peer(), &adm, now, &mut reply)
+        .unwrap()
+    else {
+        panic!("expected rekey HELLO_RETRY");
+    };
+    rx_sock.send(from, &reply[..len]).unwrap();
+    let (mlen, _) = recv_datagram(&tx_sock, &mut pkt, 500).unwrap();
+    let len = init_s
+        .on_hello_retry(&pkt[..mlen], now, &mut reply)
+        .unwrap();
+    tx_sock.send(rx_addr, &reply[..len]).unwrap();
+    let (mlen, from) = recv_datagram(&rx_sock, &mut pkt, 500).unwrap();
+    let session::HelloInitOutcome::Resp(len) = resp_s
+        .on_hello_init(&mut rng, &pkt[..mlen], &from.peer(), &adm, now, &mut reply)
+        .unwrap()
+    else {
+        panic!("expected rekey HELLO_RESP");
+    };
+    rx_sock.send(from, &reply[..len]).unwrap();
+    assert_eq!(rx_sid, resp_s.media().unwrap().session_id());
+
+    let short = media_tx::Strip {
+        data: b"media across rekey",
+        ..strip
+    };
+    for frame in [2, 3] {
+        if frame == 3 {
+            let (mlen, _) = recv_datagram(&tx_sock, &mut pkt, 500).unwrap();
+            let len = init_s.on_hello_resp(&pkt[..mlen], now, &mut reply).unwrap();
+            tx_sock.send(rx_addr, &reply[..len]).unwrap();
+            let (mlen, _) = recv_datagram(&rx_sock, &mut pkt, 500).unwrap();
+            control::on_control(&mut resp_s, &pkt[..mlen], now, Some(&mut reply)).unwrap();
+            let new_sid = resp_s.media().unwrap().session_id();
+            assert_ne!(rx_sid, new_sid);
+            assert_eq!(new_sid, init_s.media().unwrap().session_id());
+            p2rx = media_rx::Receiver::new(&media_rx::Config {
+                session_id: new_sid,
+                ..*p2rx.cfg()
+            })
+            .unwrap();
+        }
+        let keys = init_s.media().unwrap();
+        let cfg = media_tx::Config {
+            session_id: keys.session_id(),
+            ..txcfg
+        };
+        ectx.pkt_idx = 0;
+        ectx.drop_at_a = Some(1);
+        ectx.drop_at_b = None;
+        let pts = frame * 1500;
+        media_tx::send_strip(&cfg, Some(keys), frame, pts, &short, true, &mut |p| {
+            ectx.emit(p)
+        })
+        .unwrap();
+        let (mlen, _) = recv_datagram(&rx_sock, &mut pkt, 500).unwrap();
+        p2rx.ingest(
+            &pkt[..mlen],
+            Some(resp_s.media().unwrap()),
+            now,
+            Some(&mut |event| {
+                assert_eq!(pts, event.pts_90khz);
+                rctx.on_strip(event);
+            }),
+        )
+        .unwrap();
+        assert_eq!(frame as usize, rctx.completed);
+        assert_eq!(frame, rctx.last_frame);
+        assert_eq!(short.data, &rctx.last_data[..rctx.last_size]);
+    }
+
     let len = init_s.close(0, now, Some(&mut pkt)).unwrap();
     tx_sock.send(rx_addr, &pkt[..len]).unwrap();
     let (mlen, _) = recv_datagram(&rx_sock, &mut pkt, 200).unwrap();

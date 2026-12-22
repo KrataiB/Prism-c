@@ -1,31 +1,54 @@
 # SDK video transport migration
 
-- Calls to `Receiver::recv_frame(0)` can return `None` while a picture is still
-  assembling. Use `set_frame_policy` to set the display budget and opt into
-  retaining previous pixels in missing regions. Use `expire_before` to discard
-  older picture IDs explicitly. Read timeouts are independent of display deadlines.
-- With an external H.264 or HEVC decoder, call `report_decode` synchronously after
-  each unit, including on decode errors. The SDK sends recovery feedback at that
-  point. Return the unit with `recycle_access_unit` when reusing the receive buffer.
-- Call `Sender::prepare_access_unit` before external encoding to collect pending
-  IDR requests. With rate control enabled, read `rate_recommendation` after this
-  call and apply the bitrate before encoding. Query `max_access_unit_bytes` as
-  the negotiated MTU and base FEC mode can constrain the encoder output.
-  Adaptive senders use the base repair mode for pictures that exceed the
-  stronger mode's capacity. A rejected oversized access unit
-  leaves the transport frame ID available. If the encoder advanced its prediction
-  chain, encode an IDR for recovery before resuming inter pictures.
-- `Sender::set_pacing_mbps` changes pacing within the configured and negotiated
-  ceiling. With rate control enabled the controller sets the active rate during
-  feedback polling. Each session has independent settings and telemetry.
-- Adaptive external IDRs may temporarily use pacing headroom within the
-  configured and negotiated ceiling. `active_pacing_mbps` reports the current
-  pacing rate and `last_access_unit_pacing_mbps` reports the rate used for the
-  previous external access unit. Non-IDR pictures use the steady pace.
-- Use `FrameBuffer` for tightly packed NV12, P010, P210 or planar 4:2:2. On macOS,
-  use `encode_buffer` for the profile's bi-planar input, `encode_surface` for a
-  borrowed native surface and `decode_pixel_buffer` for native output. Existing
-  `VideoFrame` APIs continue to carry 8-bit planar 4:2:2.
-- Linux and Windows expose 8-bit NV12 with `HwProfile::HevcMain` and the CLI
-  option `--codec hevc`. Their NV12 adapters report unsupported for the two
-  10-bit HEVC profiles. Use matching codec and pixel format on both peers.
+## Receive a picture
+
+- `Receiver::recv_frame(0)` can return `None` before the receiver completes a picture.
+- Use `set_frame_policy` to set the display budget. Select `HoldPrevious` to retain previous pixels in missing regions.
+- Use `expire_before` to discard older picture IDs. The read timeout and display deadline are independent.
+
+## Decode an external access unit
+
+1. Attempt to decode the H.264 or HEVC access unit.
+2. Call `finish_access_unit(unit, decoded)` before the next receive call.
+
+The SDK recycles the owned payload, even if feedback fails. For inter-coded
+streams, the SDK sends recovery feedback. Use `report_decode` and
+`recycle_access_unit` if you need separate control of feedback and payload ownership.
+
+## Encode an external access unit
+
+1. Call `Sender::prepare_access_unit` to collect pending IDR requests.
+2. If rate control is active, read `rate_recommendation` after the call.
+3. If rate control is active, apply the recommended bitrate before encoding.
+4. Check `max_access_unit_bytes`. The negotiated MTU and base FEC mode can limit the output size.
+
+The adaptive sender uses the base FEC mode when a picture exceeds the capacity
+of the stronger mode. If the sender rejects a large access unit, the transport
+frame ID remains available. If the encoder advanced its prediction chain,
+encode an IDR before you resume inter pictures.
+
+## Set the pacing rate
+
+`Sender::set_pacing_mbps` sets the rate within the configured and negotiated
+ceiling. With rate control active, the controller sets the rate during feedback
+polling. Each session has its own settings and measurements.
+
+An adaptive external IDR may use a higher rate within the configured and
+negotiated ceiling. Non-IDR pictures use the steady rate.
+`active_pacing_mbps` reports the current rate.
+`last_access_unit_pacing_mbps` reports the rate for the previous external access unit.
+
+## Select a pixel format
+
+Use `FrameBuffer` for tightly packed NV12, P010, P210, or planar 4:2:2.
+The `VideoFrame` APIs carry 8-bit planar 4:2:2.
+
+On macOS, use these methods:
+
+- Use `encode_buffer` for the profile's bi-planar input.
+- Use `encode_surface` for a borrowed native surface.
+- Use `decode_pixel_buffer` for native output.
+
+On Linux and Windows, use `HwProfile::HevcMain` or `--codec hevc` for 8-bit
+NV12. The NV12 adapters report both 10-bit HEVC profiles as unsupported.
+Use the same codec and pixel format on both peers.

@@ -132,28 +132,6 @@ async fn camera_socket(mut socket: WebSocket, hub: Arc<Hub>) {
     }
 }
 
-/// Converts a 4:2:2 frame to tightly packed RGBA for display (BT.601 limited
-/// range, nearest-neighbour chroma upsampling).
-#[cfg(target_os = "macos")]
-pub fn frame_to_rgba(frame: &VideoFrame) -> Vec<u8> {
-    let (w, h) = (usize::from(frame.width), usize::from(frame.height));
-    let cw = w / 2;
-    let mut out = vec![255u8; w * h * 4];
-    for row in 0..h {
-        for col in 0..w {
-            let y = 1.164 * (f32::from(frame.y[row * w + col]) - 16.0);
-            let ci = row * cw + col / 2;
-            let u = f32::from(frame.u[ci]) - 128.0;
-            let v = f32::from(frame.v[ci]) - 128.0;
-            let o = (row * w + col) * 4;
-            out[o] = (y + 1.596 * v).clamp(0.0, 255.0) as u8;
-            out[o + 1] = (y - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) as u8;
-            out[o + 2] = (y + 2.017 * u).clamp(0.0, 255.0) as u8;
-        }
-    }
-    out
-}
-
 /// Converts tightly packed RGBA to 8-bit 4:2:2 (BT.601 limited range),
 /// scaling it to the hub's fixed 1080p stream geometry (nearest neighbour).
 pub(crate) fn rgba_to_frame(w: u16, h: u16, rgba: &[u8], pts_90khz: u32) -> Option<VideoFrame> {

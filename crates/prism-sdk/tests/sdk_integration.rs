@@ -258,7 +258,7 @@ fn l3_codec_round_trip_is_lossless() {
 }
 
 #[test]
-fn external_access_unit_round_trip() {
+fn external_access_unit_round_trip_after_receiver_pauses() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
     let codec = CodecKind::External {
         profile: prism_sdk::CodecProfile::Avc422,
@@ -273,12 +273,12 @@ fn external_access_unit_round_trip() {
     let mut tx_cfg = StreamConfig::default_1080p60(loopback(0), tx_id, rx_pub, codec);
     tx_cfg.peer_addr = Some(rx_addr);
 
+    let (queued, pause_receive) = std::sync::mpsc::channel();
     let rx_thread = thread::spawn(move || {
         let mut rx = bound.accept().unwrap();
-        let au = rx
-            .recv_access_unit(2000)
-            .unwrap()
-            .expect("expected access unit");
+        pause_receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(5100));
+        let au = rx.recv_access_unit(0).unwrap().expect("queued access unit");
         rx.close();
         au
     });
@@ -286,6 +286,7 @@ fn external_access_unit_round_trip() {
     let mut tx = Sender::connect(tx_cfg).unwrap();
     let payload = vec![0x42u8; 4096];
     tx.send_access_unit(&payload, 900, true).unwrap();
+    queued.send(()).unwrap();
     let au = rx_thread.join().unwrap();
     tx.close();
     assert_eq!(payload, au.payload);
@@ -661,13 +662,15 @@ fn decode_failure_requests_recovery_before_next_send() {
     let rx_thread = thread::spawn(move || {
         let mut rx = bound.accept().unwrap();
         let au = rx.recv_access_unit(1000).unwrap().unwrap();
-        rx.report_decode(au.frame_id, 0, false).unwrap();
+        let failed_frame = au.frame_id;
+        rx.finish_access_unit(au, false).unwrap();
         reported.send(()).unwrap();
         recovery.recv_timeout(Duration::from_secs(2)).unwrap();
-        rx.send_feedback(au.frame_id).unwrap();
+        rx.send_feedback(failed_frame).unwrap();
         reported.send(()).unwrap();
         let au = rx.recv_access_unit(1000).unwrap().unwrap();
-        rx.report_decode(au.frame_id, 0, true).unwrap();
+        assert_eq!(au.payload, [2]);
+        rx.finish_access_unit(au, true).unwrap();
     });
     let mut tx = Sender::connect(tx_cfg).unwrap();
     tx.send_access_unit(&[1], 0, true).unwrap();

@@ -224,6 +224,52 @@ pub struct StripEvent<'a> {
     pub size: u32,
 }
 
+/// A completed strip whose backing allocation is owned by the caller.
+#[derive(Debug)]
+pub struct OwnedStrip {
+    pub frame_id: u32,
+    pub pts_90khz: u32,
+    pub strip_id: u8,
+    pub is_idr: bool,
+    pub repaired: bool,
+    pub last_strip: bool,
+    buffer: Vec<u8>,
+    len: usize,
+}
+
+impl OwnedStrip {
+    /// Borrows the coded bytes, excluding unused buffer space.
+    #[must_use]
+    pub fn data(&self) -> &[u8] {
+        &self.buffer[..self.len]
+    }
+
+    /// Takes ownership of just the coded bytes. The allocation is retained.
+    #[must_use]
+    pub fn into_payload(mut self) -> Vec<u8> {
+        self.buffer.truncate(self.len);
+        self.buffer
+    }
+}
+
+/// Validated metadata from an owned receive operation.
+#[derive(Debug)]
+pub enum IngestOutcome {
+    /// The packet was accepted. A completed strip, if any, is handed off once.
+    Accepted {
+        header: wire::Header,
+        strip: Option<OwnedStrip>,
+    },
+    /// An inter-coded strip could not be dispatched because its reference was stale.
+    Stale(wire::Header),
+}
+
+enum Dispatch {
+    Pending,
+    Complete,
+    Stale,
+}
+
 /// Receiver configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -263,6 +309,7 @@ pub struct Receiver {
     slots: [FrameSlot; RING_FRAMES],
     track: Vec<StripTrack>,
     scratch: Vec<u8>,
+    free_buffers: Vec<Vec<u8>>,
     total_completed: u64,
     total_repaired: u64,
     total_expired_incomplete: u64,
@@ -344,6 +391,7 @@ impl Receiver {
             slots: slots.try_into().map_err(|_| Status::Invalid)?,
             track,
             scratch,
+            free_buffers: Vec::new(),
             total_completed: 0,
             total_repaired: 0,
             total_expired_incomplete: 0,
@@ -473,7 +521,8 @@ impl Receiver {
     ///
     /// # Errors
     /// [`Status::Invalid`], [`Status::P2Session`], [`Status::P2Auth`],
-    /// [`Status::P2Old`], [`Status::P2Dup`], [`Status::P2Stale`], [`Status::State`].
+    /// [`Status::P2Old`], [`Status::P2Dup`], [`Status::P2Stale`], [`Status::State`],
+    /// or [`Status::OutOfMemory`] when replenishing a slot after an owned receive.
     pub fn ingest(
         &mut self,
         pkt: &[u8],
@@ -481,6 +530,107 @@ impl Receiver {
         now_ns: u64,
         on_strip: Option<&mut dyn FnMut(&StripEvent<'_>)>,
     ) -> Result<()> {
+        let (header, dispatch) = self.ingest_packet(pkt, ks, now_ns)?;
+        match dispatch {
+            Dispatch::Pending => Ok(()),
+            Dispatch::Stale => Err(Status::P2Stale.into()),
+            Dispatch::Complete => {
+                if let Some(callback) = on_strip {
+                    callback(&self.strip_event(header));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Ingests a datagram and returns its validated header. On completion the
+    /// caller owns the coded strip and can retain it across receive calls.
+    /// Return the strip through [`Self::recycle_strip`] when it is no longer needed.
+    /// Subsequent ingest calls replenish the vacant slot when a new strip starts.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::ingest`], with stale delivery reported
+    /// as [`IngestOutcome::Stale`].
+    pub fn ingest_owned(
+        &mut self,
+        pkt: &[u8],
+        ks: Option<&MediaContext>,
+        now_ns: u64,
+    ) -> Result<IngestOutcome> {
+        let (header, dispatch) = self.ingest_packet(pkt, ks, now_ns)?;
+        match dispatch {
+            Dispatch::Pending => Ok(IngestOutcome::Accepted {
+                header,
+                strip: None,
+            }),
+            Dispatch::Stale => Ok(IngestOutcome::Stale(header)),
+            Dispatch::Complete => {
+                let StripEvent {
+                    frame_id,
+                    pts_90khz,
+                    strip_id,
+                    is_idr,
+                    repaired,
+                    last_strip,
+                    size,
+                    ..
+                } = self.strip_event(header);
+                let slot = &mut self.slots[(frame_id & 3) as usize].strips[usize::from(strip_id)];
+                let buffer = std::mem::take(&mut slot.data);
+                let strip = OwnedStrip {
+                    frame_id,
+                    pts_90khz,
+                    strip_id,
+                    is_idr,
+                    repaired,
+                    last_strip,
+                    buffer,
+                    len: size as usize,
+                };
+                Ok(IngestOutcome::Accepted {
+                    header,
+                    strip: Some(strip),
+                })
+            }
+        }
+    }
+
+    /// Returns a completed strip allocation to this receiver's bounded pool.
+    pub fn recycle_strip(&mut self, strip: OwnedStrip) {
+        self.recycle_strip_buffer(strip.buffer);
+    }
+
+    /// Returns an allocation previously obtained from [`OwnedStrip::into_payload`].
+    /// Buffers that do not fit the configured pool are dropped.
+    pub fn recycle_strip_buffer(&mut self, buffer: Vec<u8>) {
+        let limit = usize::from(self.cfg.strip_count) * RING_FRAMES;
+        if buffer.capacity() == self.cfg.max_strip_size as usize && self.free_buffers.len() < limit
+        {
+            self.free_buffers.push(buffer);
+        }
+    }
+
+    fn strip_event(&self, header: wire::Header) -> StripEvent<'_> {
+        let slot = &self.slots[(header.frame_id & 3) as usize];
+        let strip = &slot.strips[usize::from(header.strip_id)];
+        StripEvent {
+            frame_id: header.frame_id,
+            pts_90khz: slot.pts_90khz,
+            strip_id: header.strip_id,
+            is_idr: strip.is_idr,
+            repaired: strip.repaired,
+            last_strip: strip.last_strip,
+            data: &strip.data[..strip.strip_size as usize],
+            size: strip.strip_size,
+        }
+    }
+
+    fn ingest_packet(
+        &mut self,
+        pkt: &[u8],
+        ks: Option<&MediaContext>,
+        now_ns: u64,
+    ) -> Result<(wire::Header, Dispatch)> {
         if let Some(k) = ks {
             k.info()?;
         }
@@ -631,6 +781,21 @@ impl Receiver {
                 }
             }
             if !ss.active {
+                if ss.data.capacity() == 0 {
+                    ss.data = if let Some(buffer) = self.free_buffers.pop() {
+                        buffer
+                    } else {
+                        let mut buffer = Vec::new();
+                        buffer
+                            .try_reserve_exact(self.cfg.max_strip_size as usize)
+                            .map_err(|_| Status::OutOfMemory)?;
+                        buffer
+                    };
+                }
+                let needed = hdr.strip_size as usize;
+                if ss.data.len() < needed {
+                    ss.data.resize(needed, 0);
+                }
                 ss.active = true;
                 ss.frag_count = n;
                 ss.strip_size = hdr.strip_size;
@@ -677,7 +842,7 @@ impl Receiver {
         if self.slots[slot_idx].strips[strip].received
             < self.slots[slot_idx].strips[strip].frag_count
         {
-            return Ok(());
+            return Ok((hdr, Dispatch::Pending));
         }
         let repaired;
         {
@@ -743,7 +908,7 @@ impl Receiver {
                     if !pred_ok {
                         tr.stale = true;
                         self.slots[slot_idx].stale_mask |= bit;
-                        return Err(Status::P2Stale.into());
+                        return Ok((hdr, Dispatch::Stale));
                     }
                 }
                 tr.has_hwm = true;
@@ -759,21 +924,7 @@ impl Receiver {
             }
         }
 
-        if let Some(cb) = on_strip {
-            let ss = &self.slots[slot_idx].strips[strip];
-            let ev = StripEvent {
-                frame_id: hdr.frame_id,
-                pts_90khz: self.slots[slot_idx].pts_90khz,
-                strip_id: hdr.strip_id,
-                is_idr: ss.is_idr,
-                repaired: ss.repaired,
-                last_strip: ss.last_strip,
-                data: &ss.data[..ss.strip_size as usize],
-                size: ss.strip_size,
-            };
-            cb(&ev);
-        }
-        Ok(())
+        Ok((hdr, Dispatch::Complete))
     }
 
     /// Build the feedback message for `frame_id` from the ring slot and the
@@ -879,6 +1030,59 @@ mod tests {
         let mut dg = [0u8; 256];
         let len = wire::seal_packet(&hdr, Some(ks), 0, data, &mut dg).unwrap();
         dg[..len].to_vec()
+    }
+
+    #[test]
+    fn owned_strip_survives_ring_reuse_and_can_be_recycled() {
+        let profile = CodecProfile::T4 as u8;
+        let mut rx = Receiver::new(&cfg(profile, 1, 32)).unwrap();
+        let mut keys = test_keys(SID);
+        let flags = protocol::flags::AUTH | protocol::flags::ENCRYPTED;
+        let first = seal_data_pts(&mut keys, profile, u32::MAX, 0, flags, 77, b"held");
+        let IngestOutcome::Accepted {
+            header,
+            strip: Some(held),
+        } = rx.ingest_owned(&first, Some(&keys), NS_PER_S).unwrap()
+        else {
+            panic!("expected completed strip");
+        };
+        assert_eq!((u32::MAX, 77), (header.frame_id, header.pts_90khz));
+        assert_eq!(held.data(), b"held");
+
+        let next = seal_data_pts(&mut keys, profile, 3, 0, flags, 88, b"new payload");
+        let mut completions = 0;
+        rx.ingest(
+            &next,
+            Some(&keys),
+            NS_PER_S + 1,
+            Some(&mut |event| {
+                assert_eq!((3, 88), (event.frame_id, event.pts_90khz));
+                assert_eq!(event.data, b"new payload");
+                completions += 1;
+            }),
+        )
+        .unwrap();
+        assert_eq!(completions, 1);
+        assert_eq!(held.data(), b"held");
+        assert!(matches!(
+            rx.ingest_owned(&next, Some(&keys), NS_PER_S + 2),
+            Err(prism_core::types::Error::Status(Status::P2Dup))
+        ));
+        let ptr = held.data().as_ptr();
+        rx.recycle_strip_buffer(held.into_payload());
+
+        let next = seal_data_pts(&mut keys, profile, 7, 0, flags, 99, b"another");
+        rx.ingest_owned(&next, Some(&keys), NS_PER_S + 3).unwrap();
+        let packet = seal_data_pts(&mut keys, profile, 11, 0, flags, 111, b"longer payload");
+        let IngestOutcome::Accepted {
+            strip: Some(reused),
+            ..
+        } = rx.ingest_owned(&packet, Some(&keys), NS_PER_S + 4).unwrap()
+        else {
+            panic!("expected completed strip");
+        };
+        assert_eq!(reused.data(), b"longer payload");
+        assert_eq!(reused.data().as_ptr(), ptr);
     }
 
     #[test]

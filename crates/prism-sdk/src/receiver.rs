@@ -8,9 +8,9 @@ use prism::codec::{geometry, lossless};
 use prism::media::receiver as media_rx;
 use prism::media::sender::{FecMode, max_strip_bytes};
 use prism::media::wire as media_wire;
-use prism::protocol::{self, MsgType, PixelFormat};
+use prism::protocol::{self, CodecProfile, MsgType, PixelFormat};
 use prism::types::{Status, frame_diff};
-use prism::{admission, control, negotiation, session};
+use prism::{admission, control, session};
 use prism_platform::clock;
 use prism_platform::random::OsRandom;
 use prism_platform::udp;
@@ -35,17 +35,12 @@ pub struct ReceivedAccessUnit {
 }
 
 struct RawStrip {
-    frame_id: u32,
-    pts_90khz: u32,
-    strip_id: u8,
-    is_idr: bool,
-    repaired: bool,
-    last_strip: bool,
-    data: Vec<u8>,
+    strip: media_rx::OwnedStrip,
     received_at: Instant,
 }
 
 const WINDOW: usize = protocol::P2_RING_FRAMES as usize;
+const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Display behavior when a picture reaches its deadline with missing strips.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,10 +60,27 @@ struct PendingRawFrame {
     frame_id: u32,
     pts_90khz: u32,
     strips: Vec<RawStrip>,
+    decoded: Option<DecodedPicture>,
     deadline: Instant,
     first_strip_at: Option<Instant>,
     /// Display budget that applied when the frame was first seen.
     budget: Duration,
+}
+
+impl PendingRawFrame {
+    fn strip_count(&self) -> usize {
+        self.decoded.as_ref().map_or(self.strips.len(), |decoded| {
+            decoded.completed_mask.count_ones() as usize
+        })
+    }
+}
+
+struct DecodedPicture {
+    picture: Picture,
+    completed_mask: u64,
+    repaired_strips: u8,
+    decode_ns: u64,
+    error: Option<SdkError>,
 }
 
 #[derive(Clone)]
@@ -87,9 +99,9 @@ pub struct Receiver {
     parallel_strips: bool,
     format: VideoFormat,
     mtu_width: u16,
-    rx_buf: Vec<u8>,
-    queued_packet_len: Option<usize>,
+    rx_batch: udp::ReceiveBatch,
     reply_buf: Vec<u8>,
+    next_control_tick: Instant,
     fb_seq: u32,
     last_stale_fb: Option<Instant>,
     pending_raw: [Option<PendingRawFrame>; WINDOW],
@@ -98,7 +110,6 @@ pub struct Receiver {
     display_budget: Duration,
     frame_policy: FramePolicy,
     previous_frame: Option<Picture>,
-    free_bufs: Vec<Vec<u8>>,
     codec_scratch: lossless::Scratch,
     nv12_scratch: lossless::Nv12Scratch,
     stats: ReceiverStats,
@@ -145,39 +156,8 @@ impl BoundReceiver {
     fn accept_inner(self, cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<Receiver> {
         crate::error::check_handshake_cancelled(cancelled)?;
         let Self { sock, cfg, codec } = self;
-        let is_psk = cfg.suite.uses_psk();
-        let psk = cfg.psk.as_ref().map(|p| **p);
-        let pacing_hint = cfg.pacing_hint();
-        let local_params = negotiation::Params {
-            version: protocol::P3_VERSION,
-            role: protocol::Role::Sink,
-            codec_profiles: 1u16 << (codec.profile() as u8),
-            width: cfg.width,
-            height: cfg.height,
-            fps_num: cfg.fps_num,
-            fps_den: cfg.fps_den,
-            pixfmt: codec.pixel_format(),
-            strip_count: codec.strip_count(),
-            geometry_id: codec.geometry_id(),
-            mtu_width: cfg.mtu_width,
-            pacing_open_mbps: pacing_hint,
-            pacing_steady_mbps: pacing_hint,
-            flags: protocol::neg_flag::REQUIRE_AUTH
-                | protocol::neg_flag::ENCRYPT
-                | if is_psk {
-                    protocol::neg_flag::PSK_USED
-                } else {
-                    0
-                },
-            capabilities: protocol::capability::FEEDBACK_EXT
-                | protocol::capability::COOKIE_SUPPORTED
-                | protocol::capability::MTU_PROBE_ACK
-                | if matches!(cfg.fec, FecMode::BurstXor { .. }) {
-                    protocol::capability::BURST_FEC
-                } else {
-                    0
-                },
-        };
+        let local_params = cfg.negotiation_params(codec.as_ref(), protocol::Role::Sink);
+        let psk = cfg.psk.as_deref().copied();
 
         let mut rng = OsRandom;
         let mut resp_s = session::Session::new(&session::Config {
@@ -309,9 +289,9 @@ impl BoundReceiver {
             parallel_strips: cfg.codec.parallel_strips(),
             format,
             mtu_width: agreed_mtu,
-            rx_buf: buf,
-            queued_packet_len: None,
+            rx_batch: udp::ReceiveBatch::new(buf.len())?,
             reply_buf: reply,
+            next_control_tick: Instant::now() + CONTROL_TICK_INTERVAL,
             fb_seq: 0,
             last_stale_fb: None,
             pending_raw: std::array::from_fn(|_| None),
@@ -320,7 +300,6 @@ impl BoundReceiver {
             display_budget: Duration::from_millis(100),
             frame_policy: FramePolicy::default(),
             previous_frame: None,
-            free_bufs: Vec::with_capacity(usize::from(strip_count) * WINDOW),
             codec_scratch: lossless::Scratch::default(),
             nv12_scratch: lossless::Nv12Scratch::default(),
             stats: ReceiverStats {
@@ -397,8 +376,8 @@ impl Receiver {
 
     /// Receives the next completed whole-frame access unit for
     /// `CodecKind::External` streams (`strip_count = 1`), returning `Ok(None)`
-    /// on timeout. For inter-coded streams, call [`Self::report_decode`]
-    /// synchronously before receiving the next access unit.
+    /// on timeout. For inter-coded streams, call [`Self::finish_access_unit`]
+    /// or [`Self::report_decode`] before receiving the next access unit.
     ///
     /// # Errors
     /// Returns [`SdkError`] on closed session, configuration mismatch, or socket/protocol error.
@@ -420,18 +399,19 @@ impl Receiver {
                     .clamp(1, u128::from(u32::MAX)) as u32
             };
             if let Some(raw) = self.next_raw_strip(wait_ms, true)? {
-                self.pending_raw[raw.frame_id as usize % WINDOW] = None;
-                self.expire_before(raw.frame_id);
+                let RawStrip { strip, received_at } = raw;
+                self.pending_raw[strip.frame_id as usize % WINDOW] = None;
+                self.expire_before(strip.frame_id);
                 if !self.codec.is_inter_coded() {
-                    self.send_feedback(raw.frame_id)?;
+                    self.send_feedback(strip.frame_id)?;
                 }
                 return Ok(Some(ReceivedAccessUnit {
-                    frame_id: raw.frame_id,
-                    pts_90khz: raw.pts_90khz,
-                    is_idr: raw.is_idr,
-                    repaired: raw.repaired,
-                    payload: raw.data,
-                    received_at: raw.received_at,
+                    frame_id: strip.frame_id,
+                    pts_90khz: strip.pts_90khz,
+                    is_idr: strip.is_idr,
+                    repaired: strip.repaired,
+                    payload: strip.into_payload(),
+                    received_at,
                 }));
             }
             let expired = self.expire_access_units()?;
@@ -444,7 +424,22 @@ impl Receiver {
     /// Returns an access unit's owned payload allocation to the receive pool.
     /// Call after the application has finished borrowing the payload.
     pub fn recycle_access_unit(&mut self, unit: ReceivedAccessUnit) {
-        self.recycle_buf(unit.payload);
+        self.media_rx.recycle_strip_buffer(unit.payload);
+    }
+
+    /// Returns the access-unit allocation to the receive pool and, for an
+    /// inter-coded stream, reports the decode outcome before the next receive.
+    ///
+    /// # Errors
+    /// Propagates decode-report validation and feedback send errors. The
+    /// allocation is returned to the pool even when the report fails.
+    pub fn finish_access_unit(&mut self, unit: ReceivedAccessUnit, decoded: bool) -> Result<()> {
+        let id = unit.frame_id;
+        self.recycle_access_unit(unit);
+        if self.codec.is_inter_coded() {
+            self.report_decode(id, 0, decoded)?;
+        }
+        Ok(())
     }
 
     fn expire_access_units(&mut self) -> Result<bool> {
@@ -459,6 +454,26 @@ impl Receiver {
             expired = true;
         }
         Ok(expired)
+    }
+
+    fn tick_session(&mut self, now: Instant) -> Result<()> {
+        self.next_control_tick = now + CONTROL_TICK_INTERVAL;
+        let mut rng = OsRandom;
+        match self
+            .session
+            .tick(&mut rng, clock::monotonic_ns(), &mut self.reply_buf)
+        {
+            Ok(n) if n > 0 => {
+                let _ = self.sock.send(self.peer_addr, &self.reply_buf[..n]);
+            }
+            Ok(_) => {}
+            Err(prism::types::Error::Status(Status::P3Timeout)) => {
+                self.closed = true;
+                return Err(SdkError::Closed);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     fn next_raw_strip(&mut self, timeout_ms: u32, assemble: bool) -> Result<Option<RawStrip>> {
@@ -478,6 +493,11 @@ impl Receiver {
             if display_wait.is_some_and(|deadline| now >= deadline) {
                 return Ok(None);
             }
+            // After a pause in polling, give queued media a chance to record
+            // activity before a timer can declare the session silent.
+            if polled && now >= self.next_control_tick {
+                self.tick_session(now)?;
+            }
             let deadline = display_wait.map_or(deadline, |display| display.min(deadline));
             let wait_ms = if timeout_ms == 0 {
                 0
@@ -490,52 +510,42 @@ impl Receiver {
                 }
             };
             polled = true;
-            let mlen = if let Some(len) = self.queued_packet_len.take() {
-                len
-            } else {
-                match self.sock.receive_timeout(&mut self.rx_buf, Some(wait_ms))? {
-                    udp::RecvOutcome::Datagram { len, .. } => len,
-                    udp::RecvOutcome::Timeout => {
-                        let tick_now = clock::monotonic_ns();
-                        let mut rng = OsRandom;
-                        match self.session.tick(&mut rng, tick_now, &mut self.reply_buf) {
-                            Ok(n) if n > 0 => {
-                                let _ = self.sock.send(self.peer_addr, &self.reply_buf[..n]);
-                            }
-                            Ok(_) => {}
-                            Err(prism::types::Error::Status(Status::P3Timeout)) => {
-                                self.closed = true;
-                                return Err(SdkError::Closed);
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                        if timeout_ms == 0 {
-                            return Ok(None);
-                        }
-                        continue;
-                    }
-                    udp::RecvOutcome::Empty { .. } => continue,
-                    udp::RecvOutcome::Truncated { full_len, .. } => {
-                        return Err(SdkError::TruncatedDatagram { full_len });
-                    }
-                }
-            };
-            if display_wait.is_some_and(|deadline| Instant::now() >= deadline) {
-                self.queued_packet_len = Some(mlen);
+            if self.rx_batch.peek().is_none() {
+                self.sock.fill_batch(&mut self.rx_batch, wait_ms)?;
+            }
+            if matches!(
+                self.rx_batch.peek(),
+                Some(udp::RecvOutcome::Datagram { .. })
+            ) && display_wait.is_some_and(|deadline| Instant::now() >= deadline)
+            {
                 return Ok(None);
             }
+            let packet = match self.rx_batch.pop() {
+                Some((udp::RecvOutcome::Datagram { .. }, packet)) => packet,
+                Some((udp::RecvOutcome::Empty { .. }, _)) => continue,
+                Some((udp::RecvOutcome::Truncated { full_len, .. }, _)) => {
+                    return Err(SdkError::TruncatedDatagram { full_len });
+                }
+                None | Some((udp::RecvOutcome::Timeout, _)) => {
+                    self.tick_session(Instant::now())?;
+                    if timeout_ms == 0 {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            };
             self.stats.datagrams_received += 1;
-            if mlen < media_wire::HEADER_SIZE || &self.rx_buf[..2] != b"P2" {
+            if packet.len() < media_wire::HEADER_SIZE || &packet[..2] != b"P2" {
                 continue;
             }
-            let msg_type = (self.rx_buf[2] >> 4) & 0x0F;
+            let msg_type = (packet[2] >> 4) & 0x0F;
             let now_ns = clock::monotonic_ns();
 
             if msg_type == MsgType::CONTROL.0 {
                 self.stats.control_received += 1;
                 match control::on_control(
                     &mut self.session,
-                    &self.rx_buf[..mlen],
+                    packet,
                     now_ns,
                     Some(&mut self.reply_buf),
                 ) {
@@ -558,45 +568,21 @@ impl Receiver {
                 continue;
             }
 
-            let mut ready: Option<RawStrip> = None;
-            let mut recycle = self.free_bufs.pop();
             let ks = self.session.media()?;
-            let ingest_res = self.media_rx.ingest(
-                &self.rx_buf[..mlen],
-                Some(ks),
-                now_ns,
-                Some(&mut |ev| {
-                    let mut data = recycle.take().unwrap_or_default();
-                    data.clear();
-                    data.extend_from_slice(ev.data);
-                    ready = Some(RawStrip {
-                        frame_id: ev.frame_id,
-                        pts_90khz: ev.pts_90khz,
-                        strip_id: ev.strip_id,
-                        is_idr: ev.is_idr,
-                        repaired: ev.repaired,
-                        last_strip: ev.last_strip,
-                        data,
+            let ready = match self.media_rx.ingest_owned(packet, Some(ks), now_ns) {
+                Ok(media_rx::IngestOutcome::Accepted { header, strip }) => {
+                    let ready = strip.map(|strip| RawStrip {
+                        strip,
                         received_at: Instant::now(),
                     });
-                }),
-            );
-            if let Some(unused) = recycle
-                && self.free_bufs.len() < usize::from(self.codec.strip_count()) * WINDOW
-            {
-                self.free_bufs.push(unused);
-            }
-            match ingest_res {
-                Ok(()) => {
                     let _ = self.session.note_activity(now_ns, true);
                     if assemble {
-                        let header = media_wire::header_decode(&self.rx_buf[..mlen])?;
                         self.observe_frame(header.frame_id, header.pts_90khz);
                     }
+                    ready
                 }
-                Err(prism::types::Error::Status(Status::P2Stale)) => {
+                Ok(media_rx::IngestOutcome::Stale(header)) => {
                     let _ = self.session.note_activity(now_ns, true);
-                    let header = media_wire::header_decode(&self.rx_buf[..mlen])?;
                     if assemble {
                         self.observe_frame(header.frame_id, header.pts_90khz);
                     }
@@ -614,11 +600,17 @@ impl Receiver {
                     continue;
                 }
                 Err(e) => return Err(e.into()),
-            }
+            };
 
             if let Some(raw) = ready {
-                if !assemble && !self.codec.is_inter_coded() && raw.last_strip {
-                    let _ = self.send_feedback(raw.frame_id);
+                if raw.received_at >= self.next_control_tick
+                    && let Err(error) = self.tick_session(raw.received_at)
+                {
+                    self.media_rx.recycle_strip(raw.strip);
+                    return Err(error);
+                }
+                if !assemble && !self.codec.is_inter_coded() && raw.strip.last_strip {
+                    let _ = self.send_feedback(raw.strip.frame_id);
                 }
                 return Ok(Some(raw));
             }
@@ -631,16 +623,16 @@ impl Receiver {
         raw: &RawStrip,
     ) -> Result<DecodedStrip> {
         let dec_t0 = Instant::now();
-        let g = geometry::strip_geom(codec.geometry_id(), raw.strip_id)?;
-        let planes = codec.decode_strip(raw.strip_id, g, width, &raw.data)?;
+        let g = geometry::strip_geom(codec.geometry_id(), raw.strip.strip_id)?;
+        let planes = codec.decode_strip(raw.strip.strip_id, g, width, raw.strip.data())?;
         let decode_ns = u64::try_from(dec_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(DecodedStrip {
-            frame_id: raw.frame_id,
-            pts_90khz: raw.pts_90khz,
-            strip_id: raw.strip_id,
-            is_idr: raw.is_idr,
-            repaired: raw.repaired,
-            last_strip: raw.last_strip,
+            frame_id: raw.strip.frame_id,
+            pts_90khz: raw.strip.pts_90khz,
+            strip_id: raw.strip.strip_id,
+            is_idr: raw.strip.is_idr,
+            repaired: raw.strip.repaired,
+            last_strip: raw.strip.last_strip,
             width,
             height: g.height,
             y: planes.0,
@@ -667,12 +659,12 @@ impl Receiver {
         let result = Self::decode_raw_strip(self.codec.as_ref(), self.format.width, &raw);
         if self.codec.is_inter_coded() {
             self.media_rx
-                .report_decode(raw.frame_id, raw.strip_id, result.is_ok())?;
-            if result.is_err() || raw.last_strip {
-                self.send_feedback(raw.frame_id)?;
+                .report_decode(raw.strip.frame_id, raw.strip.strip_id, result.is_ok())?;
+            if result.is_err() || raw.strip.last_strip {
+                self.send_feedback(raw.strip.frame_id)?;
             }
         }
-        self.recycle_buf(raw.data);
+        self.media_rx.recycle_strip(raw.strip);
         result.map(Some)
     }
 
@@ -705,7 +697,7 @@ impl Receiver {
             {
                 let frame = self.pending_raw[index].take().unwrap();
                 for raw in frame.strips {
-                    self.recycle_buf(raw.data);
+                    self.media_rx.recycle_strip(raw.strip);
                 }
             }
         }
@@ -727,7 +719,8 @@ impl Receiver {
             *slot = Some(PendingRawFrame {
                 frame_id,
                 pts_90khz,
-                strips: Vec::with_capacity(usize::from(self.codec.strip_count())),
+                strips: Vec::new(),
+                decoded: None,
                 deadline: now
                     .checked_add(self.display_budget)
                     .unwrap_or_else(|| now + Duration::from_secs(u64::from(u32::MAX))),
@@ -800,19 +793,20 @@ impl Receiver {
         let mut polled = false;
         loop {
             if let Some(frame) = self.oldest_pending() {
-                let complete = frame.strips.len() == usize::from(strip_count);
+                let count = frame.strip_count();
+                let complete = count == usize::from(strip_count);
                 if complete || Instant::now() >= frame.deadline {
                     let id = frame.frame_id;
                     let frame = self.pending_raw[id as usize % WINDOW].take().unwrap();
                     let displayed = if complete
                         || self.frame_policy == FramePolicy::HoldPrevious
                             && self.previous_frame.is_some()
-                            && !frame.strips.is_empty()
+                            && count != 0
                     {
                         self.finish_pending_raw(frame).map(Some)
                     } else {
                         for raw in frame.strips {
-                            self.recycle_buf(raw.data);
+                            self.media_rx.recycle_strip(raw.strip);
                         }
                         Ok(None)
                     };
@@ -838,10 +832,9 @@ impl Receiver {
             };
             polled = true;
             if let Some(raw) = self.next_raw_strip(wait_ms, true)? {
-                let frame = self.pending_raw[raw.frame_id as usize % WINDOW]
-                    .as_mut()
-                    .unwrap();
-                if raw.strip_id == 0 {
+                let index = raw.strip.frame_id as usize % WINDOW;
+                let frame = self.pending_raw[index].as_mut().unwrap();
+                if raw.strip.strip_id == 0 {
                     frame.first_strip_at = Some(raw.received_at);
                 }
                 // A picture still arriving is not late: keep its deadline one
@@ -860,7 +853,14 @@ impl Receiver {
                     .received_at
                     .checked_add(frame.budget)
                     .unwrap_or_else(|| raw.received_at + Duration::from_secs(u64::from(u32::MAX)));
-                frame.strips.push(raw);
+                if self.codec.profile() == CodecProfile::T4 {
+                    let decoded = frame.decoded.take();
+                    let pts = frame.pts_90khz;
+                    let decoded = self.decode_arriving_strip(decoded, raw.strip, pts)?;
+                    self.pending_raw[index].as_mut().unwrap().decoded = Some(decoded);
+                } else {
+                    frame.strips.push(raw);
+                }
             } else if timeout_ms == 0
                 && self
                     .oldest_pending()
@@ -871,28 +871,87 @@ impl Receiver {
         }
     }
 
-    fn recycle_buf(&mut self, buf: Vec<u8>) {
-        if buf.capacity() <= self.media_rx.cfg().max_strip_size as usize
-            && self.free_bufs.len() < usize::from(self.codec.strip_count()) * WINDOW
-        {
-            self.free_bufs.push(buf);
+    fn decode_arriving_strip(
+        &mut self,
+        decoded: Option<DecodedPicture>,
+        strip: media_rx::OwnedStrip,
+        pts: u32,
+    ) -> Result<DecodedPicture> {
+        let mut decoded = match decoded {
+            Some(decoded) => decoded,
+            None => DecodedPicture {
+                picture: self.blank_picture(pts)?,
+                completed_mask: 0,
+                repaired_strips: 0,
+                decode_ns: 0,
+                error: None,
+            },
+        };
+        let started = Instant::now();
+        let id = strip.strip_id;
+        let result = self.decode_into_picture(&strip, &mut decoded.picture);
+        decoded.decode_ns = decoded
+            .decode_ns
+            .saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        if let Err(error) = result {
+            decoded.error.get_or_insert(error);
+        }
+        decoded.completed_mask |= 1 << id;
+        decoded.repaired_strips += u8::from(strip.repaired);
+        self.media_rx.recycle_strip(strip);
+        Ok(decoded)
+    }
+
+    fn blank_picture(&self, pts: u32) -> Result<Picture> {
+        if self.format.pixel_format == PixelFormat::Nv12 {
+            FrameBuffer::blank(self.format, pts).map(Picture::Nv12)
+        } else {
+            VideoFrame::blank(self.format.width, self.format.height, pts).map(Picture::Planar)
+        }
+    }
+
+    fn decode_into_picture(
+        &mut self,
+        strip: &media_rx::OwnedStrip,
+        picture: &mut Picture,
+    ) -> Result<()> {
+        match picture {
+            Picture::Planar(frame) => {
+                let (geom, output) =
+                    frame.strip_view_mut(self.codec.geometry_id(), strip.strip_id)?;
+                self.codec.decode_into(
+                    strip.strip_id,
+                    geom,
+                    strip.data(),
+                    output,
+                    &mut self.codec_scratch,
+                )
+            }
+            Picture::Nv12(frame) => {
+                let (y_rows, uv_rows) = nv12_strip_ranges(strip.strip_id)?;
+                let (y, uv) = frame.planes_mut();
+                lossless::decode_t4_nv12(
+                    strip.strip_id,
+                    strip.data(),
+                    &mut y[y_rows],
+                    &mut uv[uv_rows],
+                    &mut self.nv12_scratch,
+                )
+                .map_err(SdkError::from)
+            }
         }
     }
 
     fn finish_pending_raw(&mut self, mut p: PendingRawFrame) -> Result<ReceivedFrame<Picture>> {
+        if let Some(decoded) = p.decoded.take() {
+            return self.finish_decoded_picture(&p, decoded);
+        }
         let codec = Arc::clone(&self.codec);
         let geom_id = codec.geometry_id();
         let expected_strips = codec.strip_count();
         let mut frame = match &self.previous_frame {
             Some(previous) if p.strips.len() != usize::from(expected_strips) => previous.clone(),
-            _ if self.format.pixel_format == PixelFormat::Nv12 => {
-                Picture::Nv12(FrameBuffer::blank(self.format, p.pts_90khz)?)
-            }
-            _ => Picture::Planar(VideoFrame::blank(
-                self.format.width,
-                self.format.height,
-                p.pts_90khz,
-            )?),
+            _ => self.blank_picture(p.pts_90khz)?,
         };
         match &mut frame {
             Picture::Planar(frame) => frame.pts_90khz = p.pts_90khz,
@@ -926,7 +985,7 @@ impl Receiver {
                     .collect()
             });
             for raw in p.strips.drain(..) {
-                self.recycle_buf(raw.data);
+                self.media_rx.recycle_strip(raw.strip);
             }
             for strip in decoded? {
                 frame.write_strip(geom_id, strip.strip_id, &strip)?;
@@ -936,37 +995,14 @@ impl Receiver {
         } else {
             let mut failure = None;
             for raw in p.strips.drain(..) {
-                let decoded = match &mut frame {
-                    Picture::Planar(frame) => {
-                        let (geom, output) = frame.strip_view_mut(geom_id, raw.strip_id)?;
-                        codec.decode_into(
-                            raw.strip_id,
-                            geom,
-                            &raw.data,
-                            output,
-                            &mut self.codec_scratch,
-                        )
-                    }
-                    Picture::Nv12(frame) => {
-                        let (y_rows, uv_rows) = nv12_strip_ranges(raw.strip_id)?;
-                        let (y, uv) = frame.planes_mut();
-                        lossless::decode_t4_nv12(
-                            raw.strip_id,
-                            &raw.data,
-                            &mut y[y_rows],
-                            &mut uv[uv_rows],
-                            &mut self.nv12_scratch,
-                        )
-                        .map_err(SdkError::from)
-                    }
-                };
-                self.recycle_buf(raw.data);
+                let decoded = self.decode_into_picture(&raw.strip, &mut frame);
                 if let Err(error) = decoded {
                     failure.get_or_insert(error);
                 } else {
-                    completed_mask |= 1u64 << raw.strip_id;
-                    repaired_strips += u8::from(raw.repaired);
+                    completed_mask |= 1u64 << raw.strip.strip_id;
+                    repaired_strips += u8::from(raw.strip.repaired);
                 }
+                self.media_rx.recycle_strip(raw.strip);
             }
             if let Some(error) = failure {
                 return Err(error);
@@ -987,6 +1023,66 @@ impl Receiver {
             expected_strips,
             total_decode_ns: wall_decode_ns,
             first_strip_at: p.first_strip_at,
+        })
+    }
+
+    fn finish_decoded_picture(
+        &mut self,
+        pending: &PendingRawFrame,
+        decoded: DecodedPicture,
+    ) -> Result<ReceivedFrame<Picture>> {
+        let DecodedPicture {
+            mut picture,
+            completed_mask,
+            repaired_strips,
+            decode_ns,
+            error,
+        } = decoded;
+        if let Some(error) = error {
+            return Err(error);
+        }
+        let expected_strips = self.codec.strip_count();
+        let completed_strips = completed_mask.count_ones() as u8;
+        if self.frame_policy == FramePolicy::HoldPrevious {
+            if completed_strips != expected_strips
+                && let Some(previous) = &self.previous_frame
+            {
+                for id in 0..expected_strips {
+                    if completed_mask & (1 << id) != 0 {
+                        continue;
+                    }
+                    match (&mut picture, previous) {
+                        (Picture::Planar(frame), Picture::Planar(previous)) => {
+                            let geo = self.codec.geometry_id();
+                            let (_, dst) = frame.strip_view_mut(geo, id)?;
+                            let (_, src) = previous.strip_view(geo, id)?;
+                            dst.y.copy_from_slice(src.y);
+                            dst.u.copy_from_slice(src.u);
+                            dst.v.copy_from_slice(src.v);
+                        }
+                        (Picture::Nv12(frame), Picture::Nv12(previous)) => {
+                            let (y_rows, uv_rows) = nv12_strip_ranges(id)?;
+                            let (y, uv) = frame.planes_mut();
+                            let (old_y, old_uv) = previous.planes();
+                            y[y_rows.clone()].copy_from_slice(&old_y[y_rows]);
+                            uv[uv_rows.clone()].copy_from_slice(&old_uv[uv_rows]);
+                        }
+                        _ => unreachable!("the negotiated picture layout is fixed"),
+                    }
+                }
+            }
+            self.previous_frame = Some(picture.clone());
+        }
+        Ok(ReceivedFrame {
+            frame_id: pending.frame_id,
+            pts_90khz: pending.pts_90khz,
+            frame: picture,
+            completed_mask,
+            repaired_strips,
+            completed_strips,
+            expected_strips,
+            total_decode_ns: decode_ns,
+            first_strip_at: pending.first_strip_at,
         })
     }
 

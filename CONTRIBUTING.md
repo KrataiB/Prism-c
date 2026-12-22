@@ -1,24 +1,26 @@
 # Contributing to Prism
 
-Prism is a Rust reference implementation of the Prism protocol specified in
-[`prism-specification.md`](prism-specification.md). Protocol behavior changes
-must cite the relevant spec clause.
+Prism is a Rust reference implementation of the Prism protocol. Cite the
+applicable specification section when you change protocol behavior.
+[Prism specification](prism-specification.md)
 
 ## Development setup
 
-Requirements: Rust 1.100.1 or later (`rust-toolchain.toml` pins it), and CPython
-3.11 or later for the Noise interoperability check. Its Python dependencies are
-locked in `tools/requirements-dev.txt`.
+Use Rust 1.100.1 or later. The file `rust-toolchain.toml` pins the version.
+Use CPython 3.11 or later for the Noise interoperability check.
+`tools/requirements-dev.txt` locks the Python dependencies.
+
+Run these commands from the repository root.
 
 ```sh
-cargo build --workspace --all-targets   # library, adapters, demo, benchmark, vector helper
-cargo test --workspace --all-targets    # all unit and integration suites
+cargo build --workspace --all-targets
+cargo test --workspace --all-targets
 cargo run -p prism-cli -- selftest --frames 4
 cargo run --release -p prism-bench
 ```
 
-The Noise interop check compares the Rust handshake against an independent
-Python implementation using the checked-in fixture. From the repository root:
+The Noise verifier checks the Rust handshake against an independent Python
+implementation and the checked-in fixture. Run these commands from the repository root.
 
 ```sh
 python3 -m venv target/interop-venv
@@ -28,72 +30,84 @@ cargo build -p noise-vector
 "$PYTHON" tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
 ```
 
-On Windows (Git Bash), use `py -3` to create the virtual environment and use
-`target/interop-venv/Scripts/python.exe` and `target/debug/noise-vector.exe`.
+On Windows with Git Bash, use `py -3` to create the virtual environment.
+Use `target/interop-venv/Scripts/python.exe` for the interpreter.
+Use `target/debug/noise-vector.exe` for the vector tool.
+
+For changes to transport or storage, run a test between revisions.
+
+1. Build a release CLI for the reference revision with the pinned toolchain.
+2. Build a release CLI for the candidate revision with the same toolchain.
+3. Run the mixed-revision test.
+
+```sh
+python3 -B tests/interop/verify_mixed_revisions.py /path/to/reference/prism target/release/prism
+```
+
+The test exchanges both T4 layouts in both directions. Each build uses identity
+files and peer aliases that the other build writes. [Compatibility results](docs/interop-compatibility.md) · [Performance procedure](docs/performance.md)
 
 ## Code layout
 
 | Path | Contents |
 | :--- | :--- |
-| `crates/prism/` | Public facade; re-exports the layer crates |
-| `crates/prism-core/` | Shared values, wire registries, byte order, error types |
-| `crates/prism-crypto/` | The only crate importing cryptographic primitives |
-| `crates/prism-media/` | `p1`, `codec`, `pacing` and `media` (P2.1) |
-| `crates/prism-session/` | P3 identity/pairing, Noise, negotiation, admission, control, lifecycle |
-| `crates/prism-platform/` | UDP socket, key-file, clock and random adapters (the only OS surface) |
-| `apps/prism-cli/` | Unified Prism CLI (`prism`) |
-| `benchmarks/prism-bench/` | Micro-benchmarks |
-| `tools/noise-vector/` | Noise vector helper consumed by the Python verifier |
-| `tests/` | Interop verifier, fixtures and their documentation |
+| `crates/prism/` | Public facade that re-exports the layer crates |
+| `crates/prism-core/` | Shared values, wire registries, byte order, and error types |
+| `crates/prism-crypto/` | The only crate that imports cryptographic primitives |
+| `crates/prism-media/` | `p1`, `codec`, `pacing`, and `media` (P2.1) |
+| `crates/prism-session/` | P3 identity, pairing, Noise, negotiation, admission, control, and lifecycle |
+| `crates/prism-platform/` | UDP, key files, clock, and random adapters for the operating system |
+| `apps/prism-cli/` | The `prism` CLI |
+| `benchmarks/prism-bench/` | Microbenchmarks |
+| `tools/noise-vector/` | Vector tool for the Python verifier |
+| `tests/` | Interop verifier, fixtures, and fixture documentation |
 | `docs/api-contracts.md` | Public API contract |
 
-Layer direction is `prism-core` -> `prism-crypto` -> `prism-media` ->
-`prism-session` -> `prism-platform`. Lower layers never import higher ones; a
-crate's `Cargo.toml` lists only workspace-pinned lower layers it uses.
+The layer order is `prism-core` → `prism-crypto` → `prism-media` →
+`prism-session` → `prism-platform`. Import dependencies only from earlier
+layers. In each `Cargo.toml`, list only the workspace-pinned dependencies
+that the crate uses.
 
 ## Style
 
-- `rustfmt` is the formatter; CI runs `cargo fmt --all --check`.
-- Clippy must pass with `-D warnings`; workspace lints live in the root
-  `Cargo.toml`.
-- Follow `rules/project.md`: English identifiers and comments, explicit errors
-  from the shared `Status` registry, documented ownership and buffer lifetimes,
-  bounded packet handling.
-- Validate at trust boundaries: lengths against the datagram size before any
-  write, magic and bounds before any state mutation (spec 5.4, 7.2, 10.2).
-- Zeroize key material when its lifetime ends; never log keys or plaintext
-  (spec 12.4).
+- Format Rust with `rustfmt`. CI runs `cargo fmt --all --check`.
+- Run Clippy with `-D warnings`. The root `Cargo.toml` defines the workspace lints.
+- Use English in identifiers and comments. Use the errors in the `Status` registry.
+- Document ownership and buffer lifetimes. Keep packet processing bounded.
+- Check lengths against the datagram size before you write output.
+- Check magic bytes and bounds before you change state. See specification sections 5.4, 7.2, and 10.2.
+- Zeroize key material at the end of its lifetime. Keep keys and plaintext out of logs. See specification section 12.4.
 
 ## Tests
 
-- New behavior gets a `#[cfg(test)] mod tests` block next to the code it covers.
-  A bug fix starts with the failing case.
-- Assert observable results with independent expected values (literal fixtures,
-  the Python verifier), not private field layout.
-- Cryptographic changes must keep the Noise interop output byte-identical
-  against the independent implementation.
-- Run `cargo test --workspace --all-targets` and the interop check before
-  opening a pull request. A skipped or unexecuted suite is not passing evidence;
-  report it as such.
-- To match CI's debug loopback runs, append `-- --test-threads=1` to the
-  workspace and JPEG XS test commands. Competing debug tests can exhaust the
-  real-time receive budget without any network packet loss. On its disposable
-  Linux runners, CI also permits the SDK's 4 MiB socket receive-buffer request
-  via `net.core.rmem_max`; a lower host cap can drop RAW loopback packets.
+- Add a `#[cfg(test)] mod tests` block beside the implementation for new behavior.
+- For a bug fix, first write a test that fails.
+- Assert observable results with independent expected values. Use literal fixtures or the Python verifier where applicable.
+- Preserve byte-for-byte agreement with the independent Noise verifier when you change cryptographic implementation code.
+- Run `cargo test --workspace --all-targets` before you open a pull request.
+- Run the interop check before you open a pull request.
+- Report skipped tests and tests that did not run separately from passing tests.
+
+Append `-- --test-threads=1` to the workspace and JPEG XS test commands to match
+CI's debug loopback runs. Concurrent debug tests can exhaust the receive budget
+with zero network packet loss. On disposable Linux runners, CI uses
+`net.core.rmem_max` to permit the SDK's 4 MiB socket receive buffer. A lower
+limit can cause packet loss in RAW loopback tests.
 
 ### Test files and outputs
 
-| What | Where to put it |
+| What | Location |
 | :--- | :--- |
 | Rust unit test | In a `#[cfg(test)]` module beside the implementation |
 | Cargo integration test | In `tests/` inside the owning crate or application |
 | Cross-language verifier | In the root `tests/interop/` |
-| Reusable synthetic fixture | In the root `tests/fixtures/`, with its provenance and purpose in [the fixtures README](tests/fixtures/README.md) |
-| Generated test files | In a per-run OS temporary directory (`tempfile.TemporaryDirectory` in Python, `std::env::temp_dir()` with a unique subdirectory in Rust). Clean up on exit. Use `$RUNNER_TEMP` for CI-only scratch files. |
-| Local files kept for inspection | In a per-run subdirectory of the ignored `visual-test-out/` at the repository root |
+| Reusable synthetic fixture | In `tests/fixtures/`. Document its source and use in [the fixtures README](tests/fixtures/README.md). |
+| Generated test files | In a unique OS temporary directory for each run. Use `tempfile.TemporaryDirectory` in Python or a unique subdirectory of `std::env::temp_dir()` in Rust. Delete it on exit. Use `$RUNNER_TEMP` for CI-only files. |
+| Local files for inspection | In a new subdirectory of the ignored `visual-test-out/` for each run. |
 
-From the repository root, give manual tools explicit paths such as
-`"$run_dir/probe.sdp"` and redirect stdout and stderr to `"$run_dir/ffmpeg.log"`:
+Create an output directory from the repository root. Give each command an
+explicit output path such as `"$run_dir/probe.sdp"`. Send stdout and stderr to
+an explicit log path such as `"$run_dir/ffmpeg.log"`.
 
 ```sh
 mkdir -p visual-test-out
@@ -101,17 +115,18 @@ run_dir=$(mktemp -d "$PWD/visual-test-out/manual.XXXXXX")
 printf '%s\n' "$run_dir"
 ```
 
-`tools/visual-test.sh` creates and prints its own `visual-test-out/loopback.XXXXXX/`
-path for the received media, receiver log, and throwaway identities. Remove the
-specific run directory after inspection. Keep private captures, real credentials,
-and generated identities out of Git and CI artifacts.
+`tools/visual-test.sh` creates and prints a `visual-test-out/loopback.XXXXXX/`
+path. It stores the received media, receiver log, and synthetic identities
+there. Delete that run directory after inspection. Keep private captures,
+real credentials, and generated identities out of Git and CI artifacts.
 
-## Commit and PR conventions
+## Commits and pull requests
 
-Conventional Commits, e.g. `fix(media): reject mismatched mtu_width before AEAD`.
-Keep commits focused; a PR should describe the spec clause it implements or the
-bug it fixes, and include test evidence.
+Use Conventional Commits. For example, use `fix(media): reject mismatched mtu_width before AEAD`.
+Keep each commit focused. In the pull request, describe the specification
+section or the bug. Include test evidence. Follow the branch and pull request
+rules. [Project rules](rules/project.md#git-publication-and-completion)
 
 ## Security
 
-Report vulnerabilities privately per [`SECURITY.md`](SECURITY.md).
+Report vulnerabilities privately. [Security policy](SECURITY.md)
