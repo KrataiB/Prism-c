@@ -249,7 +249,9 @@ mod tests {
                     assert_eq!(decoded.width, 320, "{profile:?}");
                     assert_eq!(decoded.height, 240, "{profile:?}");
                 }
-                Ok(None) => assert!(!require_h264, "Windows H.264 IDR must decode"),
+                // A transform can buffer the first frame. The multi-frame
+                // test requires decoded output and exact PTS on Windows CI.
+                Ok(None) => {}
                 Err(VtError::Unsupported(_)) if !require_h264 => {}
                 Err(e) => panic!("{profile:?}: unexpected decode error {e:?}"),
             }
