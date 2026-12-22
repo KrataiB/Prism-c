@@ -201,7 +201,7 @@ fn t4_nv12_and_planar_peers_reject_each_other_during_handshake() {
 
 /// Sends one synthetic frame from a sender to a receiver and returns the
 /// reassembled frame, exercising the full handshake, media plane and FEC path.
-fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
+fn round_trip(codec: CodecKind, frame: &VideoFrame) -> prism_sdk::ReceivedFrame {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
     let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
     let bound = Receiver::bind(rx_cfg).unwrap();
@@ -211,9 +211,6 @@ fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
     tx_cfg.peer_addr = Some(rx_addr);
     // A full RAW picture can overrun the loopback queue in a debug build.
     tx_cfg.pacing_mbps = Some(100);
-    tx_cfg.drop_rate = drop_rate;
-    let diagnostics = codec == CodecKind::Raw
-        && std::env::var("PRISM_CI_RAW_DIAGNOSTICS").as_deref() == Ok("1");
 
     let rx_thread = thread::spawn(move || {
         let mut rx = bound.accept().unwrap();
@@ -221,21 +218,7 @@ fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
             prism_sdk::FramePolicy::DropIncomplete,
             Duration::from_secs(2),
         );
-        let started = std::time::Instant::now();
-        let mut got = rx.recv_frame(2000).unwrap();
-        if diagnostics && got.is_none() {
-            eprintln!("Raw first read timed out: {:?}", rx.stats());
-            let remaining = Duration::from_secs(5).saturating_sub(started.elapsed());
-            got = rx.recv_frame(remaining.as_millis() as u32).unwrap();
-        }
-        if diagnostics {
-            eprintln!(
-                "Raw receive elapsed {:?}: {:?}",
-                started.elapsed(),
-                rx.stats()
-            );
-        }
-        let got = got.unwrap_or_else(|| {
+        let got = rx.recv_frame(2000).unwrap().unwrap_or_else(|| {
             panic!("expected {codec:?} frame; receiver stats: {:?}", rx.stats())
         });
         rx.close();
@@ -243,11 +226,7 @@ fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
     });
 
     let mut tx = Sender::connect(tx_cfg).unwrap();
-    let started = std::time::Instant::now();
-    let report = tx.send_frame(&VideoFrame::synthetic_1080p(0)).unwrap();
-    if diagnostics {
-        eprintln!("Raw send elapsed {:?}: {report:?}", started.elapsed());
-    }
+    tx.send_frame(frame).unwrap();
     let got = rx_thread.join().unwrap();
     tx.close();
     got
@@ -256,7 +235,7 @@ fn round_trip(codec: CodecKind, drop_rate: f64) -> prism_sdk::ReceivedFrame {
 #[test]
 fn raw_codec_round_trip_is_lossless() {
     let src = VideoFrame::synthetic_1080p(0);
-    let got = round_trip(CodecKind::Raw, 0.0);
+    let got = round_trip(CodecKind::Raw, &src);
     assert!(got.is_complete());
     assert_eq!(0, got.frame.quality_against(&src).3);
 }
@@ -264,7 +243,7 @@ fn raw_codec_round_trip_is_lossless() {
 #[test]
 fn l2_codec_round_trip_is_lossless() {
     let src = VideoFrame::synthetic_1080p(0);
-    let got = round_trip(CodecKind::L2, 0.0);
+    let got = round_trip(CodecKind::L2, &src);
     assert!(got.is_complete());
     assert_eq!(0, got.frame.quality_against(&src).3);
 }
@@ -272,7 +251,7 @@ fn l2_codec_round_trip_is_lossless() {
 #[test]
 fn l3_codec_round_trip_is_lossless() {
     let src = VideoFrame::synthetic_1080p(0);
-    let got = round_trip(CodecKind::L3, 0.0);
+    let got = round_trip(CodecKind::L3, &src);
     assert!(got.is_complete());
     assert_eq!(0, got.frame.quality_against(&src).3);
 }

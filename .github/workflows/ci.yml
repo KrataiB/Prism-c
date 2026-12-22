@@ -73,22 +73,6 @@ jobs:
             sudo sysctl -w net.core.rmem_max=4194304
           fi
 
-      - name: Diagnose the Raw UDP round trip
-        if: runner.os == 'Linux' && matrix.profile == 'debug'
-        shell: bash
-        env:
-          PRISM_CI_RAW_DIAGNOSTICS: '1'
-        run: |
-          udp_counters() { awk '/^Udp:/' /proc/net/snmp; }
-          trap udp_counters EXIT
-          udp_counters
-          for attempt in {1..5}; do
-            printf 'Raw UDP run %s\n' "$attempt"
-            cargo test --locked -p prism-sdk --test sdk_integration \
-              raw_codec_round_trip_is_lossless -- --exact --test-threads=1 --nocapture
-          done
-          cargo test --locked -p prism-sdk --test sdk_integration -- --test-threads=1 --show-output
-
       - name: Test (unit and integration, including real loopback UDP)
         shell: bash
         run: |
