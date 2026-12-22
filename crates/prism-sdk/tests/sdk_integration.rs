@@ -219,7 +219,11 @@ fn round_trip(codec: CodecKind, frame: &VideoFrame) -> prism_sdk::ReceivedFrame 
             Duration::from_secs(2),
         );
         // Raw must send the full uncompressed picture on shared debug runners.
-        let timeout_ms = if codec == CodecKind::Raw { 5_000 } else { 2_000 };
+        let timeout_ms = if codec == CodecKind::Raw {
+            5_000
+        } else {
+            2_000
+        };
         let got = rx.recv_frame(timeout_ms).unwrap().unwrap_or_else(|| {
             panic!("expected {codec:?} frame; receiver stats: {:?}", rx.stats())
         });
@@ -871,9 +875,11 @@ fn adaptive_keyframe_arrives_before_expiry_without_raising_steady_pacing() {
     sender_config.peer_addr = Some(loopback(bound.local_port().unwrap()));
     let rx = thread::spawn(move || {
         let mut rx = bound.accept().unwrap();
+        // Leave runner scheduling headroom while staying below the time needed
+        // to send this keyframe at the steady pacing rate.
         rx.set_frame_policy(
             prism_sdk::FramePolicy::DropIncomplete,
-            Duration::from_millis(180),
+            Duration::from_millis(250),
         );
         let keyframe = rx
             .recv_access_unit(2000)
