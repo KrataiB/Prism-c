@@ -110,7 +110,8 @@ jobs:
             "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
               tests::encoder_decoder_contract_never_panics \
               tests::decoder_preserves_distinct_pts_across_frames \
-              windows::tests::h264_decoder_updates_dimensions_on_a_new_sequence
+              windows::tests::h264_decoder_updates_dimensions_on_a_new_sequence \
+              windows::tests::transform_selection_releases_all_activation_references
           fi
           "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
             pairing_v1_matches_the_storage_fixture \

@@ -65,6 +65,16 @@ fn codec_guid(profile: VtProfile, encode: bool) -> Option<GUID> {
     }
 }
 
+fn activate_first<T, U>(
+    entries: &mut [Option<T>],
+    activate: impl FnMut(&T) -> Option<U>,
+) -> Option<U> {
+    let chosen = entries.iter().flatten().find_map(activate);
+    // CoTaskMemFree releases only the array, including when selection stopped early.
+    entries.fill_with(|| None);
+    chosen
+}
+
 #[allow(unsafe_code)]
 fn find_transform(
     category: GUID,
@@ -102,17 +112,13 @@ fn find_transform(
         };
         let mut chosen = None;
         if res.is_ok() && !activations.is_null() {
-            for i in 0..count as usize {
-                // SAFETY: `activations` holds `count` initialized elements.
-                let activation = unsafe { (*activations.add(i)).clone() };
-                if let Some(a) = activation {
-                    // SAFETY: the activation object is a valid COM object.
-                    if let Ok(mft) = unsafe { a.ActivateObject::<IMFTransform>() } {
-                        chosen = Some(mft);
-                        break;
-                    }
-                }
-            }
+            // SAFETY: On success MFTEnumEx gives us exclusive ownership of an
+            // array of `count` initialized entries until CoTaskMemFree below.
+            let entries = unsafe { std::slice::from_raw_parts_mut(activations, count as usize) };
+            chosen = activate_first(entries, |activation| {
+                // SAFETY: The activation reference stays live for the call.
+                unsafe { activation.ActivateObject::<IMFTransform>() }.ok()
+            });
         }
         // SAFETY: null is accepted, and otherwise the array came from MFTEnumEx.
         unsafe { CoTaskMemFree(Some(activations.cast())) };
@@ -634,6 +640,29 @@ fn set_decoder_output_type(mft: &IMFTransform, initial: bool) -> Result<(), VtEr
 mod tests {
     use super::*;
     use crate::annexb::split_annexb;
+
+    #[test]
+    fn transform_selection_releases_all_activation_references() {
+        use std::rc::Rc;
+
+        for success in [Some(1), Some(2), None] {
+            let owner = Rc::new(());
+            let mut entries = [
+                Some(owner.clone()),
+                None,
+                Some(owner.clone()),
+                Some(owner.clone()),
+            ];
+            let mut attempts = 0;
+            let chosen = activate_first(&mut entries, |_| {
+                attempts += 1;
+                (Some(attempts) == success).then_some(attempts)
+            });
+            assert_eq!(chosen, success);
+            assert_eq!(attempts, success.unwrap_or(3));
+            assert_eq!(Rc::strong_count(&owner), 1);
+        }
+    }
 
     #[test]
     fn nv12_conversion_preserves_luma_and_chroma_row_pairs() {
