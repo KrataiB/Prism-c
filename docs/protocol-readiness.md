@@ -1,17 +1,13 @@
 # PRISM protocol readiness research record
 
-**Status: research record; evidence pending.** This document states what primary
-sources require, what the working tree was inspected to do, and what must be
-measured before a production-readiness claim. It is not a conformance report, a
-qualification result, or a standardization claim. Section 7 tracks every evidence
-item as pending.
+This is a dated research record for the Rust rewrite. It preserves the findings
+and proposed checks from that investigation. Start with [interop compatibility](interop-compatibility.md)
+for recorded test results or [conformance scope](conformance.md) for the protocol reference.
 
-**Baseline and scope.** Findings are pre-fix source inspection of the
-`rust-rewrite` working tree based on HEAD `319352a5`, recorded 2026-12-20, with
-the uncommitted Rust rewrite preserved. Cited behavior is the inspection-time
-baseline, not final current behavior; the parent implementation task will change
-it. No builds, tests, or runtime captures were performed for this record, so no
-acceptance criterion below is yet demonstrated.
+**Baseline and scope.** The initial findings describe source inspection of the
+`rust-rewrite` working tree based on `319352a5` on 2026-12-20. The dated
+progress and qualification sections record subsequent runs. Use
+[conformance scope](conformance.md) for the present implementation status.
 
 ## 1. Applicability
 

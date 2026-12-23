@@ -82,6 +82,14 @@ jobs:
             sudo sysctl -w net.core.rmem_max=4194304
           fi
 
+      - name: Check the README quick start
+        if: runner.os == 'Linux' && matrix.profile == 'release'
+        shell: bash
+        run: |
+          output="$(cargo run --locked --release -p prism-cli -- selftest --codec t4 --frames 4)"
+          printf '%s\n' "$output"
+          [[ "$output" == *'Prism selftest [PASS]'* && "$output" == *'4/4 complete'* ]]
+
       - name: Test (unit and integration, including real loopback UDP)
         shell: bash
         run: |

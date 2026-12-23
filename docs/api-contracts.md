@@ -1,11 +1,11 @@
 # API contracts
 
-Prism uses Rust 1.100 or later and Rust edition 2024. Protocol versions
-are independent of library version 0.2.0.
+Use this reference when calling Prism from Rust. Use `prism-sdk` to send and
+receive frames, `prism` for the lower-level protocol API, and `prism-platform`
+when you need the socket, clock, identity-file, or randomness adapters.
 
-The `prism` crate exposes `prism::crypto`, `prism::session`, `prism::control`,
-`prism::admission`, `prism::identity`, `prism::negotiation`, and `prism::noise`.
-The `prism-platform` crate provides UDP, key-file, clock, and random adapters.
+See the [SDK migration guide](adaptive-video-migration.md) for changes to an
+existing video integration or the [LAN guide](getting-started.md) for CLI usage.
 
 ## Ownership and lifetime
 
@@ -121,9 +121,8 @@ batch operation.
 
 The adapter uses `MSG_TRUNC` on Linux to obtain the full wire length. On
 macOS, BSD, and Windows, it uses the truncation flag from the socket call.
-On Unix, the adapter requests the configured `SO_RCVBUF` size. The default
-is 4 MB per specification section 7.8. This lets the socket queue a burst
-for a full frame while the application reads it.
+The adapter requests the configured `SO_RCVBUF` size. The SDK defaults to
+4 MiB. The operating system can cap the actual buffer size.
 
 ### Protect identity files
 
@@ -136,16 +135,10 @@ zeroized stack buffer when it loads a key.
 
 ## Platforms
 
-| Platform | Verification | Hardware codec backend |
-| --- | --- | --- |
-| macOS (arm64/x86_64) | Build, tests, and CI | `VideoToolbox` (`prism-hw`) |
-| Windows (x86_64) | Build, CI, and cross-check from macOS | Media Foundation transforms |
-| Linux (x86_64) | Build, CI, and cross-check from macOS | V4L2 memory-to-memory on supported devices |
-| Other targets | Compile check | The `prism-hw` fallback returns `VtError::Unsupported`. |
-
-The core, crypto, media, session, and SDK crates share the same protocol
-implementation across these platforms. Use the software codecs in
-`prism-media` and the SDK independently of the optional `prism-hw` crate.
+Use the software codecs through `prism-media` or the SDK. Hardware encoding
+and decoding live in the optional `prism-hw` crate. See the
+[hardware backend table](compatibility.md#hardware-codec-backends) for the
+setups exercised so far.
 
 ## Adaptive video transport
 

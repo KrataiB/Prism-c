@@ -1,8 +1,13 @@
 # SDK video transport migration
 
+Use these steps when updating code that receives frames or drives an external
+encoder or decoder. See [API contracts](api-contracts.md) for ownership and timeouts.
+
 ## Receive a picture
 
-- `Receiver::recv_frame(0)` can return `None` before the receiver completes a picture.
+- Use `Receiver::recv_frame(0)` to poll without waiting. `Ok(None)` means
+  there is no displayable picture on that call. For native T4 NV12, use
+  `recv_frame_buffer(0)`.
 - Use `set_frame_policy` to set the display budget. Select `HoldPrevious` to retain previous pixels in missing regions.
 - Use `expire_before` to discard older picture IDs. The read timeout and display deadline are independent.
 
@@ -18,9 +23,10 @@ streams, the SDK sends recovery feedback. Use `report_decode` and
 ## Encode an external access unit
 
 1. Call `Sender::prepare_access_unit` to collect pending IDR requests.
-2. If rate control is active, read `rate_recommendation` after the call.
-3. If rate control is active, apply the recommended bitrate before encoding.
-4. Check `max_access_unit_bytes`. The negotiated MTU and base FEC mode can limit the output size.
+2. If rate control is active, read `rate_recommendation` and apply the
+   recommended bitrate before encoding.
+3. Check `max_access_unit_bytes` before submitting the encoded data. The
+   negotiated MTU and base FEC mode can limit the output size.
 
 The adaptive sender uses the base FEC mode when a picture exceeds the capacity
 of the stronger mode. If the sender rejects a large access unit, the transport

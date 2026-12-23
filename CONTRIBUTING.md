@@ -1,136 +1,52 @@
 # Contributing to Prism
 
-Prism is a Rust reference implementation of the Prism protocol. Cite the
-applicable specification section when you change protocol behavior.
-[Prism specification](prism-specification.md)
+For day-to-day use, start with the [user guides](README.md#use-prism). Before changing the project, read the [project rules](rules/project.md).
 
 ## Development setup
 
-Use Rust 1.100.1 or later. The file `rust-toolchain.toml` pins the version.
-Use CPython 3.11 or later for the Noise interoperability check.
-`tools/requirements-dev.txt` locks the Python dependencies.
+Install [Rust through rustup](https://rustup.rs/). The repository pins the
+toolchain in [rust-toolchain.toml](rust-toolchain.toml). The independent Noise
+check in GitHub Actions uses CPython 3.11 or newer and the dependencies in
+[tools/requirements-dev.txt](tools/requirements-dev.txt).
 
-Run project verification in GitHub Actions. The commands below are for runner
-execution from the repository root. [Project rules](rules/project.md#tests-and-tooling)
+<a name="code-layout"></a>
+<a name="style"></a>
 
-```sh
-cargo build --workspace --all-targets
-cargo test --workspace --all-targets
-cargo run -p prism-cli -- selftest --frames 4
-cargo run --release -p prism-bench
-```
+## Work on a change
 
-The Noise verifier checks the Rust handshake against an independent Python
-implementation and the checked-in fixture. The CI job runs the equivalent of
-these commands from the repository root.
+1. Work on `main` and preserve existing changes. Use English for code and docs.
+2. Put unit tests beside the code and integration tests in the owning crate. Add a regression test before changing nontrivial behavior. For wire behavior, cite the relevant [specification](prism-specification.md) section.
+3. Keep platform I/O in the adapters. Applications use public APIs. See [API contracts](docs/api-contracts.md) for ownership, time, and error handling.
+4. Update the applicable guides and fixtures. Keep real identity files, credentials, and captures out of Git and CI artifacts. [Fixture policy](tests/fixtures/README.md)
 
-```sh
-python3 -m venv target/interop-venv
-PYTHON=target/interop-venv/bin/python
-"$PYTHON" -m pip install --require-hashes --only-binary=:all: -r tools/requirements-dev.txt
-cargo build -p noise-vector
-"$PYTHON" tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
-```
+## Tests
 
-On Windows with Git Bash, use `py -3` to create the virtual environment.
-Use `target/interop-venv/Scripts/python.exe` for the interpreter.
-Use `target/debug/noise-vector.exe` for the vector tool.
+Run repository verification in GitHub Actions for the commit being reviewed. The [CI workflow](.github/workflows/ci.yml) defines formatting, Clippy, workspace tests, JPEG XS, interoperability, and bounded fuzz runs. The [Miri workflow](.github/workflows/miri.yml) runs nightly. If a required job is skipped or fails, report it separately from successful jobs.
 
-For changes to transport or storage, run a test between revisions.
-
-1. Build a release CLI for the reference revision with the pinned toolchain.
-2. Build a release CLI for the candidate revision with the same toolchain.
-3. Run the mixed-revision test.
+For a transport or storage change, check that the old and new CLI builds can exchange recordings and read each other's files. Build the two versions with the pinned toolchain. In the runner, pass both executables to the verifier:
 
 ```sh
 python3 -B tests/interop/verify_mixed_revisions.py /path/to/reference/prism target/release/prism
 ```
 
-The test exchanges both T4 layouts in both directions. Each build uses identity
-files and peer aliases that the other build writes. [Compatibility results](docs/interop-compatibility.md) · [Performance procedure](docs/performance.md)
-
-## Code layout
-
-| Path | Contents |
-| :--- | :--- |
-| `crates/prism/` | Public facade that re-exports the layer crates |
-| `crates/prism-core/` | Shared values, wire registries, byte order, and error types |
-| `crates/prism-crypto/` | The only crate that imports cryptographic primitives |
-| `crates/prism-media/` | `p1`, `codec`, `pacing`, and `media` (P2.1) |
-| `crates/prism-session/` | P3 identity, pairing, Noise, negotiation, admission, control, and lifecycle |
-| `crates/prism-platform/` | UDP, key files, clock, and random adapters for the operating system |
-| `apps/prism-cli/` | The `prism` CLI |
-| `benchmarks/prism-bench/` | Microbenchmarks |
-| `tools/noise-vector/` | Vector tool for the Python verifier |
-| `tests/` | Interop verifier, fixtures, and fixture documentation |
-| `docs/api-contracts.md` | Public API contract |
-
-The layer order is `prism-core` → `prism-crypto` → `prism-media` →
-`prism-session` → `prism-platform`. Import dependencies only from earlier
-layers. In each `Cargo.toml`, list only the workspace-pinned dependencies
-that the crate uses.
-
-## Style
-
-- Format Rust with `rustfmt`. CI runs `cargo fmt --all --check`.
-- CI runs Clippy with `-D warnings`. The root `Cargo.toml` defines the workspace lints.
-- Use English in identifiers and comments. Use the errors in the `Status` registry.
-- Document ownership and buffer lifetimes. Keep packet processing bounded.
-- Check lengths against the datagram size before you write output.
-- Check magic bytes and bounds before you change state. See specification sections 5.4, 7.2, and 10.2.
-- Zeroize key material at the end of its lifetime. Keep keys and plaintext out of logs. See specification section 12.4.
-
-## Tests
-
-- Add a `#[cfg(test)] mod tests` block beside the implementation for new behavior.
-- For a bug fix, first write a test that fails.
-- Assert observable results with independent expected values. Use literal fixtures or the Python verifier where applicable.
-- Preserve byte-for-byte agreement with the independent Noise verifier when you change cryptographic implementation code.
-- Verify workspace tests and interoperability checks in the GitHub Actions run
-  for the commit on `main`.
-- The full Miri suite runs nightly in the [Miri workflow](.github/workflows/miri.yml).
-  Run that workflow manually on `main` when a change needs immediate Miri results.
-- Report skipped tests and tests that did not run separately from passing tests.
-
-CI appends `-- --test-threads=1` to the workspace and JPEG XS debug test commands.
-Concurrent debug tests can exhaust the receive budget with zero network packet
-loss. On disposable Linux runners, CI uses `net.core.rmem_max` to permit the
-SDK's 4 MiB socket receive buffer. A lower limit can cause packet loss in RAW
-loopback tests.
+See [how to repeat the bridge checks](docs/interop-compatibility.md#repeat-the-checks)
+and [performance measurements](docs/performance.md) for timing commands.
 
 ### Test files and outputs
 
-| What | Location |
-| :--- | :--- |
-| Rust unit test | In a `#[cfg(test)]` module beside the implementation |
-| Cargo integration test | In `tests/` inside the owning crate or application |
-| Cross-language verifier | In the root `tests/interop/` |
-| Reusable synthetic fixture | In `tests/fixtures/`. Document its source and use in [the fixtures README](tests/fixtures/README.md). |
-| Generated test files | In a unique OS temporary directory for each run. Use `tempfile.TemporaryDirectory` in Python or a unique subdirectory of `std::env::temp_dir()` in Rust. Delete it on exit. Use `$RUNNER_TEMP` for CI-only files. |
-| Local files for inspection | In a new subdirectory of the ignored `visual-test-out/` for each run. |
-
-Create an output directory from the repository root. Give each command an
-explicit output path such as `"$run_dir/probe.sdp"`. Send stdout and stderr to
-an explicit log path such as `"$run_dir/ffmpeg.log"`.
+Use `$RUNNER_TEMP` for CI scratch data. For manual examples that produce files, use a fresh directory under `visual-test-out/` so the logs and recordings stay out of Git:
 
 ```sh
 mkdir -p visual-test-out
 run_dir=$(mktemp -d "$PWD/visual-test-out/manual.XXXXXX")
-printf '%s\n' "$run_dir"
 ```
 
-`tools/visual-test.sh` creates and prints a `visual-test-out/loopback.XXXXXX/`
-path. It stores the received media, receiver log, and synthetic identities
-there. Delete that run directory after inspection. Keep private captures,
-real credentials, and generated identities out of Git and CI artifacts.
+`tools/visual-test.sh` creates its own directory there and prints the path. Use [the fixture guide](tests/fixtures/README.md) for inputs shared by tests.
 
 ## Commits
 
-Use Conventional Commits. For example, use `fix(media): reject mismatched mtu_width before AEAD`.
-Work on `main`. Keep each commit focused and describe the specification section
-or bug in the commit message. Verify the published commit in GitHub Actions.
-[Project rules](rules/project.md#git-publication-and-completion)
+Use a focused Conventional Commit. Verify each published revision with the GitHub Actions run for that commit on `main`. [Publication rules](rules/project.md#git-publication-and-completion)
 
 ## Security
 
-Report vulnerabilities privately. [Security policy](SECURITY.md)
+Use the private channels in the [security policy](SECURITY.md) for vulnerability reports.

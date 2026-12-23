@@ -1,11 +1,18 @@
 # Interop compatibility
 
-This page records the test environment, the result, and any open checks.
-The bridge tests used an Apple M6, macOS 27.3, and Rust 1.100.1. The RTP
-tests used Homebrew FFmpeg 9.1 with RTP, MPEG-TS, H.264, and libx264. The
-Homebrew build lacks libsrt. The SRT tests used `8.0-homebridge-darwin-arm64`.
-The test checked the isolated binary against its published SHA-256.
-[Homebridge v2.2.2](https://github.com/homebridge/ffmpeg-for-homebridge/releases/tag/v2.2.2)
+## What has been checked
+
+- The [main CI run for `7cdeaa2`](https://github.com/KrataiB/Prism-c/actions/runs/51305191897)
+  passed the Ubuntu, macOS, and Windows build and test matrix, the FFmpeg
+  bridge checks on Ubuntu, and the independent Noise verifier.
+- The OBS and VLC records below come from local loopback runs. Two physical
+  peers, cross-host discovery, and a physical phone camera remain open field
+  checks in the recorded results.
+- To use the tools, start with [Prism on a LAN](getting-started.md) or [OBS and FFmpeg](bridge.md).
+
+The earlier macOS bridge tests used FFmpeg 9.1 for RTP and the isolated
+[`8.0-homebridge-darwin-arm64` build](https://github.com/homebridge/ffmpeg-for-homebridge/releases/tag/v2.2.2)
+for SRT. The test verified the isolated build against its published SHA-256.
 
 ## Streaming rewrite results
 
@@ -22,7 +29,7 @@ The test checked the isolated binary against its published SHA-256.
 | VideoToolbox | 4K and 8K passed. The adaptive 1080p60 test decoded 10,800 pictures in three minutes. Its p95 from scheduled send time to decode was in the 10.3 ms histogram bucket. It recorded 22 send deadline misses. |
 | Native live demo | The demo rendered 1080p video and decoded 344 of 346 pictures with zero reported errors. |
 | Linux | The arm64 Lima VM passed release tests for the UDP batch, SDK, CLI, and Linux adapter. The Linux CLI sent four pictures per T4 layout to the macOS CLI by explicit address over the virtual link. PXV bytes and PTS matched. The SDK and UDP adapter also passed x86-64 GNU and musl cross-compilation. V4L2 runtime tests require a video device. |
-| Windows | The CLI and Media Foundation adapter compiled for `x86_64-pc-windows-msvc`. Runtime tests require a Windows host. |
+| Windows | The CLI and Media Foundation adapter compiled for `x86_64-pc-windows-msvc` during this baseline. See the CI run above for later Windows test execution. |
 | Receiver pause | An SDK loopback test queues an access unit before the receiver pauses past the silence interval. A zero-timeout poll returns the access unit after the pause. A separate test checks that sender silence still closes the receiver. |
 
 Open field checks include two physical peers on wired and Wi-Fi links.
@@ -182,6 +189,8 @@ median and 317.17 ms p95. Both runs decoded and matched all 600 picture hashes.
 
 ## Repeat the checks
 
+Run repository verification in GitHub Actions. See the [CI workflow](../.github/workflows/ci.yml) for the runner setup.
+
 The bridge carries 90 kHz timestamps through its local MPEG-TS pipe. Use RTP
 wire timestamps to check pacing. The FFmpeg RTP demuxer may represent the
 first interval differently in a remuxed recording. Use FFmpeg 6.1 or later for
@@ -207,7 +216,7 @@ cargo test --release --locked -p prism-cli -p prism-sdk
 cargo test --release --locked -p prism-sdk --test sdk_integration
 ```
 
-Linux CI defines 60-frame FFmpeg tests, an MP4 test, and a bridge shutdown test.
+Linux CI runs 60-frame FFmpeg tests, an MP4 test, and a bridge shutdown test.
 An Ubuntu 24.04 arm64 VM with FFmpeg 6.1.1 passed all five bridge cases and the
 shutdown check. An earlier Lima run passed the release CLI and SDK suites and
 the CLI handshake cancellation check. The FFmpeg, OBS, and DNS-SD measurements

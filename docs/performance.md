@@ -1,5 +1,12 @@
 # Performance measurements
 
+These are historical measurements of specific builds and setups. Host loopback
+results are useful for comparing code changes on the same machine. See
+[interop compatibility](interop-compatibility.md) for network and hardware evidence.
+For a quick local check, use the [README example](../README.md#try-it-on-one-machine).
+Run benchmark verification on the GitHub Actions runner. The commands below
+document the setups used to collect the historical results.
+
 ## Streaming rewrite comparison
 
 The compatibility reference is `fef5c4d`. The timing patch adds `selftest`

@@ -7,9 +7,12 @@ analysis are outside the scope of these checks.
 
 ## Wire and codec fixtures
 
-The `prism-media` tests in `p1/wire.rs`, `media/wire.rs`, and `codec/lossless.rs`
-include literal packet bytes. The P1 and P2 bytes follow sections 5.1–5.3 and
-7.1–7.2. [Prism specification](../../prism-specification.md)
+The `prism-media` tests include literal vectors for
+[P1 packets](../../crates/prism-media/src/p1/wire.rs),
+[P2 packets](../../crates/prism-media/src/media/wire.rs), and the
+[lossless codecs](../../crates/prism-media/src/codec/lossless/mod.rs).
+See sections 5.1–5.3, 7.1–7.2, and 6.6 of the
+[Prism specification](../../prism-specification.md).
 
 The P1 single-fragment payload is `10 20 30 40`. The two-fragment parity case
 has 1,391 bytes. Byte 0 is `35` and byte 1,390 is `62`. All other bytes are
@@ -38,9 +41,9 @@ reference and candidate.
 
 ## Run the checks
 
-1. Run `cargo test --workspace --all-targets` for the literal packet and codec fixtures.
-2. Build the vector tool with `cargo build -p noise-vector`.
-3. Run the independent verifier with the locked Python dependencies. [Development setup](../../CONTRIBUTING.md#development-setup)
+Use the [GitHub Actions CI workflow](../../.github/workflows/ci.yml) for these checks.
+The workspace test job covers the literal packet and codec fixtures. The Noise
+interop job builds the vector tool and runs this verifier with the locked Python dependencies:
 
 ```sh
 python3 tests/interop/verify_noise_interop.py target/debug/noise-vector tests/fixtures/noise.json
