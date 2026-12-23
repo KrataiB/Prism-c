@@ -20,7 +20,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust
@@ -29,6 +28,10 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Verify the tag builds and passes tests
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
         run: |
           # Match the SDK receive buffer used by Linux CI.
           if [ "$(sysctl -n net.core.rmem_max)" -lt 4194304 ]; then
