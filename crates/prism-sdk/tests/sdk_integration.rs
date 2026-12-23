@@ -1072,14 +1072,16 @@ fn software_codec_delivers_every_frame_with_the_default_budget() {
     tx_cfg.peer_addr = Some(rx_addr);
     tx_cfg.pacing_mbps = Some(600);
     let mut tx = Sender::connect(tx_cfg).unwrap();
-    for frame in &frames {
-        tx.send_frame(frame).unwrap();
-    }
+    let reports = frames.each_ref().map(|frame| {
+        let start = std::time::Instant::now();
+        let report = tx.send_frame(frame).unwrap();
+        (start.elapsed(), report)
+    });
     let (complete, stats) = rx_thread.join().unwrap();
     tx.close();
     assert_eq!(
         [(0, 0), (1, 1_500), (2, 3_000)],
         complete.as_slice(),
-        "receiver stats: {stats:?}"
+        "send durations and reports: {reports:?}; receiver stats: {stats:?}"
     );
 }

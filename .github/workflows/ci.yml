@@ -123,6 +123,7 @@ jobs:
             codec::lossless::tests::native_codec_fixture_streams_match_literal_bytes \
             lossless_nv12_udp_repairs_and_holds_expected_rows_with_original_pts \
             lossless_udp_preserves_packed_recordings \
+            software_codec_delivers_every_frame_with_the_default_budget \
             pxv::tests::literal_pxv_v1_records_preserve_format_samples_and_pts \
             pxv::tests::pxv_decode_rejects_malformed_headers_and_truncation
 
@@ -135,7 +136,20 @@ jobs:
             cargo test --locked -p prism-sdk --features jpegxs -- --color never --test-threads=1
           fi | tee "$RUNNER_TEMP/jpegxs.log"
           "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
-            tests::sdk_end_to_end_jpegxs_parallel_loopback
+            tests::sdk_end_to_end_jpegxs_parallel_loopback \
+            software_codec_delivers_every_frame_with_the_default_budget
+
+      - name: Repeat the default-budget loopback on Ubuntu debug
+        if: runner.os == 'Linux' && matrix.profile == 'debug'
+        shell: bash
+        run: |
+          case_name=software_codec_delivers_every_frame_with_the_default_budget
+          for trial in 1 2 3; do
+            log="$RUNNER_TEMP/default-budget-$trial.log"
+            cargo test --locked -p prism-sdk --features jpegxs --test sdk_integration -- \
+              --exact "$case_name" --color never | tee "$log"
+            python3 -I tools/require-tests.py "$case_name" < "$log"
+          done
 
   interop:
     name: noise interop

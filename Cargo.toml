@@ -31,6 +31,11 @@ libc = "0.2"
 socket2 = "0.6"
 oxideav-jpegxs = { version = "0.0.10", default-features = false }
 
+# Loopback tests encode 1080p strips against a real display deadline.
+# Keep debug assertions and overflow checks while optimizing the media path.
+[profile.test.package.prism-media]
+opt-level = 1
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
