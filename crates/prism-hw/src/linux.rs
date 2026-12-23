@@ -10,9 +10,8 @@
 //! [`VtEncoderConfig`] is searched over `/dev/video0..63` for a matching M2M
 //! node.
 //!
-//! All `unsafe` calls are bounded to the `ioctl`/`mmap` boundaries below, with
-//! safety justifications per `rules/project.md`. The V4L2 structs mirror the
-//! kernel `videodev2.h` ABI for 64-bit Linux.
+//! The structs passed to `ioctl` must match the kernel's `videodev2.h` layout
+//! on 64-bit Linux. Mapped buffers must remain valid while queued.
 
 use std::ffi::CString;
 
@@ -765,7 +764,7 @@ impl VtEncoder {
             ));
         }
         let t0 = std::time::Instant::now();
-        crate::nv12::from_yuv422p(frame, &mut self.nv12)?;
+        crate::nv12::from_i422(frame, &mut self.nv12)?;
         if force_keyframe {
             set_control(self.engine.fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)?;
         }
@@ -813,7 +812,7 @@ impl VtDecoder {
         })
     }
 
-    /// Decodes one access unit into an 8-bit `yuv422p` frame.
+    /// Decodes one access unit into an 8-bit planar YCbCr 4:2:2 frame.
     ///
     /// # Errors
     /// [`VtError::Unsupported`] without a device or for `ProRes`, or
@@ -860,7 +859,7 @@ impl VtDecoder {
             u16::try_from(engine.height)
                 .map_err(|_| VtError::InvalidConfig("decoder height overflow"))?,
         );
-        Ok(crate::nv12::to_yuv422p(&raw, w, h, pts_90khz))
+        Ok(crate::nv12::to_i422(&raw, w, h, pts_90khz))
     }
 }
 
@@ -880,14 +879,14 @@ mod tests {
     fn nv12_conversion_preserves_luma() {
         let frame = VideoFrame::synthetic_1080p(0);
         let mut nv12 = Vec::new();
-        crate::nv12::from_yuv422p(&frame, &mut nv12).unwrap();
+        crate::nv12::from_i422(&frame, &mut nv12).unwrap();
         assert_eq!(nv12.len(), 1920 * 1080 + 2 * 960 * 540);
-        let back = crate::nv12::to_yuv422p(&nv12, 1920, 1080, 0).expect("nv12 conversion");
+        let back = crate::nv12::to_i422(&nv12, 1920, 1080, 0).expect("nv12 conversion");
         assert_eq!(back.y, frame.y);
 
         let small = VideoFrame::blank(320, 240, 15).expect("blank");
-        crate::nv12::from_yuv422p(&small, &mut nv12).unwrap();
-        let small_back = crate::nv12::to_yuv422p(&nv12, 320, 240, 15).expect("320x240");
+        crate::nv12::from_i422(&small, &mut nv12).unwrap();
+        let small_back = crate::nv12::to_i422(&nv12, 320, 240, 15).expect("320x240");
         assert_eq!(
             (small_back.width, small_back.height, small_back.pts_90khz),
             (320, 240, 15)

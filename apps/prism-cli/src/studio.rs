@@ -33,16 +33,16 @@ pub struct StudioOpts {
 }
 
 const STANDARD_STRIP_ROWS: [usize; 10] = [0, 16, 144, 288, 416, 544, 688, 816, 944, 1080];
-const T4_STRIP_ROWS: [usize; 10] = [0, 16, 165, 313, 462, 610, 759, 907, 1056, 1080];
+const SHORT_TAIL_STRIP_ROWS: [usize; 10] = [0, 16, 165, 313, 462, 610, 759, 907, 1056, 1080];
 
 fn conceal_missing_strips(
     frame: &mut VideoFrame,
     last_good: &mut VideoFrame,
     completed_mask: u64,
-    is_t4: bool,
+    supports_radix10_runs: bool,
 ) {
-    let rows = if is_t4 {
-        &T4_STRIP_ROWS
+    let rows = if supports_radix10_runs {
+        &SHORT_TAIL_STRIP_ROWS
     } else {
         &STANDARD_STRIP_ROWS
     };
@@ -141,7 +141,7 @@ pub fn run_studio(opts: &StudioOpts) -> Result<ExitCode, String> {
         let rx_barrier = Arc::clone(&start_barrier);
         let cam_input = (cam.input != "test").then(|| cam.input.clone());
         let max_frames = opts.frames;
-        let is_t4 = matches!(opts.codec, CodecKind::T4);
+        let supports_radix10_runs = matches!(opts.codec, CodecKind::Lossless);
         let rec_clone = record_path.clone();
 
         let rx_handle = thread::spawn(move || -> Result<_, String> {
@@ -167,7 +167,7 @@ pub fn run_studio(opts: &StudioOpts) -> Result<ExitCode, String> {
                             &mut rf.frame,
                             &mut last_good,
                             rf.completed_mask,
-                            is_t4,
+                            supports_radix10_runs,
                         );
                         if let Some(sink) = rec_sink.as_mut() {
                             sink.write_frame(&rf.frame)?;

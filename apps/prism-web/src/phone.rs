@@ -508,7 +508,7 @@ fn bridge(monitor: &Arc<Monitor>) -> Result<CameraQueue, String> {
     let rx_key = KeyIdentity::generate().map_err(|e| e.to_string())?;
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let config = |key, peer| {
-        let mut cfg = StreamConfig::default_1080p60(loopback, key, peer, CodecKind::T4);
+        let mut cfg = StreamConfig::default_1080p60(loopback, key, peer, CodecKind::Lossless);
         cfg.fps_num = CAMERA_FPS;
         cfg
     };

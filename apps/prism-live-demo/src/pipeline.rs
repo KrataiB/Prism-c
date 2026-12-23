@@ -179,7 +179,7 @@ fn transmit(settings: &Settings, shared: &Shared) -> Result<(), String> {
     let codec = settings.software_codec.unwrap_or(CodecKind::External {
         profile: PROFILE.prism_profile(),
         pixel_format: PROFILE.prism_pixel_format(),
-        geometry_id: GeometryId::Standard,
+        geometry_id: GeometryId::EvenRowBoundaries,
         max_unit_bytes: 2_835_600,
     });
     let tx_id = KeyIdentity::generate().map_err(|e| e.to_string())?;

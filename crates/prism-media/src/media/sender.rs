@@ -538,7 +538,7 @@ mod tests {
         ];
         let cfg = Config {
             session_id: 99,
-            profile: CodecProfile::T4 as u8,
+            profile: CodecProfile::Lossless as u8,
             strip_count: 4,
             mtu_width: 1390,
             flags: protocol::flags::AUTH | protocol::flags::ENCRYPTED,

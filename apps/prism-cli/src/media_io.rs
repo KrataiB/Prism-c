@@ -11,11 +11,12 @@ use prism_sdk::{
     VideoFrame, is_pxv_file,
 };
 
+use crate::args::pixel_format_name;
 use crate::ffmpeg::{FfmpegChild, PIPE_TIMEOUT};
 
-pub const fn pixel_format_name(format: PixelFormat) -> &'static str {
+pub const fn ffmpeg_pixel_format(format: PixelFormat) -> &'static str {
     match format {
-        PixelFormat::Yuv422p => "yuv422p",
+        PixelFormat::I422 => "yuv422p",
         PixelFormat::Nv12 => "nv12",
         PixelFormat::P010Le => "p010le",
         PixelFormat::P210Le => "p210le",
@@ -47,7 +48,7 @@ pub fn convert_pxv_frame(
     let mut out = Vec::with_capacity(format.frame_bytes().map_err(|e| e.to_string())?);
     out.extend_from_slice(y);
     match (source.pixel_format, format.pixel_format) {
-        (PixelFormat::Yuv422p, PixelFormat::Nv12) => {
+        (PixelFormat::I422, PixelFormat::Nv12) => {
             let (u, v) = chroma.split_at(chroma.len() / 2);
             for (u, v) in u.chunks_exact(cw).zip(v.chunks_exact(cw)).step_by(2) {
                 for (&u, &v) in u.iter().zip(v) {
@@ -55,7 +56,7 @@ pub fn convert_pxv_frame(
                 }
             }
         }
-        (PixelFormat::Nv12, PixelFormat::Yuv422p) => {
+        (PixelFormat::Nv12, PixelFormat::I422) => {
             for channel in 0..2 {
                 for row in chroma.chunks_exact(w) {
                     for _ in 0..2 {
@@ -87,7 +88,7 @@ impl InputFrame {
 pub fn synthetic_frame(index: usize, format: VideoFormat) -> Result<InputFrame, String> {
     let mut frame = VideoFrame::synthetic_1080p(index as u32);
     frame.pts_90khz = nominal_pts(index, format.fps_num, format.fps_den);
-    if format.pixel_format == PixelFormat::Yuv422p {
+    if format.pixel_format == PixelFormat::I422 {
         return Ok(InputFrame::Planar(frame));
     }
     let mut bytes = frame.y;
@@ -200,7 +201,7 @@ impl FrameSource {
             fps_default,
             fps_explicit,
             max_frames,
-            PixelFormat::Yuv422p,
+            PixelFormat::I422,
         )
     }
 
@@ -399,7 +400,7 @@ impl FfmpegReader {
             "-vf",
             "scale=1920:1080",
             "-pix_fmt",
-            pixel_format_name(format.pixel_format),
+            ffmpeg_pixel_format(format.pixel_format),
             "-f",
             "rawvideo",
             "pipe:1",
@@ -611,7 +612,7 @@ impl VideoSink {
         fps_num: u16,
         fps_den: u16,
     ) -> Result<Self, String> {
-        Self::create_with_pixel_format(path, width, height, fps_num, fps_den, PixelFormat::Yuv422p)
+        Self::create_with_pixel_format(path, width, height, fps_num, fps_den, PixelFormat::I422)
     }
 
     pub fn create_with_pixel_format(
@@ -644,7 +645,7 @@ impl VideoSink {
                 "-f",
                 "rawvideo",
                 "-pixel_format",
-                pixel_format_name(pixel_format),
+                ffmpeg_pixel_format(pixel_format),
                 "-video_size",
                 &size,
                 "-framerate",

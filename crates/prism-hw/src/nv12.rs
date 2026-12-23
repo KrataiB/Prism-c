@@ -2,7 +2,7 @@ use prism_sdk::VideoFrame;
 
 use crate::VtError;
 
-pub(super) fn from_yuv422p(frame: &VideoFrame, output: &mut Vec<u8>) -> Result<(), VtError> {
+pub(super) fn from_i422(frame: &VideoFrame, output: &mut Vec<u8>) -> Result<(), VtError> {
     let (width, height) = (usize::from(frame.width), usize::from(frame.height));
     let luma_len = width * height;
     let chroma_width = width / 2;
@@ -43,7 +43,7 @@ pub(super) fn from_yuv422p(frame: &VideoFrame, output: &mut Vec<u8>) -> Result<(
     Ok(())
 }
 
-pub(super) fn to_yuv422p(data: &[u8], width: u16, height: u16, pts: u32) -> Option<VideoFrame> {
+pub(super) fn to_i422(data: &[u8], width: u16, height: u16, pts: u32) -> Option<VideoFrame> {
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return None;
     }
@@ -87,14 +87,14 @@ mod tests {
         .unwrap();
         let mut packed = vec![0xff; 64];
         let initial = packed.as_ptr();
-        from_yuv422p(&frame, &mut packed).unwrap();
+        from_i422(&frame, &mut packed).unwrap();
         assert_eq!(packed.as_ptr(), initial);
         assert_eq!(&packed[..], &[3, 3, 3, 3, 3, 3, 3, 3, 51, 11, 112, 231]);
-        let decoded = to_yuv422p(&packed, 4, 2, 911).unwrap();
+        let decoded = to_i422(&packed, 4, 2, 911).unwrap();
         assert_eq!(decoded.y, frame.y);
         assert_eq!(decoded.u, [51, 112, 51, 112]);
         assert_eq!(decoded.v, [11, 231, 11, 231]);
         assert_eq!(decoded.pts_90khz, 911);
-        assert!(to_yuv422p(&packed[..11], 4, 2, 911).is_none());
+        assert!(to_i422(&packed[..11], 4, 2, 911).is_none());
     }
 }

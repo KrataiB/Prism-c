@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify T4 NV12 CLI recording, source PTS, and FFmpeg import on loopback."""
+"""Verify lossless NV12 CLI recording, source PTS, and FFmpeg import on loopback."""
 
 import argparse
 import json
@@ -17,7 +17,7 @@ import time
 WIDTH, HEIGHT = 1920, 1080
 FRAME_BYTES = WIDTH * HEIGHT * 3 // 2
 PTS = (913, 3021, 4078, 7117)
-T4_NV12 = ["--codec", "t4", "--pix-format", "nv12"]
+LOSSLESS_NV12 = ["--codec", "lossless", "--pix-format", "nv12"]
 
 
 def run(*args, **kwargs):
@@ -45,7 +45,7 @@ def read_recording(path):
 def listen(prism, key, peer, *args):
     return subprocess.Popen(
         [prism, "recv", "--bind", "127.0.0.1:0", "--key-file", key, "--peer-pub", peer,
-         *T4_NV12, *args],
+         *LOSSLESS_NV12, *args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
 
@@ -103,21 +103,29 @@ def packed_source(prism, ffmpeg, root):
     ffplay.write_text(
         "#!/usr/bin/env python3\n"
         "import os, pathlib, sys\n"
-        "assert sys.argv[sys.argv.index('-pixel_format') + 1] == 'nv12'\n"
+        "assert sys.argv[sys.argv.index('-pixel_format') + 1] == os.environ['PLAYBACK_FORMAT']\n"
         "assert sys.argv[sys.argv.index('-video_size') + 1] == '1920x1080'\n"
         "pathlib.Path(os.environ['PLAYBACK_CAPTURE']).write_bytes(sys.stdin.buffer.read())\n"
     )
     ffplay.chmod(0o755)
     playback = root / "playback.nv12"
     env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
-           "PLAYBACK_CAPTURE": str(playback)}
+           "PLAYBACK_CAPTURE": str(playback), "PLAYBACK_FORMAT": "nv12"}
     run(prism, "play", packed, env=env)
     assert playback.read_bytes() == oracle, "play must forward the native NV12 layout"
     planar, repacked = root / "planar.pxv", root / "repacked.pxv"
-    run(prism, "pack", "--input", packed, "--output", planar, "--pix-format", "yuv422p")
+    run(prism, "pack", "--input", packed, "--output", planar, "--pix-format", "i422")
+    run(prism, "play", planar, env={**env, "PLAYBACK_FORMAT": "yuv422p"})
+    planar_bytes = WIDTH * HEIGHT * 2
+    planar_file = planar.read_bytes()
+    planar_payload = b"".join(
+        planar_file[offset + 4:offset + 4 + planar_bytes]
+        for offset in range(32, len(planar_file), 4 + planar_bytes)
+    )
+    assert playback.read_bytes() == planar_payload, "play must forward the planar layout"
     run(prism, "pack", "--input", planar, "--output", repacked, "--pix-format", "nv12")
     assert repacked.read_bytes() == packed.read_bytes()
-    print("play/repack: playback pipe preserves NV12 bytes, PXV conversion preserves PTS")
+    print("play/repack: playback preserves both layouts, PXV conversion preserves PTS")
     return packed
 
 
@@ -136,18 +144,18 @@ def verify(prism, ffmpeg, root):
     tx_pub, rx_pub = identity(prism, tx), identity(prism, rx)
     sender = [prism, "send", "--key-file", tx, "--peer-pub", rx_pub, "--input", source]
     wrong = subprocess.run(
-        [*sender, "--peer", "127.0.0.1:9", "--codec", "t4"],
+        [*sender, "--peer", "127.0.0.1:9", "--codec", "lossless"],
         capture_output=True, timeout=5,
     )
     assert wrong.returncode == 1 and b"prism pack" in wrong.stderr, wrong.stderr
-    stats = run(prism, "selftest", "--input", source, "--json", *T4_NV12)
+    stats = run(prism, "selftest", "--input", source, "--json", *LOSSLESS_NV12)
     result = json.loads(stats)
     assert result["frames_complete"] == len(PTS) and result["pts_errors"] == 0, result
     assert result["pixel_errors"] == 0, result
     receiver = listen(prism, rx, tx_pub, "--output", output, "--frames", str(len(PTS)))
     try:
         address = listening_address(receiver)
-        run(*sender, "--peer", address, *T4_NV12)
+        run(*sender, "--peer", address, *LOSSLESS_NV12)
         result, _ = receiver.communicate(timeout=15)
         assert receiver.returncode == 0, result.decode()
         assert output.read_bytes() == source.read_bytes(), "UDP recording must match the source PXV"
@@ -166,7 +174,7 @@ def verify(prism, ffmpeg, root):
     try:
         address = listening_address(receiver)
         publisher = subprocess.Popen(
-            [*sender, "--peer", address, *T4_NV12, "--fps", "1"],
+            [*sender, "--peer", address, *LOSSLESS_NV12, "--fps", "1"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
@@ -184,7 +192,7 @@ def main():
     parser.add_argument("prism", type=Path)
     parser.add_argument("--ffmpeg", default="ffmpeg")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="prism-t4-nv12-") as directory:
+    with tempfile.TemporaryDirectory(prefix="prism-lossless-nv12-") as directory:
         verify(args.prism.resolve(), args.ffmpeg, Path(directory))
 
 

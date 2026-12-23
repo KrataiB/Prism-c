@@ -199,8 +199,8 @@ impl Sender {
         Self::connect_inner(cfg, None, None)
     }
 
-    /// Connects with an explicit pixel format. T4 supports `Nv12` on both peers
-    /// via the nine-strip Standard geometry and [`Self::send_frame_buffer`].
+    /// Connects with an explicit pixel format. The native lossless profile supports `Nv12` on both peers
+    /// via the nine-strip even-row geometry and [`Self::send_frame_buffer`].
     ///
     /// # Errors
     /// Returns [`SdkError`] on an unsupported format, socket error, or handshake failure.
@@ -661,7 +661,7 @@ impl Sender {
     /// Returns [`SdkError`] on closed session, frame mismatch, codec failure, or socket error.
     pub fn send_frame(&mut self, frame: &VideoFrame) -> Result<SendFrameReport> {
         self.validate_picture_input()?;
-        if self.codec.pixel_format() != PixelFormat::Yuv422p {
+        if self.codec.pixel_format() != PixelFormat::I422 {
             return Err(SdkError::InvalidConfig(
                 "use Sender::send_frame_buffer for NV12",
             ));
@@ -761,7 +761,7 @@ impl Sender {
                     Picture::Packed(nv12) if self.codec.pixel_format() == PixelFormat::Nv12 => {
                         nv12_strip_ranges(b).and_then(|(y_rows, uv_rows)| {
                             let (y, uv) = nv12.planes();
-                            lossless::encode_t4_nv12(
+                            lossless::encode_lossless_nv12(
                                 b,
                                 &y[y_rows],
                                 &uv[uv_rows],

@@ -1,0 +1,37 @@
+Preview a phone camera on a Mac
+===============================
+
+Use a Mac with a Prism checkout and Rust (../README.md, "Try it on one machine"). Connect the
+phone and Mac to the same Wi-Fi network. This preview carries video.
+
+Start the preview
+-----------------
+
+From the repository root, replace 192.168.1.37 with the Mac's Wi-Fi IPv4 address.
+
+    mkdir -p visual-test-out
+    phone_dir=$(mktemp -d "$PWD/visual-test-out/phone.XXXXXX")
+    cargo run --locked --release -p prism-web -- phone \
+      --listen 192.168.1.37:8443 --watch-port 8091 --out "$phone_dir/session"
+
+Open http://127.0.0.1:8091/ on the Mac. The command prints the output directory for the
+certificate and private camera link.
+
+Share the camera
+----------------
+
+1.  Transfer prism-phone-ca.cer to the phone over a trusted channel such as AirDrop. Install and
+    trust the certificate. iPhone instructions (https://support.apple.com/en-us/102390)
+2.  On the phone, open the full URL from phone-link.txt, including the part after #. Share the
+    URL only with the camera operator.
+3.  Tap Share camera and allow camera access. The picture appears on the Mac. Keep the phone's
+    browser page open. If the picture stutters, choose 720p · Lower bandwidth.
+
+If the phone cannot open the link, check the Mac's IPv4 address and inbound TCP access to port
+8443.
+
+Stop the preview
+----------------
+
+Tap Stop sharing, then press Ctrl-C on the Mac. Remove the temporary certificate from the phone.
+Each run creates a new certificate and link.

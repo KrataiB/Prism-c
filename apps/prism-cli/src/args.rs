@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use prism_sdk::PixelFormat;
+
 /// Camera definition parsed from `name=CAM1,src=path/to/file.mp4[,drop=0.01]`.
 ///
 /// Using named `key=value` fields avoids splitting on `:`, which breaks
@@ -59,9 +61,9 @@ pub enum CodecChoice {
     Hevc422,
     Hevc10,
     H264,
-    T4,
-    L3,
-    L2,
+    Lossless,
+    Radix10,
+    SplitBlocks,
     Raw,
 }
 
@@ -73,15 +75,36 @@ impl CodecChoice {
             "hevc422" => Ok(Self::Hevc422),
             "hevc10" => Ok(Self::Hevc10),
             "h264" => Ok(Self::H264),
-            "t4" => Ok(Self::T4),
-            "l3" => Ok(Self::L3),
-            "l2" => Ok(Self::L2),
+            "lossless" => Ok(Self::Lossless),
+            "radix10" => Ok(Self::Radix10),
+            "split-blocks" => Ok(Self::SplitBlocks),
             "raw" => Ok(Self::Raw),
             _ => Err(format!(
-                "unsupported codec '{s}' (choose auto, hevc, hevc422, hevc10, h264, t4, l3, l2, raw)"
+                "unsupported codec '{s}' (choose auto, hevc, hevc422, hevc10, h264, lossless, radix10, split-blocks, raw)"
             )),
         }
     }
+}
+
+pub const fn pixel_format_name(format: PixelFormat) -> &'static str {
+    match format {
+        PixelFormat::I422 => "i422",
+        PixelFormat::Nv12 => "nv12",
+        PixelFormat::P010Le => "p010",
+        PixelFormat::P210Le => "p210",
+    }
+}
+
+fn parse_pixel_format(name: &str) -> Result<PixelFormat, String> {
+    [
+        PixelFormat::I422,
+        PixelFormat::Nv12,
+        PixelFormat::P010Le,
+        PixelFormat::P210Le,
+    ]
+    .into_iter()
+    .find(|&format| pixel_format_name(format) == name)
+    .ok_or_else(|| format!("unsupported --pix-format '{name}'; use i422, nv12, p010, or p210"))
 }
 
 #[derive(Clone, Debug)]
@@ -126,8 +149,8 @@ pub struct Opts {
     pub advertise: Option<String>,
     /// Paired peer name to send to.
     pub to: Option<String>,
-    /// Negotiated pixel format name, e.g. yuv422p or nv12.
-    pub pix_format: Option<String>,
+    /// Explicit pixel format requested by the caller.
+    pub pix_format: Option<PixelFormat>,
 }
 
 impl Default for Opts {
@@ -261,7 +284,7 @@ pub fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 }
                 o.latency_ms = Some(ms);
             }
-            "--pix-format" => o.pix_format = Some(val.clone()),
+            "--pix-format" => o.pix_format = Some(parse_pixel_format(val)?),
             "--from" => o.from = Some(val.clone()),
             "--to" => o.to = Some(val.clone()),
             "--advertise" => o.advertise = Some(val.clone()),
@@ -305,6 +328,38 @@ mod tests {
         assert!(CameraSpec::parse("src=a.mp4").is_err());
         assert!(CameraSpec::parse("name=CAM1,src=a.mp4,drop=1.5").is_err());
         assert!(CameraSpec::parse("name=CAM1,src=a.mp4,drop=nan").is_err());
+    }
+
+    #[test]
+    fn cli_accepts_current_codec_and_pixel_format_names() {
+        for flag in ["--codec", "--profile"] {
+            for name in ["lossless", "split-blocks", "radix10"] {
+                let args = [flag.to_owned(), name.to_owned()];
+                assert!(parse_opts(&args).is_ok(), "{flag} {name}");
+            }
+        }
+        for (name, format) in [
+            ("i422", PixelFormat::I422),
+            ("nv12", PixelFormat::Nv12),
+            ("p210", PixelFormat::P210Le),
+            ("p010", PixelFormat::P010Le),
+        ] {
+            let args = ["--pix-format".to_owned(), name.to_owned()];
+            assert_eq!(parse_opts(&args).unwrap().pix_format, Some(format));
+            assert_eq!(pixel_format_name(format), name);
+        }
+    }
+
+    #[test]
+    fn cli_rejects_retired_codec_and_pixel_format_names() {
+        for flag in ["--codec", "--profile"] {
+            for name in ["t4", "l2", "l3"] {
+                let args = [flag.to_owned(), name.to_owned()];
+                assert!(parse_opts(&args).is_err(), "{flag} {name}");
+            }
+        }
+        let args = ["--pix-format".to_owned(), "yuv422p".to_owned()];
+        assert!(parse_opts(&args).is_err());
     }
 
     #[test]

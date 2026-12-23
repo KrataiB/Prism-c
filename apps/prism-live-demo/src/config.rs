@@ -76,9 +76,9 @@ impl Settings {
     pub(crate) const fn codec_label(&self) -> &'static str {
         match self.software_codec {
             None => "HEVC 4:2:2",
-            Some(CodecKind::T4) => "T4",
-            Some(CodecKind::L3) => "L3",
-            Some(CodecKind::L2) => "L2",
+            Some(CodecKind::Lossless) => "Lossless",
+            Some(CodecKind::Radix10) => "Radix-10",
+            Some(CodecKind::SplitBlocks) => "Split Blocks",
             Some(_) => "Raw",
         }
     }
@@ -95,7 +95,7 @@ impl Settings {
 }
 
 pub(crate) const HELP: &str = "prism-live-demo [--resolution 720p|1080p|1440p|4k|8k] \
-[--codec hevc422|t4|l3|l2|raw] [--input FILE|--synthetic] [--drop-rate 0..1] \
+[--codec hevc422|lossless|radix10|split-blocks|raw] [--input FILE|--synthetic] [--drop-rate 0..1] \
 [--fps N] [--seconds N] [--adaptive|--fixed-rate] [--screenshot FILE.png]";
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Settings, u64), String> {
@@ -127,9 +127,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Settings,
             "--codec" => {
                 settings.software_codec = match value.as_str() {
                     "hevc422" => None,
-                    "t4" => Some(CodecKind::T4),
-                    "l3" => Some(CodecKind::L3),
-                    "l2" => Some(CodecKind::L2),
+                    "lossless" => Some(CodecKind::Lossless),
+                    "radix10" => Some(CodecKind::Radix10),
+                    "split-blocks" => Some(CodecKind::SplitBlocks),
                     "raw" => Some(CodecKind::Raw),
                     _ => return Err(format!("unsupported codec '{value}'")),
                 };
@@ -193,8 +193,23 @@ mod tests {
     }
 
     #[test]
+    fn codec_names_match_the_picker() {
+        for (name, label) in [
+            ("lossless", "Lossless"),
+            ("radix10", "Radix-10"),
+            ("split-blocks", "Split Blocks"),
+        ] {
+            let (settings, _) = parse(["--codec", name].map(str::to_owned)).unwrap();
+            assert_eq!(settings.codec_label(), label);
+        }
+        for name in ["t4", "l3", "l2"] {
+            assert!(parse(["--codec", name].map(str::to_owned)).is_err());
+        }
+    }
+
+    #[test]
     fn software_resolution_and_invalid_drop_rate_are_rejected() {
-        assert!(parse(["--codec", "t4", "--resolution", "4k"].map(str::to_owned)).is_err());
+        assert!(parse(["--codec", "lossless", "--resolution", "4k"].map(str::to_owned)).is_err());
         assert!(parse(["--drop-rate", "NaN"].map(str::to_owned)).is_err());
     }
 }

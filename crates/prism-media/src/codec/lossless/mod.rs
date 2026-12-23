@@ -1,9 +1,9 @@
-//! Native lossless strip codecs L1/L2/L3/T3/T4 (specification 6.6).
+//! Native lossless strip codecs (specification 6.6).
 //!
-//! Strips use planar 8-bit 4:2:2 or tightly packed 8-bit NV12 with T4.
+//! Strips use planar 8-bit 4:2:2 or tightly packed 8-bit NV12 with `RowRuns`.
 //! The caller keeps ownership of every input and output buffer. Encoders borrow
 //! their input and output for the duration of the call; decoders write only
-//! into the caller's output planes. T4's internal scratch buffers are reused
+//! into the caller's output planes. The `RowRuns` scratch buffers are reused
 //! across planes and passes and never escape.
 //!
 //! Thread expectations: no global mutable state (the test-only scratch-failure
@@ -48,16 +48,16 @@ pub struct StripMut<'a> {
     pub v_stride: usize,
 }
 
-/// Maximum run length of a T4 vertical decimal run (6.6).
-pub const MAX_RUN_T4: u8 = 30;
+/// Maximum run length of a vertical radix-10 run (6.6).
+pub const MAX_RADIX10_RUN: u8 = 30;
 
 const BLOCK_SAMPLES: usize = 64;
 const GROUP_SAMPLES: usize = 16;
 const MAX_BLOCK_BYTES: usize = 1 + BLOCK_SAMPLES;
 const MAX_SPLIT_BYTES: usize = 1 + 4 * (1 + GROUP_SAMPLES);
-const SPLIT_TAG_L2: u8 = 16;
-const SPLIT_TAG_L3: u8 = 6;
-const RUN_TAG_T4: u8 = 3;
+const SPLIT_BLOCKS_TAG: u8 = 16;
+const RADIX10_SPLIT_TAG: u8 = 6;
+const RADIX10_RUN_TAG: u8 = 3;
 /// Per-block encoded scratch: block bytes plus room for the run header.
 const BLK_SLOT: usize = MAX_BLOCK_BYTES + 4;
 
@@ -122,7 +122,7 @@ struct PlaneSpec {
     height: u16,
 }
 
-/// Caller-owned scratch storage reused across T4 strips and pictures.
+/// Caller-owned scratch storage reused across `RowRuns` strips and pictures.
 #[derive(Default)]
 pub struct Scratch {
     prev_tags: Vec<u8>,
@@ -147,11 +147,11 @@ impl Scratch {
 
 const fn codec_magic(codec: LosslessCodec) -> [u8; 2] {
     match codec {
-        LosslessCodec::L1 => *b"L1",
-        LosslessCodec::L2 => *b"L2",
-        LosslessCodec::L3 => *b"L3",
-        LosslessCodec::T3 => *b"T3",
-        LosslessCodec::T4 => *b"T4",
+        LosslessCodec::PredictiveBlocks => *b"L1",
+        LosslessCodec::SplitBlocks => *b"L2",
+        LosslessCodec::Radix10 => *b"L3",
+        LosslessCodec::Radix10ShortTail => *b"T3",
+        LosslessCodec::RowRuns => *b"T4",
     }
 }
 
@@ -207,7 +207,7 @@ impl Layout<'_> {
 /// # Errors
 /// [`Status::Invalid`] for a strip ID outside `0..8` or an invalid layout,
 /// [`Status::BufferTooSmall`] (leaving `out` untouched) when `out` cannot
-/// hold the stream, [`Status::OutOfMemory`] when T4 scratch cannot be
+/// hold the stream, [`Status::OutOfMemory`] when `RowRuns` scratch cannot be
 /// allocated. Input and output must not overlap.
 pub fn encode(
     codec: LosslessCodec,
@@ -312,7 +312,7 @@ fn encode_planes(
 /// # Errors
 /// [`Status::Invalid`], after zeroing every declared output row, for a wrong
 /// magic (codec mismatch), wrong strip ID, unknown tag, truncation, trailing
-/// data, nonzero spare bits, invalid lanes or a T4 run without an eligible
+/// data, nonzero spare bits, invalid lanes or a radix-10 run without an eligible
 /// prior decimal tag. An invalid output layout or strip ID is rejected before
 /// anything is written.
 pub fn decode(
@@ -402,7 +402,7 @@ fn decode_planes(
     Err(Status::Invalid.into())
 }
 
-/// Reusable planar chroma and T4 block storage for tightly packed NV12 strips.
+/// Reusable planar chroma and `RowRuns` block storage for tightly packed NV12 strips.
 #[derive(Default)]
 pub struct Nv12Scratch {
     u: Vec<u8>,
@@ -411,7 +411,7 @@ pub struct Nv12Scratch {
 }
 
 fn nv12_specs(strip_id: u8, y_len: usize, uv_len: usize) -> Result<([PlaneSpec; 3], usize)> {
-    let height = strip_geom(GeometryId::Standard, strip_id)?.height;
+    let height = strip_geom(GeometryId::EvenRowBoundaries, strip_id)?.height;
     let width = usize::from(WIDTH_1080P);
     if y_len != width * usize::from(height) || uv_len != y_len / 2 {
         return Err(Status::Invalid.into());
@@ -432,7 +432,7 @@ fn nv12_specs(strip_id: u8, y_len: usize, uv_len: usize) -> Result<([PlaneSpec; 
 /// Returns [`Status::Invalid`] for a bad strip ID or input size,
 /// [`Status::BufferTooSmall`] if the output cannot hold the stream, or
 /// [`Status::OutOfMemory`] if scratch storage cannot grow.
-pub fn encode_t4_nv12(
+pub fn encode_lossless_nv12(
     strip_id: u8,
     y: &[u8],
     uv: &[u8],
@@ -452,7 +452,7 @@ pub fn encode_t4_nv12(
         *v = pair[1];
     }
     encode_planes(
-        LosslessCodec::T4,
+        LosslessCodec::RowRuns,
         strip_id,
         [y, &scratch.u[..chroma_len], &scratch.v[..chroma_len]],
         specs,
@@ -461,14 +461,14 @@ pub fn encode_t4_nv12(
     )
 }
 
-/// Decodes a 1080p T4 NV12 strip into tightly packed luma and interleaved
+/// Decodes a 1080p lossless NV12 strip into tightly packed luma and interleaved
 /// U,V rows. Both destination slices are borrowed for this call.
 ///
 /// # Errors
 /// Returns [`Status::Invalid`] for an invalid strip ID or destination layout
 /// without writing output. A malformed stream clears both output slices.
 /// Returns [`Status::OutOfMemory`] if chroma scratch storage cannot grow.
-pub fn decode_t4_nv12(
+pub fn decode_lossless_nv12(
     strip_id: u8,
     input: &[u8],
     y: &mut [u8],
@@ -479,7 +479,7 @@ pub fn decode_t4_nv12(
     grow_scratch(&mut scratch.u, chroma_len).map_err(|()| Status::OutOfMemory)?;
     grow_scratch(&mut scratch.v, chroma_len).map_err(|()| Status::OutOfMemory)?;
     let result = decode_planes(
-        LosslessCodec::T4,
+        LosslessCodec::RowRuns,
         strip_id,
         input,
         [
@@ -505,7 +505,7 @@ pub fn decode_t4_nv12(
 mod tests {
     use super::radix10::{pack_radix10_digits, unpack_radix10_digits};
     use super::*;
-    use crate::codec::geometry::T3_MAX_STRIP_BYTES;
+    use crate::codec::geometry::SHORT_TAIL_PLANAR_MAX_STRIP_BYTES;
 
     fn make_dst<'a>(
         y: &'a mut [u8],
@@ -596,11 +596,11 @@ mod tests {
             *b"T4\x02\x01\x28\x01\x28\x00\x00\x01\x32\x00\x01\x3C\x00",
         ];
         let codecs = [
-            LosslessCodec::L1,
-            LosslessCodec::L2,
-            LosslessCodec::L3,
-            LosslessCodec::T3,
-            LosslessCodec::T4,
+            LosslessCodec::PredictiveBlocks,
+            LosslessCodec::SplitBlocks,
+            LosslessCodec::Radix10,
+            LosslessCodec::Radix10ShortTail,
+            LosslessCodec::RowRuns,
         ];
         let y = [40u8; 256];
         let u = [50u8; 128];
@@ -638,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn t4_nv12_preserves_chroma_order_and_rejects_invalid_buffers() {
+    fn lossless_nv12_preserves_chroma_order_and_rejects_invalid_buffers() {
         // Strip 0 has 16 luma rows, eight UV rows and 30/15 blocks per row.
         let y = vec![40; 1920 * 16];
         let uv: Vec<_> = [50, 201].repeat(960 * 8);
@@ -651,22 +651,22 @@ mod tests {
         let mut coded = vec![0xcc; expected.len()];
         assert_eq!(
             Err(Status::BufferTooSmall.into()),
-            encode_t4_nv12(0, &y, &uv, &mut coded[..expected.len() - 1], &mut scratch)
+            encode_lossless_nv12(0, &y, &uv, &mut coded[..expected.len() - 1], &mut scratch)
         );
         assert!(coded.iter().all(|&b| b == 0xcc));
         assert_eq!(
             expected.len(),
-            encode_t4_nv12(0, &y, &uv, &mut coded, &mut scratch).unwrap()
+            encode_lossless_nv12(0, &y, &uv, &mut coded, &mut scratch).unwrap()
         );
         assert_eq!(expected, coded);
         let mut back_y = vec![0; y.len()];
         let mut back_uv = vec![0; uv.len()];
-        decode_t4_nv12(0, &expected, &mut back_y, &mut back_uv, &mut scratch).unwrap();
+        decode_lossless_nv12(0, &expected, &mut back_y, &mut back_uv, &mut scratch).unwrap();
         assert_eq!((y, uv), (back_y.clone(), back_uv.clone()));
         let short = back_uv.len() - 1;
         assert_eq!(
             Err(Status::Invalid.into()),
-            decode_t4_nv12(
+            decode_lossless_nv12(
                 0,
                 &expected,
                 &mut back_y,
@@ -681,23 +681,26 @@ mod tests {
         expected[1] = b'3';
         assert_eq!(
             Err(Status::Invalid.into()),
-            decode_t4_nv12(0, &expected, &mut back_y, &mut back_uv, &mut scratch)
+            decode_lossless_nv12(0, &expected, &mut back_y, &mut back_uv, &mut scratch)
         );
         assert!(back_y.iter().chain(&back_uv).all(|&b| b == 0));
-        assert_eq!(421_203, super::super::geometry::T4_NV12_MAX_STRIP_BYTES);
+        assert_eq!(
+            421_203,
+            super::super::geometry::LOSSLESS_NV12_MAX_STRIP_BYTES
+        );
     }
 
     #[test]
-    fn t4_nv12_maximum_strip_buffers_fit_incompressible_samples() {
+    fn lossless_nv12_buffers_fit_incompressible_samples() {
         let mut rng = Rng(0x5052_4953_4D43_4F44);
         let y: Vec<_> = (0..1920 * 144).map(|_| rng.next_u8()).collect();
         let uv: Vec<_> = (0..1920 * 72).map(|_| rng.next_u8()).collect();
-        let mut coded = vec![0; super::super::geometry::T4_NV12_MAX_STRIP_BYTES];
+        let mut coded = vec![0; super::super::geometry::LOSSLESS_NV12_MAX_STRIP_BYTES];
         let mut scratch = Nv12Scratch::default();
-        let n = encode_t4_nv12(2, &y, &uv, &mut coded, &mut scratch).unwrap();
+        let n = encode_lossless_nv12(2, &y, &uv, &mut coded, &mut scratch).unwrap();
         assert_eq!(421_203, n);
         let (mut back_y, mut back_uv) = (vec![0; y.len()], vec![0; uv.len()]);
-        decode_t4_nv12(2, &coded[..n], &mut back_y, &mut back_uv, &mut scratch).unwrap();
+        decode_lossless_nv12(2, &coded[..n], &mut back_y, &mut back_uv, &mut scratch).unwrap();
         assert_eq!((y, uv), (back_y, back_uv));
     }
 
@@ -738,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn all_codecs_round_trip_a_mixed_strip_and_t4_beats_t3() {
+    fn all_codecs_round_trip_a_mixed_strip_and_runs_reduce_size() {
         let (w, h) = (1920u16, 16u16);
         let cw = usize::from(w / 2);
         let mut y = vec![0u8; usize::from(w) * usize::from(h)];
@@ -747,7 +750,7 @@ mod tests {
         let mut dy = vec![0u8; usize::from(w) * usize::from(h)];
         let mut du = vec![0u8; cw * usize::from(h)];
         let mut dv = vec![0u8; cw * usize::from(h)];
-        let mut enc = vec![0u8; T3_MAX_STRIP_BYTES];
+        let mut enc = vec![0u8; SHORT_TAIL_PLANAR_MAX_STRIP_BYTES];
 
         fill_mixed_strip(&mut y, &mut u, &mut v, w, h);
         let src = Strip {
@@ -762,11 +765,11 @@ mod tests {
         };
 
         let codecs = [
-            LosslessCodec::L1,
-            LosslessCodec::L2,
-            LosslessCodec::L3,
-            LosslessCodec::T3,
-            LosslessCodec::T4,
+            LosslessCodec::PredictiveBlocks,
+            LosslessCodec::SplitBlocks,
+            LosslessCodec::Radix10,
+            LosslessCodec::Radix10ShortTail,
+            LosslessCodec::RowRuns,
         ];
         let mut sizes = [0usize; 5];
         for (i, codec) in codecs.into_iter().enumerate() {
@@ -816,12 +819,12 @@ mod tests {
         let mut dv = vec![0u8; 128 * 4];
 
         let mut enc = [0u8; 8192];
-        let len = encode(LosslessCodec::L3, 0, src, &mut enc).unwrap();
+        let len = encode(LosslessCodec::Radix10, 0, src, &mut enc).unwrap();
 
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::T3,
+                LosslessCodec::Radix10ShortTail,
                 0,
                 &enc[..len],
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -830,7 +833,7 @@ mod tests {
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::L3,
+                LosslessCodec::Radix10,
                 1,
                 &enc[..len],
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -839,7 +842,7 @@ mod tests {
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::L3,
+                LosslessCodec::Radix10,
                 0,
                 &enc[..len - 1],
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -849,22 +852,22 @@ mod tests {
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::L3,
+                LosslessCodec::Radix10,
                 0,
                 &enc[..=len],
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
             )
         );
 
-        let mut bad_t4 = [0u8; 64];
-        bad_t4[..5].copy_from_slice(b"T4\x00\x03\x02");
+        let mut bad_run = [0u8; 64];
+        bad_run[..5].copy_from_slice(b"T4\x00\x03\x02");
         dy.fill(0xFF);
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::T4,
+                LosslessCodec::RowRuns,
                 0,
-                &bad_t4,
+                &bad_run,
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
             )
         );
@@ -875,7 +878,7 @@ mod tests {
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::L3,
+                LosslessCodec::Radix10,
                 0,
                 &bad_spare,
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -887,7 +890,7 @@ mod tests {
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::L2,
+                LosslessCodec::SplitBlocks,
                 0,
                 &bad_nest,
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -902,7 +905,7 @@ mod tests {
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::L3,
+                LosslessCodec::Radix10,
                 0,
                 &bad_lane,
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -914,7 +917,7 @@ mod tests {
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::T4,
+                LosslessCodec::RowRuns,
                 0,
                 &bad_count,
                 make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -942,7 +945,7 @@ mod tests {
         };
         assert_eq!(
             Err(Status::Invalid.into()),
-            encode(LosslessCodec::L2, 0, src, &mut encoded)
+            encode(LosslessCodec::SplitBlocks, 0, src, &mut encoded)
         );
         assert_eq!(before, encoded);
 
@@ -950,25 +953,25 @@ mod tests {
         src.height = 0;
         assert_eq!(
             Err(Status::Invalid.into()),
-            encode(LosslessCodec::L2, 0, src, &mut encoded)
+            encode(LosslessCodec::SplitBlocks, 0, src, &mut encoded)
         );
         src.height = 2;
         src.u_stride = usize::MAX;
         assert_eq!(
             Err(Status::Invalid.into()),
-            encode(LosslessCodec::L2, 0, src, &mut encoded)
+            encode(LosslessCodec::SplitBlocks, 0, src, &mut encoded)
         );
         src.u_stride = 64;
         assert_eq!(
             Err(Status::Invalid.into()),
-            encode(LosslessCodec::L2, 9, src, &mut encoded)
+            encode(LosslessCodec::SplitBlocks, 9, src, &mut encoded)
         );
 
         let empty_stream = *b"L2\x00\x00\x00\x00\x00\x00\x00\x00\x00";
         assert_eq!(
             Err(Status::Invalid.into()),
             decode(
-                LosslessCodec::L2,
+                LosslessCodec::SplitBlocks,
                 0,
                 &empty_stream,
                 StripMut {
@@ -1006,16 +1009,16 @@ mod tests {
 
         assert_eq!(
             Err(Status::BufferTooSmall.into()),
-            encode(LosslessCodec::L2, 0, src, &mut encoded[0..10])
+            encode(LosslessCodec::SplitBlocks, 0, src, &mut encoded[0..10])
         );
         assert_eq!(before, encoded);
 
-        let len = encode(LosslessCodec::L2, 0, src, &mut encoded[0..11]).unwrap();
+        let len = encode(LosslessCodec::SplitBlocks, 0, src, &mut encoded[0..11]).unwrap();
         assert_eq!(11, len);
     }
 
     #[test]
-    fn t4_scratch_allocation_failure_is_clean() {
+    fn lossless_scratch_allocation_failure_is_clean() {
         let (w, h) = (512u16, 4u16);
         let cw = usize::from(w / 2);
         let mut y = [0u8; 512 * 4];
@@ -1035,13 +1038,13 @@ mod tests {
             v_stride: cw,
         };
         let mut enc = [0u8; 4096];
-        let len = encode(LosslessCodec::T4, 0, src, &mut enc).unwrap();
+        let len = encode(LosslessCodec::RowRuns, 0, src, &mut enc).unwrap();
 
         for fail_index in 0..4 {
             scratch_hook::set(Some(fail_index));
             assert_eq!(
                 Err(Status::OutOfMemory.into()),
-                encode(LosslessCodec::T4, 0, src, &mut enc)
+                encode(LosslessCodec::RowRuns, 0, src, &mut enc)
             );
         }
         scratch_hook::set(None);
@@ -1054,7 +1057,7 @@ mod tests {
             assert_eq!(
                 Err(Status::Invalid.into()),
                 decode(
-                    LosslessCodec::T4,
+                    LosslessCodec::RowRuns,
                     0,
                     &enc[..len],
                     make_dst(&mut dy, &mut du, &mut dv, w, h)
@@ -1070,11 +1073,11 @@ mod tests {
     fn seeded_round_trip_and_garbage_decode() {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         let codecs = [
-            LosslessCodec::L1,
-            LosslessCodec::L2,
-            LosslessCodec::L3,
-            LosslessCodec::T3,
-            LosslessCodec::T4,
+            LosslessCodec::PredictiveBlocks,
+            LosslessCodec::SplitBlocks,
+            LosslessCodec::Radix10,
+            LosslessCodec::Radix10ShortTail,
+            LosslessCodec::RowRuns,
         ];
         let mut out = vec![0u8; 1 << 20];
         // The interpreter runs a bounded sample of every codec; native tests run all 2,000 cases.

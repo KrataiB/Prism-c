@@ -37,7 +37,7 @@ fn report(name: &str, times: &mut [u64], bytes_per_sample: usize, working_bytes:
 fn main() -> ExitCode {
     let mut src = vec![0u8; PIXELS * 2];
     let mut dst = vec![0u8; PIXELS * 2];
-    let mut encoded = vec![0u8; geometry::T3_MAX_STRIP_BYTES];
+    let mut encoded = vec![0u8; geometry::SHORT_TAIL_PLANAR_MAX_STRIP_BYTES];
     for (i, b) in src.iter_mut().enumerate() {
         *b = ((i * 73 + i / 1920 * 19) % 256) as u8;
     }
@@ -55,11 +55,11 @@ fn main() -> ExitCode {
         v_stride: 960,
     };
     let codecs = [
-        geometry::LosslessCodec::L1,
-        geometry::LosslessCodec::L2,
-        geometry::LosslessCodec::L3,
-        geometry::LosslessCodec::T3,
-        geometry::LosslessCodec::T4,
+        geometry::LosslessCodec::PredictiveBlocks,
+        geometry::LosslessCodec::SplitBlocks,
+        geometry::LosslessCodec::Radix10,
+        geometry::LosslessCodec::Radix10ShortTail,
+        geometry::LosslessCodec::RowRuns,
     ];
     let mut times = [0u64; SAMPLES];
     let mut ok = true;
@@ -99,7 +99,7 @@ fn main() -> ExitCode {
             &format!("{codec:?} (encode+decode)"),
             &mut times,
             PIXELS * 2,
-            PIXELS * 4 + geometry::T3_MAX_STRIP_BYTES,
+            PIXELS * 4 + geometry::SHORT_TAIL_PLANAR_MAX_STRIP_BYTES,
         );
     }
 

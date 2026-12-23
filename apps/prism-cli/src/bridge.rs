@@ -464,7 +464,7 @@ fn ffmpeg_command(cfg: &BridgeConfig) -> Command {
 pub fn bridge_codec(mtu_width: u16, pixel_format: prism_sdk::PixelFormat) -> CodecKind {
     CodecKind::External {
         profile: prism_sdk::CodecProfile::Avc422,
-        geometry_id: GeometryId::Standard,
+        geometry_id: GeometryId::EvenRowBoundaries,
         pixel_format,
         max_unit_bytes: max_strip_bytes(mtu_width, prism_sdk::FecMode::StripXor) as u32,
     }
@@ -955,7 +955,7 @@ mod tests {
         let rx_id = KeyIdentity::generate().unwrap();
         let tx_pub = tx_id.public_key();
         let rx_pub = rx_id.public_key();
-        let codec = bridge_codec(BRIDGE_MTU_WIDTH, prism_sdk::PixelFormat::Yuv422p);
+        let codec = bridge_codec(BRIDGE_MTU_WIDTH, prism_sdk::PixelFormat::I422);
         let bound = Receiver::bind(StreamConfig::default_1080p60(
             "127.0.0.1:0".parse().unwrap(),
             rx_id,
@@ -970,7 +970,7 @@ mod tests {
             url: String::new(),
             sdp: None,
             latency_ms: 120,
-            pixel_format: prism_sdk::PixelFormat::Yuv422p,
+            pixel_format: prism_sdk::PixelFormat::I422,
             ffmpeg: path.to_string_lossy().into_owned(),
             bind: "127.0.0.1:0".parse().unwrap(),
             peer,
@@ -1099,7 +1099,7 @@ mod tests {
             url: "srt://127.0.0.1:6000".to_owned(),
             sdp: Some("/tmp/x.sdp".to_owned()),
             latency_ms: 120,
-            pixel_format: prism_sdk::PixelFormat::Yuv422p,
+            pixel_format: prism_sdk::PixelFormat::I422,
             ffmpeg: "ffmpeg".to_owned(),
             bind: "127.0.0.1:5291".parse().unwrap(),
             peer: "127.0.0.1:5290".parse().unwrap(),

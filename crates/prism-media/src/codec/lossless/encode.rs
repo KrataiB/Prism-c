@@ -1,11 +1,11 @@
-//! Encoder implementation for L1/L2/L3/T3/T4 (specification 6.6).
+//! Encoding for the native lossless strip codecs (specification 6.6).
 
 use prism_core::{Result, Status};
 
 use super::radix10::pack_radix10_digits;
 use super::{
-    BLK_SLOT, BLOCK_SAMPLES, GROUP_SAMPLES, LosslessCodec, MAX_BLOCK_BYTES, MAX_RUN_T4,
-    MAX_SPLIT_BYTES, PlaneSpec, RUN_TAG_T4, SPLIT_TAG_L2, SPLIT_TAG_L3, Scratch,
+    BLK_SLOT, BLOCK_SAMPLES, GROUP_SAMPLES, LosslessCodec, MAX_BLOCK_BYTES, MAX_RADIX10_RUN,
+    MAX_SPLIT_BYTES, PlaneSpec, RADIX10_RUN_TAG, RADIX10_SPLIT_TAG, SPLIT_BLOCKS_TAG, Scratch,
 };
 
 struct BlockStats {
@@ -56,10 +56,10 @@ fn encode_simple_block(codec: LosslessCodec, s: &[u8], p: &[u8], out: &mut [u8])
     let n = s.len();
     let q = n / 4;
     let h = n / 2;
-    let allow_base = codec != LosslessCodec::L1;
+    let allow_base = codec != LosslessCodec::PredictiveBlocks;
     let allow_radix = matches!(
         codec,
-        LosslessCodec::L3 | LosslessCodec::T3 | LosslessCodec::T4
+        LosslessCodec::Radix10 | LosslessCodec::Radix10ShortTail | LosslessCodec::RowRuns
     );
 
     if st.all_eq_pred {
@@ -114,12 +114,12 @@ fn encode_simple_block(codec: LosslessCodec, s: &[u8], p: &[u8], out: &mut [u8])
 
 fn encode_top_block(codec: LosslessCodec, s: &[u8], p: &[u8], out: &mut [u8]) -> (usize, u8) {
     let (cost, tag) = encode_simple_block(codec, s, p, out);
-    if tag == 8 && codec != LosslessCodec::L1 {
+    if tag == 8 && codec != LosslessCodec::PredictiveBlocks {
         let mut split_buf = [0u8; MAX_SPLIT_BYTES];
-        split_buf[0] = if codec == LosslessCodec::L2 {
-            SPLIT_TAG_L2
+        split_buf[0] = if codec == LosslessCodec::SplitBlocks {
+            SPLIT_BLOCKS_TAG
         } else {
-            SPLIT_TAG_L3
+            RADIX10_SPLIT_TAG
         };
         let mut pos = 1;
         for g in 0..4 {
@@ -166,10 +166,10 @@ pub(super) fn encode_plane(
     let out_cap = out.as_ref().map_or(usize::MAX, |o| o.len());
     let blocks_per_row = usize::from(width) / BLOCK_SAMPLES;
     let zero_row = [0u8; BLOCK_SAMPLES];
-    let is_t4 = codec == LosslessCodec::T4;
-    let max_run = blocks_per_row.min(usize::from(MAX_RUN_T4));
+    let supports_radix10_runs = codec == LosslessCodec::RowRuns;
+    let max_run = blocks_per_row.min(usize::from(MAX_RADIX10_RUN));
 
-    if is_t4 {
+    if supports_radix10_runs {
         scratch
             .prepare_encode(blocks_per_row)
             .map_err(|()| Status::OutOfMemory)?;
@@ -183,7 +183,7 @@ pub(super) fn encode_plane(
             None
         };
 
-        if !is_t4 {
+        if !supports_radix10_runs {
             for c in 0..blocks_per_row {
                 let mut tmp = [0u8; MAX_BLOCK_BYTES];
                 let s = &row[c * BLOCK_SAMPLES..][..BLOCK_SAMPLES];
@@ -230,7 +230,7 @@ pub(super) fn encode_plane(
                 let header_start = *io_pos;
                 advance_checked(io_pos, 2 + 27 * run, out_cap)?;
                 if let Some(o) = out.as_deref_mut() {
-                    o[header_start] = RUN_TAG_T4;
+                    o[header_start] = RADIX10_RUN_TAG;
                     o[header_start + 1] = run as u8;
                     let mut p = header_start + 2;
                     for k in 0..run {

@@ -1,0 +1,84 @@
+Rust SDK: sending and receiving video
+====================================
+
+Start with the sender and receiver example in ../crates/prism-sdk/src/lib.rs.
+It creates two identities, binds the receiver, and sends a generated frame
+using CodecKind::Lossless. For a network session, replace loopback with the
+receiver's address and use persistent paired identities.
+
+Choose the frame API that matches your input:
+
+  i422    VideoFrame, Sender::send_frame, Receiver::recv_frame
+  nv12    FrameBuffer, Sender::send_frame_buffer, Receiver::recv_frame_buffer
+
+For protocol primitives, see ../crates/prism/src/lib.rs. Operating system I/O
+lives in ../crates/prism-platform/src/lib.rs.
+
+Ownership and lifetime
+----------------------
+
+Give each mutable protocol context one owner. The protocol layer takes its time from the caller.
+If responders share Admission, synchronize access and route retransmissions to the session that
+cached the response.
+
+A session lends its media context after establishment and during rekey. The agreed parameters
+from the active session apply until rekey is confirmed. A receive callback borrows the strip for
+that call. With ingest_owned, return the completed strip through recycle_strip when finished.
+For inter-coded strips, report decode results with the matching frame and strip IDs.
+
+Buffers and errors
+------------------
+
+Sizes are in bytes unless the declaration specifies another unit. Supply separate input and
+output slices unless the API allows overlap. Session::on_hello_init returns
+HelloInitOutcome::Retry(len) for a cookie challenge. Send the returned bytes as a retry
+response.
+
+Time and I/O
+------------
+
+Pass a caller-owned AtomicBool to Sender::connect_interruptible or
+BoundReceiver::accept_interruptible to cancel a handshake. Set it from another thread.
+Cancellation takes effect at a UDP poll boundary and returns SdkError::Handshake.
+
+Use monotonic nanoseconds from one clock per context. Drive session ticks and receive expiry in
+the event loop. The platform adapter provides clock::monotonic_ns. Its UDP API distinguishes
+Timeout, Empty, Truncated, and Datagram. Pass Some(0) to receive_timeout for a no-wait poll.
+ReceiveBatch::pop borrows the payload until the next mutable batch operation. An oversized UDP
+send can return Status::MessageTooLarge.
+
+Use the identity adapter to save a key without overwriting an existing file. It creates private
+files on Unix. On Windows, use a private parent directory because the file inherits its
+permissions.
+
+Send, receive, and store NV12
+-----------------------------
+
+For the native lossless profile, select PixelFormat::Nv12 at both endpoints. Use
+Sender::connect_with_pixel_format and Receiver::bind_with_pixel_format. Send and receive with
+send_frame_buffer and recv_frame_buffer.
+
+Use PxvWriter::create_with_pixel_format and write_frame_buffer to record packed NV12. Read it
+with PxvReader::read_frame_buffer. The SDK's planar VideoFrame uses PixelFormat::I422 and
+Y || U || V order. FrameBuffer also describes tightly packed P010 and P210. Codec support
+depends on the profile and backend. See compatibility.txt for platform limits.
+
+Adaptive video transport
+------------------------
+
+- Display. Poll with recv_frame(0) or recv_frame_buffer(0). Configure the deadline with
+  set_frame_policy. HoldPrevious fills missing strips from the last displayed picture. Call
+  expire_before to discard older pictures.
+- External decode. Call finish_access_unit(unit, decoded) after each decode attempt. It recycles
+  the payload even if feedback fails. To manage the steps independently, use report_decode and
+  recycle_access_unit. For inter-coded streams, report the result before receiving the next
+  unit.
+- External encode. Call prepare_access_unit before encoding and honor its IDR request. Apply
+  rate_recommendation when rate control is active. Check max_access_unit_bytes before sending.
+  If a unit is rejected after the encoder advanced its prediction chain, send an IDR before
+  resuming inter pictures.
+- Pacing. Use set_pacing_mbps within the negotiated ceiling. With rate control enabled, feedback
+  polling can adjust the rate. Read active_pacing_mbps for the current rate and
+  last_access_unit_pacing_mbps for the last external unit.
+
+For changes to CLI tokens and Rust names, see migration.txt.

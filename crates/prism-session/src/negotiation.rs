@@ -302,9 +302,9 @@ pub fn negotiate(
         && (width != 1920
             || height != 1080
             || strip_count != 9
-            || geometry_id != GeometryId::Standard)
+            || geometry_id != GeometryId::EvenRowBoundaries)
     {
-        common_profiles &= !(1 << protocol::CodecProfile::T4 as u8);
+        common_profiles &= !(1 << protocol::CodecProfile::Lossless as u8);
     }
     if common_profiles == 0 {
         return Err(Status::P3Negotiation);
@@ -354,12 +354,12 @@ mod tests {
     use prism_core::protocol::CodecProfile;
 
     #[test]
-    fn literal_t4_video_tuples_negotiate_without_conversion() {
+    fn literal_lossless_video_tuples_negotiate_without_conversion() {
         const NV12: &[u8] = b"\x01\x02\x03\x00\x02\x01\x00\x03\x02\x00\x08\x04\x09\x07\x80\x04\x38\x00\x3c\x00\x01\x02\x05\x02\x09\x00\x06\x02\x05\x6e";
-        const YUV422P: &[u8] = b"\x01\x02\x03\x00\x02\x01\x00\x03\x02\x00\x08\x04\x09\x07\x80\x04\x38\x00\x3c\x00\x01\x00\x05\x02\x09\x01\x06\x02\x05\x6e";
+        const PLANAR_422: &[u8] = b"\x01\x02\x03\x00\x02\x01\x00\x03\x02\x00\x08\x04\x09\x07\x80\x04\x38\x00\x3c\x00\x01\x00\x05\x02\x09\x01\x06\x02\x05\x6e";
         for (bytes, format, geometry) in [
-            (NV12, PixelFormat::Nv12, GeometryId::Standard),
-            (YUV422P, PixelFormat::Yuv422p, GeometryId::T3T4),
+            (NV12, PixelFormat::Nv12, GeometryId::EvenRowBoundaries),
+            (PLANAR_422, PixelFormat::I422, GeometryId::ShortTail),
         ] {
             let source = decode(bytes).unwrap();
             let sink = Params {
@@ -384,12 +384,12 @@ mod tests {
             role: Role::Sink,
             ..decode(NV12).unwrap()
         };
-        let yuv422p_source = decode(YUV422P).unwrap();
+        let planar_source = decode(PLANAR_422).unwrap();
         assert_eq!(
             Err(Status::P3Negotiation),
-            negotiate(&yuv422p_source, &nv12_sink, false)
+            negotiate(&planar_source, &nv12_sink, false)
         );
-        nv12_sink.geometry_id = GeometryId::T3T4;
+        nv12_sink.geometry_id = GeometryId::ShortTail;
         assert_eq!(
             Err(Status::P3Negotiation),
             negotiate(
@@ -407,14 +407,14 @@ mod tests {
         Params {
             version: protocol::P3_VERSION,
             role,
-            codec_profiles: (1 << CodecProfile::Avc422 as u8) | (1 << CodecProfile::T4 as u8),
+            codec_profiles: (1 << CodecProfile::Avc422 as u8) | (1 << CodecProfile::Lossless as u8),
             width: 1920,
             height: 1080,
             fps_num: 60,
             fps_den: 1,
-            pixfmt: PixelFormat::Yuv422p,
+            pixfmt: PixelFormat::I422,
             strip_count: 9,
-            geometry_id: GeometryId::Standard,
+            geometry_id: GeometryId::EvenRowBoundaries,
             mtu_width: protocol::P2_DEFAULT_MTU_WIDTH,
             pacing_open_mbps: 350,
             pacing_steady_mbps: 250,

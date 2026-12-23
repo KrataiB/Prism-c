@@ -156,7 +156,7 @@ impl VideoFormat {
             ));
         }
         let (bytes_per_sample, chroma_height) = match format.pixel_format {
-            PixelFormat::Yuv422p => (1, h),
+            PixelFormat::I422 => (1, h),
             PixelFormat::Nv12 => (1, h / 2),
             PixelFormat::P010Le => (2, h / 2),
             PixelFormat::P210Le => (2, h),
@@ -194,7 +194,7 @@ mod tests {
             color_range: ColorRange::Full,
         };
         for (pixel_format, luma, chroma) in [
-            (PixelFormat::Yuv422p, 32, 32),
+            (PixelFormat::I422, 32, 32),
             (PixelFormat::Nv12, 32, 16),
             (PixelFormat::P010Le, 64, 32),
             (PixelFormat::P210Le, 64, 64),

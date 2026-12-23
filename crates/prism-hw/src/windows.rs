@@ -4,8 +4,8 @@
 //! `windows` crate. Hardware transforms are preferred; the software MFT is the
 //! fallback, so the same code runs on any Windows install.
 //!
-//! All `unsafe` calls are bounded to the COM/Media Foundation boundaries below,
-//! with safety justifications per `rules/project.md`.
+//! `MFTEnumEx` returns an array allocated by COM. Release the activation
+//! references and free the array with `CoTaskMemFree` after enumeration.
 
 use std::sync::OnceLock;
 
@@ -253,7 +253,7 @@ impl VtEncoder {
         ))
     }
 
-    /// Encodes one 8-bit `yuv422p` frame as an Annex B access unit.
+    /// Encodes one 8-bit planar YCbCr 4:2:2 frame as an Annex B access unit.
     ///
     /// # Errors
     /// [`VtError::InvalidConfig`] on geometry mismatch or
@@ -273,7 +273,7 @@ impl VtEncoder {
             self.configure()?;
         }
         let t0 = std::time::Instant::now();
-        crate::nv12::from_yuv422p(frame, &mut self.nv12)?;
+        crate::nv12::from_i422(frame, &mut self.nv12)?;
         let sample = create_sample(&self.nv12)?;
         // SAFETY: `sample` carries the initialized NV12 bytes created above.
         unsafe {
@@ -560,7 +560,7 @@ fn decoded_frame(mft: &IMFTransform, sample: &IMFSample) -> Result<VideoFrame, V
     let pts = u32::try_from((i128::from(time) * 90 + 5_000) / 10_000)
         .map_err(|_| VtError::Codec("decoded sample time exceeds SDK range".to_owned()))?;
     let bytes = sample_bytes(sample)?;
-    crate::nv12::to_yuv422p(&bytes, width, height, pts)
+    crate::nv12::to_i422(&bytes, width, height, pts)
         .ok_or_else(|| VtError::Codec("invalid decoded NV12 frame".to_owned()))
 }
 
@@ -639,15 +639,15 @@ mod tests {
     fn nv12_conversion_preserves_luma_and_chroma_row_pairs() {
         let frame = VideoFrame::synthetic_1080p(0);
         let mut nv12 = Vec::new();
-        crate::nv12::from_yuv422p(&frame, &mut nv12).unwrap();
+        crate::nv12::from_i422(&frame, &mut nv12).unwrap();
         assert_eq!(nv12.len(), 1920 * 1080 + 2 * 960 * 540);
-        let back = crate::nv12::to_yuv422p(&nv12, 1920, 1080, 0).expect("nv12 conversion");
+        let back = crate::nv12::to_i422(&nv12, 1920, 1080, 0).expect("nv12 conversion");
         assert_eq!(back.y, frame.y);
         assert_eq!(back.u[..960], frame.u[..960]);
 
         let small = VideoFrame::blank(320, 240, 42).expect("blank");
-        crate::nv12::from_yuv422p(&small, &mut nv12).unwrap();
-        let small_back = crate::nv12::to_yuv422p(&nv12, 320, 240, 42).expect("320x240 nv12");
+        crate::nv12::from_i422(&small, &mut nv12).unwrap();
+        let small_back = crate::nv12::to_i422(&nv12, 320, 240, 42).expect("320x240 nv12");
         assert_eq!(
             (small_back.width, small_back.height, small_back.pts_90khz),
             (320, 240, 42)

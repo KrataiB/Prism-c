@@ -1,0 +1,98 @@
+Send video between two computers
+================================
+
+Use two computers on the same IPv4 LAN. Send a test pattern, save 60 frames as a PXV recording,
+and inspect the result on the receiver.
+
+Install the CLI
+---------------
+
+Install Rust and clone Prism (../README.md, "Try it on one machine") on both computers. From
+each checkout, run:
+
+    cargo install --locked --path apps/prism-cli
+
+Make sure Cargo's bin directory is on PATH. Install ffmpeg on the sender to import a video file
+and ffplay on the receiver to watch a recording.
+
+Pair the computers
+------------------
+
+Run prism identity show on each computer. Exchange the printed public keys and keep each
+identity file private. Replace the placeholders with those keys.
+
+    # Receiver
+    prism pair --peer-pub SENDER_PUBLIC_KEY
+
+    # Sender
+    prism pair --peer-pub RECEIVER_PUBLIC_KEY
+
+Compare the displayed six-digit codes. If they match, substitute that code in both commands and
+save the peers.
+
+    # Receiver
+    prism pair --save camera --peer-pub SENDER_PUBLIC_KEY --confirm CODE
+
+    # Sender
+    prism pair --save studio --peer-pub RECEIVER_PUBLIC_KEY --confirm CODE
+
+Send a test pattern
+-------------------
+
+Use a fresh working directory under visual-test-out/ for each machine's output. Allow inbound
+UDP port 5290 on the receiver. Start the receiver first.
+
+    prism recv --from camera --codec lossless --frames 60 --output received.pxv
+
+On the sender, substitute the receiver's LAN IPv4 address for RECEIVER_IP.
+
+    prism send --to studio --peer RECEIVER_IP:5290 --codec lossless --synthetic --frames 60
+
+The receiver prints received 60 frames. Run prism info received.pxv to confirm the dimensions,
+frame rate, and frame count. To watch the result, run prism play received.pxv.
+
+To use DNS-SD discovery, add --advertise studio on the receiver and run prism discover on the
+sender. Omit --peer when the name is unique and matches the saved peer. Use the explicit IPv4
+address if discovery fails.
+
+Send a video file
+-----------------
+
+On the sender, convert the file to a 1080p PXV source first. Use --fps 60 to set the recording's
+nominal frame rate.
+
+    prism pack --input source.mp4 --output source.pxv --fps 60
+
+Start a fresh receiver, then send the PXV file from the source machine.
+
+    # Receiver
+    prism recv --from camera --codec lossless --fps 60 --output clip.pxv
+
+    # Sender
+    prism send --to studio --peer RECEIVER_IP:5290 --codec lossless --input source.pxv
+
+Run prism play clip.pxv on the receiver to watch the clip.
+
+Select a pixel format:
+
+The default is 8-bit planar YCbCr 4:2:2 (--pix-format i422). To use 8-bit NV12, pass
+--pix-format nv12 to pack, recv, and send. Keep the codec and pixel format matched at both
+endpoints.
+
+Connect OBS or FFmpeg
+---------------------
+
+Follow the bridge guide (obs-ffmpeg.txt) for OBS over SRT or FFmpeg and VLC over RTP.
+
+Troubleshooting
+---------------
+
+Sender times out
+    Start the receiver first. Check inbound UDP port 5290 and confirm that the
+    saved names point to the public keys you exchanged.
+
+P3_ERR_NEGOTIATION
+    Match the codec, pixel format, and frame rate on both endpoints.
+
+Dropped frames on Linux loopback
+    Check that the system allows a 4 MiB UDP receive buffer.

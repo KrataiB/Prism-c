@@ -1,0 +1,52 @@
+Compatibility and test coverage
+===============================
+
+Connecting two endpoints
+------------------------
+
+Prism speaks its own UDP protocol. Both endpoints must agree on codec, pixel
+format, and frame rate. The native lossless profile uses different strip
+layouts for i422 and NV12. Set the same format on both sides. For CLI and
+Rust name changes that preserve wire IDs and PXV v1 files, see migration.txt.
+
+NDI endpoints cannot connect directly. For H.264 applications that support
+SRT or RTP, see obs-ffmpeg.txt.
+
+Hardware codec backends
+-----------------------
+
+  macOS     VideoToolbox       H.264 and HEVC tests, including opt-in UHD runs.
+  Windows   Media Foundation   CI tests available software transforms.
+  Linux     V4L2 M2M           Build coverage; encoding and decoding need a
+                               compatible device.
+
+A platform build does not establish hardware support on any given machine.
+
+Recorded results for v0.2.0
+---------------------------
+
+The tagged revision passed the workspace build and test matrix on Ubuntu,
+macOS, and Windows. The Ubuntu jobs also checked the CLI quick start and
+FFmpeg bridge. These results do not certify later revisions.
+
+  Lossless   CLI and SDK loopback. Mixed-revision transfers between the
+             rewrite build recorded in v0.2.0 and fef5c4d matched PXV bytes,
+             presentation timestamps, and identity readback in both layouts.
+  Bridge     H.264 over SRT and RTP on loopback: frame order, timestamps,
+             MP4 output, and process shutdown.
+  Players    Local OBS SRT loopback and VLC RTP playback on macOS.
+  Browser    Local hub viewer slots and a synthetic phone-monitor feed.
+
+The record leaves cross-host discovery, physical peers on wired and Wi-Fi
+networks, and a physical phone camera as open field checks. Full protocol
+conformance and routed-path MTU behavior remain unverified.
+
+References
+----------
+
+  CI run: https://github.com/KrataiB/Prism-c/actions/runs/51311832372
+  Tagged test setup and historical measurements:
+  https://github.com/KrataiB/Prism-c/blob/v0.2.0/docs/interop-compatibility.md#streaming-rewrite-results
+
+For current checks see ../CONTRIBUTING.md. The wire, codec, and storage
+fixtures are listed in ../tests/fixtures/README.txt.

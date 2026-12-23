@@ -3,14 +3,14 @@
 //! Layout (all multi-byte integers big-endian):
 //! - Bytes `0..4`: magic `b"PXV1"`
 //! - Bytes `4..6`: format version (`u16`, currently `1`)
-//! - Byte `6`: pixel format (`0` = planar 8-bit 4:2:2 `yuv422p`, `2` = `nv12`)
+//! - Byte `6`: pixel format (`0` = 8-bit planar YCbCr 4:2:2, `2` = NV12)
 //! - Byte `7`: flags (`0`; reserved bits must be zero)
 //! - Bytes `8..10`: picture width (`u16`, nonzero even)
 //! - Bytes `10..12`: picture height (`u16`, nonzero even)
 //! - Bytes `12..14`: `fps_num` (`u16`, nonzero)
 //! - Bytes `14..16`: `fps_den` (`u16`, nonzero)
 //! - Bytes `16..20`: `frame_count` (`u32`)
-//! - Bytes `20..24`: `frame_bytes` (`u32`, `width * height * 2` for `yuv422p`,
+//! - Bytes `20..24`: `frame_bytes` (`u32`, `width * height * 2` for planar 4:2:2,
 //!   `width * height * 3/2` for `nv12`)
 //! - Bytes `24..32`: reserved zeros
 //! - Followed by `frame_count` records: `pts_90khz: u32 BE` + `[u8; frame_bytes]`.
@@ -50,11 +50,11 @@ pub struct PxvHeader {
 }
 
 impl PxvHeader {
-    /// Creates a validated v1 `yuv422p` header.
+    /// Creates a validated v1 header for 8-bit planar YCbCr 4:2:2.
     ///
     /// # Errors
     /// [`SdkError::InvalidConfig`] when dimensions are zero/odd or fps is zero.
-    pub fn new_yuv422p(
+    pub fn new_i422(
         width: u16,
         height: u16,
         fps_num: u16,
@@ -67,11 +67,11 @@ impl PxvHeader {
             fps_num,
             fps_den,
             frame_count,
-            PixelFormat::Yuv422p,
+            PixelFormat::I422,
         )
     }
 
-    /// Creates a validated v1 header for `yuv422p` or `nv12`.
+    /// Creates a validated v1 header for 8-bit planar YCbCr 4:2:2 or NV12.
     ///
     /// # Errors
     /// Returns [`SdkError::InvalidConfig`] on unsupported format, invalid geometry
@@ -84,9 +84,9 @@ impl PxvHeader {
         frame_count: u32,
         pixfmt: PixelFormat,
     ) -> Result<Self> {
-        if !matches!(pixfmt, PixelFormat::Nv12 | PixelFormat::Yuv422p) {
+        if !matches!(pixfmt, PixelFormat::Nv12 | PixelFormat::I422) {
             return Err(SdkError::InvalidConfig(
-                "unsupported pxv pixel format (expected yuv422p or nv12)",
+                "unsupported pxv pixel format (expected planar 4:2:2 or nv12)",
             ));
         }
         let format = VideoFormat::from_stream(width, height, fps_num, fps_den, pixfmt);
@@ -270,14 +270,14 @@ impl<R: Read> PxvReader<R> {
     /// # Errors
     /// Returns [`SdkError`] on truncation or malformed payload.
     pub fn read_frame(&mut self) -> Result<Option<VideoFrame>> {
-        if self.header.pixfmt != PixelFormat::Yuv422p {
+        if self.header.pixfmt != PixelFormat::I422 {
             return Err(SdkError::InvalidConfig(
                 "use PxvReader::read_frame_buffer for NV12",
             ));
         }
         self.read_raw_frame()?
             .map(|(pts, data)| {
-                VideoFrame::from_tight_yuv422p(self.header.width, self.header.height, &data, pts)
+                VideoFrame::from_tight_i422(self.header.width, self.header.height, &data, pts)
             })
             .transpose()
     }
@@ -347,7 +347,7 @@ impl PxvWriter<BufWriter<File>> {
         fps_num: u16,
         fps_den: u16,
     ) -> Result<Self> {
-        Self::create_with_pixel_format(path, width, height, fps_num, fps_den, PixelFormat::Yuv422p)
+        Self::create_with_pixel_format(path, width, height, fps_num, fps_den, PixelFormat::I422)
     }
 
     /// Creates a v1 recording in the selected format.
@@ -386,7 +386,7 @@ impl<W: Write + Seek> PxvWriter<W> {
             height,
             fps_num,
             fps_den,
-            PixelFormat::Yuv422p,
+            PixelFormat::I422,
         )
     }
 
@@ -430,7 +430,7 @@ impl<W: Write + Seek> PxvWriter<W> {
     /// # Errors
     /// Returns [`SdkError`] on geometry mismatch or write error.
     pub fn write_frame(&mut self, frame: &VideoFrame) -> Result<()> {
-        if self.header.pixfmt != PixelFormat::Yuv422p
+        if self.header.pixfmt != PixelFormat::I422
             || frame.width != self.header.width
             || frame.height != self.header.height
         {
@@ -564,8 +564,8 @@ mod tests {
     fn pxv_round_trip_preserves_header_pts_and_pixels() {
         let mut buf = Cursor::new(Vec::new());
         let mut writer = PxvWriter::from_writer(&mut buf, 16, 4, 60, 1).unwrap();
-        let f0 = VideoFrame::from_tight_yuv422p(16, 4, &[0x11u8; 16 * 4 * 2], 0).unwrap();
-        let f1 = VideoFrame::from_tight_yuv422p(16, 4, &[0x7Au8; 16 * 4 * 2], 1500).unwrap();
+        let f0 = VideoFrame::from_tight_i422(16, 4, &[0x11u8; 16 * 4 * 2], 0).unwrap();
+        let f1 = VideoFrame::from_tight_i422(16, 4, &[0x7Au8; 16 * 4 * 2], 1500).unwrap();
         writer.write_frame(&f0).unwrap();
         writer.write_frame(&f1).unwrap();
         let hdr = writer.finish().unwrap();
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn pxv_decode_rejects_malformed_headers_and_truncation() {
-        let good = PxvHeader::new_yuv422p(16, 4, 50, 1, 1).unwrap().encode();
+        let good = PxvHeader::new_i422(16, 4, 50, 1, 1).unwrap().encode();
         assert!(PxvHeader::decode(&good).is_ok());
 
         let mut bad_magic = good;

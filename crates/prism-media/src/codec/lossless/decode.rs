@@ -1,9 +1,9 @@
-//! Decoder implementation for L1/L2/L3/T3/T4 (specification 6.6).
+//! Decoding for the native lossless strip codecs (specification 6.6).
 
 use super::radix10::unpack_radix10_digits;
 use super::{
-    BLOCK_SAMPLES, GROUP_SAMPLES, LosslessCodec, MAX_RUN_T4, PlaneSpec, RUN_TAG_T4, SPLIT_TAG_L2,
-    SPLIT_TAG_L3, Scratch,
+    BLOCK_SAMPLES, GROUP_SAMPLES, LosslessCodec, MAX_RADIX10_RUN, PlaneSpec, RADIX10_RUN_TAG,
+    RADIX10_SPLIT_TAG, SPLIT_BLOCKS_TAG, Scratch,
 };
 
 fn decode_simple_block(
@@ -17,10 +17,10 @@ fn decode_simple_block(
     let n = dst.len();
     let q = n / 4;
     let h = n / 2;
-    let allow_base = codec != LosslessCodec::L1;
+    let allow_base = codec != LosslessCodec::PredictiveBlocks;
     let allow_radix = matches!(
         codec,
-        LosslessCodec::L3 | LosslessCodec::T3 | LosslessCodec::T4
+        LosslessCodec::Radix10 | LosslessCodec::Radix10ShortTail | LosslessCodec::RowRuns
     );
     debug_assert!(*io_pos <= input.len());
 
@@ -91,8 +91,8 @@ fn decode_simple_block(
     true
 }
 
-/// Decodes one plane row by row. Returns false on any malformed input or T4
-/// scratch allocation failure; the caller discards partial output.
+/// Decodes one plane row by row. Returns false on malformed input or scratch
+/// allocation failure. The caller discards partial output on failure.
 pub(super) fn decode_plane(
     codec: LosslessCodec,
     input: &[u8],
@@ -108,15 +108,15 @@ pub(super) fn decode_plane(
     } = spec;
     let blocks_per_row = usize::from(width) / BLOCK_SAMPLES;
     let zero_row = [0u8; BLOCK_SAMPLES];
-    let is_t4 = codec == LosslessCodec::T4;
-    let is_l2_family = codec == LosslessCodec::L2;
-    let is_l3_family = matches!(
+    let supports_radix10_runs = codec == LosslessCodec::RowRuns;
+    let supports_split_blocks = codec == LosslessCodec::SplitBlocks;
+    let supports_radix10 = matches!(
         codec,
-        LosslessCodec::L3 | LosslessCodec::T3 | LosslessCodec::T4
+        LosslessCodec::Radix10 | LosslessCodec::Radix10ShortTail | LosslessCodec::RowRuns
     );
-    let max_k = u8::try_from(blocks_per_row.min(usize::from(MAX_RUN_T4))).unwrap();
+    let max_k = u8::try_from(blocks_per_row.min(usize::from(MAX_RADIX10_RUN))).unwrap();
 
-    if is_t4 && scratch.prepare_decode(blocks_per_row).is_err() {
+    if supports_radix10_runs && scratch.prepare_decode(blocks_per_row).is_err() {
         return false;
     }
 
@@ -137,7 +137,7 @@ pub(super) fn decode_plane(
             let tag = input[*io_pos];
             *io_pos += 1;
 
-            if is_t4 && tag == RUN_TAG_T4 {
+            if supports_radix10_runs && tag == RADIX10_RUN_TAG {
                 if *io_pos >= input.len() {
                     return false;
                 }
@@ -174,15 +174,17 @@ pub(super) fn decode_plane(
             });
             let dst = &mut row[c * BLOCK_SAMPLES..][..BLOCK_SAMPLES];
 
-            if (is_l2_family && tag == SPLIT_TAG_L2) || (is_l3_family && tag == SPLIT_TAG_L3) {
+            if (supports_split_blocks && tag == SPLIT_BLOCKS_TAG)
+                || (supports_radix10 && tag == RADIX10_SPLIT_TAG)
+            {
                 for g in 0..4 {
                     if *io_pos >= input.len() {
                         return false;
                     }
                     let group_tag = input[*io_pos];
                     *io_pos += 1;
-                    if (is_l2_family && group_tag == SPLIT_TAG_L2)
-                        || (is_l3_family && group_tag == SPLIT_TAG_L3)
+                    if (supports_split_blocks && group_tag == SPLIT_BLOCKS_TAG)
+                        || (supports_radix10 && group_tag == RADIX10_SPLIT_TAG)
                     {
                         return false;
                     }
@@ -197,7 +199,7 @@ pub(super) fn decode_plane(
                         return false;
                     }
                 }
-                if is_t4 {
+                if supports_radix10_runs {
                     scratch.cur_tags[c] = 0;
                 }
                 c += 1;
@@ -207,12 +209,12 @@ pub(super) fn decode_plane(
             if !decode_simple_block(codec, tag, input, io_pos, pred, dst) {
                 return false;
             }
-            if is_t4 {
+            if supports_radix10_runs {
                 scratch.cur_tags[c] = if tag >= 9 { tag } else { 0 };
             }
             c += 1;
         }
-        if is_t4 {
+        if supports_radix10_runs {
             scratch.prev_tags[..blocks_per_row]
                 .copy_from_slice(&scratch.cur_tags[..blocks_per_row]);
         }

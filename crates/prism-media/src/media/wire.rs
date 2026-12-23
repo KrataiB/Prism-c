@@ -670,7 +670,7 @@ mod tests {
         let bad = Header {
             msg_type: MsgType::DATA.0,
             flags: protocol::flags::ENCRYPTED,
-            codec_profile: protocol::CodecProfile::T4 as u8,
+            codec_profile: protocol::CodecProfile::Lossless as u8,
             mtu_width: 1390,
             strip_size: 100,
             ..Header::default()
@@ -785,7 +785,7 @@ mod tests {
                         } else {
                             0
                         },
-                    codec_profile: protocol::CodecProfile::T4 as u8,
+                    codec_profile: protocol::CodecProfile::Lossless as u8,
                     session_id: 0xCAFE_BABE,
                     frame_id: 42,
                     pts_90khz: 63_000,

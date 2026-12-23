@@ -2,7 +2,7 @@
 //!
 //! Distinguishes timeouts, empty datagrams, truncated datagrams (`MSG_TRUNC`
 //! via `socket2::recv_from_vectored_with_flags` on every platform), successful
-//! payloads, and I/O errors, matching `docs/api-contracts.md`.
+//! payloads, and I/O errors, matching `docs/rust-sdk.txt`.
 
 use core::cell::Cell;
 use core::mem::MaybeUninit;

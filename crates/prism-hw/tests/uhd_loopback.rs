@@ -52,7 +52,7 @@ fn video_uhd_round_trip(width: u16, height: u16) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let codec = CodecKind::External {
         profile: profile.prism_profile(),
-        geometry_id: GeometryId::Standard,
+        geometry_id: GeometryId::EvenRowBoundaries,
         pixel_format: format.pixel_format,
         max_unit_bytes: 2_835_600,
     };
@@ -131,7 +131,7 @@ fn videotoolbox_sustained_prism_loopback() {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let codec = CodecKind::External {
         profile: profile.prism_profile(),
-        geometry_id: GeometryId::Standard,
+        geometry_id: GeometryId::EvenRowBoundaries,
         pixel_format: profile.prism_pixel_format(),
         max_unit_bytes: 2_835_600,
     };

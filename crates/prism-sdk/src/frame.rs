@@ -9,14 +9,14 @@ use crate::FrameBuffer;
 use crate::error::{Result, SdkError};
 
 pub(crate) fn nv12_strip_ranges(strip_id: u8) -> Result<(Range<usize>, Range<usize>)> {
-    let g = geometry::strip_geom(GeometryId::Standard, strip_id)?;
+    let g = geometry::strip_geom(GeometryId::EvenRowBoundaries, strip_id)?;
     let w = usize::from(geometry::WIDTH_1080P);
     let y = usize::from(g.row_start) * w..usize::from(g.row_end) * w;
     let uv = y.start / 2..y.end / 2;
     Ok((y, uv))
 }
 
-/// Owned 8-bit planar YUV 4:2:2 picture (`yuv422p`).
+/// Owned 8-bit planar YCbCr 4:2:2 picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoFrame {
     pub width: u16,
@@ -67,12 +67,7 @@ impl VideoFrame {
     ///
     /// # Errors
     /// [`SdkError::InvalidConfig`] when dimensions or buffer length do not match 4:2:2.
-    pub fn from_tight_yuv422p(
-        width: u16,
-        height: u16,
-        data: &[u8],
-        pts_90khz: u32,
-    ) -> Result<Self> {
+    pub fn from_tight_i422(width: u16, height: u16, data: &[u8], pts_90khz: u32) -> Result<Self> {
         let w = usize::from(width);
         let h = usize::from(height);
         let cw = w / 2;
@@ -80,7 +75,7 @@ impl VideoFrame {
         let c_len = cw * h;
         if data.len() != y_len + 2 * c_len {
             return Err(SdkError::InvalidConfig(
-                "raw yuv422p buffer length mismatch",
+                "raw planar 4:2:2 buffer length mismatch",
             ));
         }
         Self::from_planes(
@@ -95,7 +90,7 @@ impl VideoFrame {
 
     /// Serializes the frame as tightly packed `Y || U || V`.
     #[must_use]
-    pub fn to_tight_yuv422p(&self) -> Vec<u8> {
+    pub fn to_tight_i422(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.y.len() + self.u.len() + self.v.len());
         out.extend_from_slice(&self.y);
         out.extend_from_slice(&self.u);

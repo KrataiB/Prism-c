@@ -430,7 +430,7 @@ fn sender_loop(
             let id = KeyIdentity::from_secret_hex(hub_rx_secret).map_err(|e| e.to_string())?;
             let peer = parse_public_key_hex(device_send_public).map_err(|e| e.to_string())?;
             let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-            let cfg = StreamConfig::default_1080p60(bind, id, peer, CodecKind::T4);
+            let cfg = StreamConfig::default_1080p60(bind, id, peer, CodecKind::Lossless);
             let mut rx = Receiver::bind_and_accept(cfg).map_err(|e| e.to_string())?;
             status.sender_connected.store(true, Ordering::Relaxed);
             println!("slot sender: device connected on UDP {port}");
@@ -474,7 +474,7 @@ fn viewer_loop(
             let id = KeyIdentity::from_secret_hex(hub_tx_secret).map_err(|e| e.to_string())?;
             let peer = parse_public_key_hex(device_view_public).map_err(|e| e.to_string())?;
             let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-            let mut cfg = StreamConfig::default_1080p60(bind, id, peer, CodecKind::T4);
+            let mut cfg = StreamConfig::default_1080p60(bind, id, peer, CodecKind::Lossless);
             cfg.peer_addr = Some(addr);
             let mut tx = Sender::connect(cfg).map_err(|e| e.to_string())?;
             status.viewer_connected.store(true, Ordering::Relaxed);
@@ -862,7 +862,7 @@ fn build_cfg(
     };
     let peer_pub = f.get("peer-pub").ok_or("--peer-pub PUB_HEX missing")?;
     let pubkey = parse_public_key_hex(peer_pub).map_err(|e| e.to_string())?;
-    let mut cfg = StreamConfig::default_1080p60(bind, id, pubkey, CodecKind::T4);
+    let mut cfg = StreamConfig::default_1080p60(bind, id, pubkey, CodecKind::Lossless);
     cfg.peer_addr = peer;
     Ok(cfg)
 }

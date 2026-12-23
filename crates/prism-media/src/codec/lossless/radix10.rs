@@ -1,4 +1,4 @@
-//! Radix-10 decimal lane packing and unpacking for L3/T3/T4 (specification 6.6).
+//! Radix-10 lane packing and unpacking (specification 6.6).
 
 const POW10: [u32; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
 

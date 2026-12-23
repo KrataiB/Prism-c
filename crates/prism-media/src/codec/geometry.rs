@@ -19,36 +19,33 @@ pub const STRIPS_1080P: u8 = protocol::P1_MAX_STRIPS;
 /// Default staggered refresh period K (6.4).
 pub const DEFAULT_REFRESH_K: u8 = 8;
 
-/// Maximum encoded strip size for L1, L2 and L3 (6.6): `3 + 144 * 60 * 65`,
-/// where 144 is the tallest standard-geometry strip and 60 the luma block
-/// count per 1920-pixel row.
-pub const L2_MAX_STRIP_BYTES: usize = 561_603;
+/// Maximum encoded planar strip size for the even-row table, in bytes.
+pub const EVEN_ROWS_PLANAR_MAX_STRIP_BYTES: usize = 561_603;
 
-/// Maximum encoded strip size for T3 and T4 (6.6): `3 + 149 * 60 * 65`, where
-/// 149 is the tallest T3/T4 strip.
-pub const T3_MAX_STRIP_BYTES: usize = 581_103;
+/// Maximum encoded planar strip size for the short-tail table, in bytes.
+pub const SHORT_TAIL_PLANAR_MAX_STRIP_BYTES: usize = 581_103;
 
 /// Native lossless codec registry (6.6). The numeric values are not carried on
 /// the wire; the strip header magic is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LosslessCodec {
-    L1 = 0,
-    L2 = 1,
-    L3 = 2,
-    T3 = 3,
-    T4 = 4,
+    PredictiveBlocks = 0,
+    SplitBlocks = 1,
+    Radix10 = 2,
+    Radix10ShortTail = 3,
+    RowRuns = 4,
 }
 
 impl LosslessCodec {
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Some(Self::L1),
-            1 => Some(Self::L2),
-            2 => Some(Self::L3),
-            3 => Some(Self::T3),
-            4 => Some(Self::T4),
+            0 => Some(Self::PredictiveBlocks),
+            1 => Some(Self::SplitBlocks),
+            2 => Some(Self::Radix10),
+            3 => Some(Self::Radix10ShortTail),
+            4 => Some(Self::RowRuns),
             _ => None,
         }
     }
@@ -70,21 +67,20 @@ pub struct StripGeom {
     pub height: u16,
 }
 
-/// Section 6.2 row boundaries for AVC, L1, L2 and L3.
-const ROWS_STANDARD: [u16; STRIPS_1080P as usize + 1] =
+/// Section 6.2 row boundaries for AVC, Predictive Blocks, Split Blocks and Radix-10.
+const ROWS_EVEN_BOUNDARIES: [u16; STRIPS_1080P as usize + 1] =
     [0, 16, 144, 288, 416, 544, 688, 816, 944, 1080];
 
-/// Section 6.2 row boundaries for T3 and T4: the same 16-row head and 24-row
-/// tail with the middle redistributed.
-const ROWS_T3_T4: [u16; STRIPS_1080P as usize + 1] =
+/// 1080p luma row boundaries for the short-tail table.
+const ROWS_SHORT_TAIL: [u16; STRIPS_1080P as usize + 1] =
     [0, 16, 165, 313, 462, 610, 759, 907, 1056, 1080];
 
-/// Maximum encoded size across the Standard table's nine T4 NV12 strips.
-pub const T4_NV12_MAX_STRIP_BYTES: usize = {
+/// Maximum encoded size across the nine lossless NV12 strips.
+pub const LOSSLESS_NV12_MAX_STRIP_BYTES: usize = {
     let mut tallest = 0;
     let mut i = 0;
     while i < STRIPS_1080P as usize {
-        let height = ROWS_STANDARD[i + 1] - ROWS_STANDARD[i];
+        let height = ROWS_EVEN_BOUNDARIES[i + 1] - ROWS_EVEN_BOUNDARIES[i];
         if height > tallest {
             tallest = height;
         }
@@ -103,8 +99,8 @@ pub fn strip_geom(geom_id: GeometryId, strip_id: u8) -> Result<StripGeom> {
         return Err(Status::Invalid.into());
     }
     let table: &[u16; STRIPS_1080P as usize + 1] = match geom_id {
-        GeometryId::Standard => &ROWS_STANDARD,
-        GeometryId::T3T4 => &ROWS_T3_T4,
+        GeometryId::EvenRowBoundaries => &ROWS_EVEN_BOUNDARIES,
+        GeometryId::ShortTail => &ROWS_SHORT_TAIL,
     };
     let start = table[usize::from(strip_id)];
     let end = table[usize::from(strip_id) + 1];
@@ -115,23 +111,20 @@ pub fn strip_geom(geom_id: GeometryId, strip_id: u8) -> Result<StripGeom> {
     })
 }
 
-/// Geometry table a codec profile uses (6.1, 6.2): T4 uses the T3/T4 table;
-/// every other profile uses the standard table.
+/// Default geometry for a codec profile. The native lossless profile uses the short-tail
+/// table for planar 4:2:2 and selects the even-row table for NV12 separately.
 #[must_use]
 pub const fn geometry_for_profile(profile: CodecProfile) -> GeometryId {
-    if matches!(profile, CodecProfile::T4) {
-        GeometryId::T3T4
+    if matches!(profile, CodecProfile::Lossless) {
+        GeometryId::ShortTail
     } else {
-        GeometryId::Standard
+        GeometryId::EvenRowBoundaries
     }
 }
 
-/// Section 6.3 line-alignment check: a nonzero strip count, an even picture
-/// height and a known geometry table. For the 1080p nine-strip layout the
-/// table must also cover `[0, height]`.
-///
-/// Note: 6.2's T3/T4 boundaries include odd rows (165, 313, ...) although
-/// 6.3 asks for even boundaries; the 6.2 table is kept as normative.
+/// Checks for a nonzero strip count and an even picture height. For nine-strip
+/// 1080p video, the table must cover `[0, height]`. NV12 negotiation selects the
+/// even-row table so its chroma plane can use half-height row spans.
 #[must_use]
 pub const fn validate_geometry(geom_id: GeometryId, strip_count: u8, height: u16) -> bool {
     if strip_count == 0 || (height & 1) != 0 {
@@ -139,8 +132,8 @@ pub const fn validate_geometry(geom_id: GeometryId, strip_count: u8, height: u16
     }
     if height == HEIGHT_1080P && strip_count == STRIPS_1080P {
         let table: &[u16; STRIPS_1080P as usize + 1] = match geom_id {
-            GeometryId::Standard => &ROWS_STANDARD,
-            GeometryId::T3T4 => &ROWS_T3_T4,
+            GeometryId::EvenRowBoundaries => &ROWS_EVEN_BOUNDARIES,
+            GeometryId::ShortTail => &ROWS_SHORT_TAIL,
         };
         return table[0] == 0 && table[STRIPS_1080P as usize] == height;
     }
@@ -171,13 +164,16 @@ pub const fn should_code_idr(
     false
 }
 
-/// Worst-case encoded strip size for a native lossless codec (6.6): the
-/// L-family bound for L1/L2/L3, the T-family bound for T3/T4.
+/// Worst-case encoded planar strip size for a native lossless codec (6.6).
 #[must_use]
 pub const fn lossless_max_bytes(codec: LosslessCodec) -> usize {
     match codec {
-        LosslessCodec::L1 | LosslessCodec::L2 | LosslessCodec::L3 => L2_MAX_STRIP_BYTES,
-        LosslessCodec::T3 | LosslessCodec::T4 => T3_MAX_STRIP_BYTES,
+        LosslessCodec::PredictiveBlocks | LosslessCodec::SplitBlocks | LosslessCodec::Radix10 => {
+            EVEN_ROWS_PLANAR_MAX_STRIP_BYTES
+        }
+        LosslessCodec::Radix10ShortTail | LosslessCodec::RowRuns => {
+            SHORT_TAIL_PLANAR_MAX_STRIP_BYTES
+        }
     }
 }
 
@@ -186,22 +182,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_geometry_spans_for_the_standard_and_t3_t4_tables() {
-        let g0 = strip_geom(GeometryId::Standard, 0).unwrap();
+    fn strip_geometry_spans_for_both_tables() {
+        let g0 = strip_geom(GeometryId::EvenRowBoundaries, 0).unwrap();
         assert_eq!(0, g0.row_start);
         assert_eq!(16, g0.row_end);
         assert_eq!(16, g0.height);
 
-        let g8 = strip_geom(GeometryId::Standard, 8).unwrap();
+        let g8 = strip_geom(GeometryId::EvenRowBoundaries, 8).unwrap();
         assert_eq!(944, g8.row_start);
         assert_eq!(1080, g8.row_end);
 
-        let t1 = strip_geom(GeometryId::T3T4, 1).unwrap();
+        let t1 = strip_geom(GeometryId::ShortTail, 1).unwrap();
         assert_eq!(16, t1.row_start);
         assert_eq!(165, t1.row_end);
         assert_eq!(149, t1.height);
 
-        let t8 = strip_geom(GeometryId::T3T4, 8).unwrap();
+        let t8 = strip_geom(GeometryId::ShortTail, 8).unwrap();
         assert_eq!(1056, t8.row_start);
         assert_eq!(1080, t8.row_end);
         assert_eq!(24, t8.height);
@@ -209,7 +205,7 @@ mod tests {
 
     #[test]
     fn strip_geometry_tables_are_contiguous_and_cover_the_picture() {
-        for geom in [GeometryId::Standard, GeometryId::T3T4] {
+        for geom in [GeometryId::EvenRowBoundaries, GeometryId::ShortTail] {
             let mut previous_end = 0u16;
             let mut total = 0usize;
             for b in 0..STRIPS_1080P {
@@ -228,21 +224,21 @@ mod tests {
     fn strip_geometry_rejects_unknown_strip_ids() {
         assert_eq!(
             Err(Status::Invalid.into()),
-            strip_geom(GeometryId::Standard, STRIPS_1080P)
+            strip_geom(GeometryId::EvenRowBoundaries, STRIPS_1080P)
         );
         assert_eq!(
             Err(Status::Invalid.into()),
-            strip_geom(GeometryId::T3T4, 255)
+            strip_geom(GeometryId::ShortTail, 255)
         );
     }
 
     #[test]
     fn validate_geometry_requires_even_heights_and_a_known_geometry() {
-        assert!(validate_geometry(GeometryId::Standard, 9, 1080));
-        assert!(validate_geometry(GeometryId::T3T4, 9, 1080));
-        assert!(!validate_geometry(GeometryId::Standard, 9, 1081));
-        assert!(!validate_geometry(GeometryId::Standard, 0, 1080));
-        assert!(validate_geometry(GeometryId::Standard, 1, 720));
+        assert!(validate_geometry(GeometryId::EvenRowBoundaries, 9, 1080));
+        assert!(validate_geometry(GeometryId::ShortTail, 9, 1080));
+        assert!(!validate_geometry(GeometryId::EvenRowBoundaries, 9, 1081));
+        assert!(!validate_geometry(GeometryId::EvenRowBoundaries, 0, 1080));
+        assert!(validate_geometry(GeometryId::EvenRowBoundaries, 1, 720));
     }
 
     #[test]
@@ -259,33 +255,51 @@ mod tests {
 
     #[test]
     fn lossless_max_bytes_bounds_and_registry_values() {
-        assert_eq!(561_603, L2_MAX_STRIP_BYTES);
-        assert_eq!(581_103, T3_MAX_STRIP_BYTES);
-        assert_eq!(3 + 144 * 60 * 65, L2_MAX_STRIP_BYTES);
-        assert_eq!(3 + 149 * 60 * 65, T3_MAX_STRIP_BYTES);
+        assert_eq!(561_603, EVEN_ROWS_PLANAR_MAX_STRIP_BYTES);
+        assert_eq!(581_103, SHORT_TAIL_PLANAR_MAX_STRIP_BYTES);
+        assert_eq!(3 + 144 * 60 * 65, EVEN_ROWS_PLANAR_MAX_STRIP_BYTES);
+        assert_eq!(3 + 149 * 60 * 65, SHORT_TAIL_PLANAR_MAX_STRIP_BYTES);
 
-        assert_eq!(L2_MAX_STRIP_BYTES, lossless_max_bytes(LosslessCodec::L1));
-        assert_eq!(L2_MAX_STRIP_BYTES, lossless_max_bytes(LosslessCodec::L2));
-        assert_eq!(L2_MAX_STRIP_BYTES, lossless_max_bytes(LosslessCodec::L3));
-        assert_eq!(T3_MAX_STRIP_BYTES, lossless_max_bytes(LosslessCodec::T3));
-        assert_eq!(T3_MAX_STRIP_BYTES, lossless_max_bytes(LosslessCodec::T4));
+        assert_eq!(
+            EVEN_ROWS_PLANAR_MAX_STRIP_BYTES,
+            lossless_max_bytes(LosslessCodec::PredictiveBlocks)
+        );
+        assert_eq!(
+            EVEN_ROWS_PLANAR_MAX_STRIP_BYTES,
+            lossless_max_bytes(LosslessCodec::SplitBlocks)
+        );
+        assert_eq!(
+            EVEN_ROWS_PLANAR_MAX_STRIP_BYTES,
+            lossless_max_bytes(LosslessCodec::Radix10)
+        );
+        assert_eq!(
+            SHORT_TAIL_PLANAR_MAX_STRIP_BYTES,
+            lossless_max_bytes(LosslessCodec::Radix10ShortTail)
+        );
+        assert_eq!(
+            SHORT_TAIL_PLANAR_MAX_STRIP_BYTES,
+            lossless_max_bytes(LosslessCodec::RowRuns)
+        );
         assert_eq!(None, LosslessCodec::from_u8(5));
         assert_eq!(Err(Status::Invalid), LosslessCodec::try_from(5));
-        assert_eq!(Ok(LosslessCodec::T4), LosslessCodec::try_from(4));
+        assert_eq!(Ok(LosslessCodec::RowRuns), LosslessCodec::try_from(4));
     }
 
     #[test]
-    fn geometry_for_profile_maps_t4_to_the_t3_t4_table() {
-        assert_eq!(GeometryId::T3T4, geometry_for_profile(CodecProfile::T4));
+    fn lossless_profile_uses_short_tail_geometry() {
+        assert_eq!(
+            GeometryId::ShortTail,
+            geometry_for_profile(CodecProfile::Lossless)
+        );
         for profile in [
             CodecProfile::Raw,
             CodecProfile::Avc422,
             CodecProfile::Hevc422,
-            CodecProfile::L3,
-            CodecProfile::L2,
+            CodecProfile::Radix10,
+            CodecProfile::SplitBlocks,
             CodecProfile::JpegXs422,
         ] {
-            assert_eq!(GeometryId::Standard, geometry_for_profile(profile));
+            assert_eq!(GeometryId::EvenRowBoundaries, geometry_for_profile(profile));
         }
     }
 }

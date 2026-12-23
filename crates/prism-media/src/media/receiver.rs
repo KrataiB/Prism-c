@@ -1034,7 +1034,7 @@ mod tests {
 
     #[test]
     fn owned_strip_survives_ring_reuse_and_can_be_recycled() {
-        let profile = CodecProfile::T4 as u8;
+        let profile = CodecProfile::Lossless as u8;
         let mut rx = Receiver::new(&cfg(profile, 1, 32)).unwrap();
         let mut keys = test_keys(SID);
         let flags = protocol::flags::AUTH | protocol::flags::ENCRYPTED;

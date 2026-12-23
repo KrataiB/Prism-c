@@ -1,16 +1,14 @@
-# Agent instructions
+# Working on Prism
 
-Before planning, editing, reviewing, or running project commands, read
-`rules/project.md` from the repository root and apply the shared project rules.
-Read it in full even when another instruction file links here.
-
-For protocol behavior, read the relevant clauses of `prism-specification.md`.
-For an implementation change, inspect its public declarations, callers, and
-tests first.
-For tooling or build changes, inspect the root `Cargo.toml`, the crate
-`Cargo.toml` files, `rust-toolchain.toml`, and the applicable files under
-`tools/` and `.github/`.
-
-`rules/project.md` is the authoritative policy. Tool-specific instruction files
-are loaders, not independent policies. See `rules/README.md` for compatibility
-and explicit loading instructions for other clients.
+- Work on `main`. Inspect the working tree first and preserve uncommitted work.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for crate boundaries, safety and tests.
+  Read declarations, callers and tests before changing behavior. For build or CI
+  work, inspect the affected manifests, toolchain, scripts and workflows.
+- Preserve public contracts, wire bytes, external identifiers and recording
+  layouts. Check literal fixtures against the target revision, not just an
+  archived specification. Keep real keys, pairing records and captures private.
+- Run tests and verification only in GitHub Actions. Report the exact revision
+  and any missing, skipped or failed checks. Do not infer hardware support.
+- Ask before committing, pushing, publishing, sending external messages,
+  enabling hooks or changing remote protections. Confirm published revisions
+  on `main` and verify enforcement before reporting it as active.

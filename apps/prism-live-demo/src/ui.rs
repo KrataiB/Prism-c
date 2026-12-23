@@ -257,9 +257,9 @@ impl DemoApp {
                                     self.settings.resolution == Resolution::FullHd,
                                     |ui| {
                                         for (codec, name) in [
-                                            (CodecKind::T4, "T4"),
-                                            (CodecKind::L3, "L3"),
-                                            (CodecKind::L2, "L2"),
+                                            (CodecKind::Lossless, "Lossless"),
+                                            (CodecKind::Radix10, "Radix-10"),
+                                            (CodecKind::SplitBlocks, "Split Blocks"),
                                             (CodecKind::Raw, "Raw"),
                                         ] {
                                             ui.selectable_value(

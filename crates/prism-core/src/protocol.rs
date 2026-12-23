@@ -110,9 +110,9 @@ wire_enum! {
         Raw = 0x0,
         Avc422 = 0x1,
         Hevc422 = 0x2,
-        T4 = 0x3,
-        L3 = 0x4,
-        L2 = 0x5,
+        Lossless = 0x3,
+        Radix10 = 0x4,
+        SplitBlocks = 0x5,
         /// Pure-Rust JPEG XS (ISO/IEC 21122) 8-bit 4:2:2 intra strips (extension).
         JpegXs422 = 0x6,
         /// Apple `ProRes` 422 Standard whole-frame access units (extension).
@@ -125,9 +125,9 @@ impl CodecProfile {
     pub const ALL_MASK: u16 = (1 << Self::Raw as u16)
         | (1 << Self::Avc422 as u16)
         | (1 << Self::Hevc422 as u16)
-        | (1 << Self::T4 as u16)
-        | (1 << Self::L3 as u16)
-        | (1 << Self::L2 as u16)
+        | (1 << Self::Lossless as u16)
+        | (1 << Self::Radix10 as u16)
+        | (1 << Self::SplitBlocks as u16)
         | (1 << Self::JpegXs422 as u16)
         | (1 << Self::ProRes422 as u16);
 }
@@ -286,10 +286,11 @@ wire_enum! {
     /// Pixel formats in `VIDEO_FORMAT` (8.7).
     #[derive(Default)]
     pub enum PixelFormat {
+        /// 8-bit planar YCbCr 4:2:2, in Y, Cb, Cr plane order.
         #[default]
-        Yuv422p = 0,
+        I422 = 0,
         P210Le = 1,
-        /// 8-bit bi-planar 4:2:0 (`nv12`, supported by T4 and H.264 paths).
+        /// 8-bit biplanar 4:2:0, supported by the native lossless and H.264 profiles.
         Nv12 = 2,
         /// 10-bit bi-planar 4:2:0 (`p010le`, extension for HEVC Main10 paths).
         P010Le = 3,
@@ -300,10 +301,11 @@ wire_enum! {
     /// Strip geometry IDs (6.2).
     #[derive(Default)]
     pub enum GeometryId {
-        /// Standard 1080p row table, including T4 NV12.
+        /// 1080p table with even row boundaries, including lossless NV12.
         #[default]
-        Standard = 0,
-        T3T4 = 1,
+        EvenRowBoundaries = 0,
+        /// 1080p table with a 24-row final strip.
+        ShortTail = 1,
     }
 }
 
@@ -322,7 +324,7 @@ mod tests {
     fn wire_enum_try_from_matches_from_u8() {
         assert_eq!(Ok(CipherSuite::IkAesGcm), CipherSuite::try_from(0x01));
         assert_eq!(Err(Status::Invalid), CipherSuite::try_from(0x00));
-        assert_eq!(Ok(GeometryId::T3T4), GeometryId::try_from(1));
+        assert_eq!(Ok(GeometryId::ShortTail), GeometryId::try_from(1));
         assert_eq!(Err(Status::Invalid), GeometryId::try_from(2));
         assert_eq!(0xFF, CodecProfile::ALL_MASK);
         assert_eq!(Ok(CodecProfile::JpegXs422), CodecProfile::try_from(0x06));

@@ -1,5 +1,5 @@
-//! Fuzzes the L1/L2/L3/T3/T4 lossless strip decoder with arbitrary bytes into
-//! fixed, valid output geometry.
+//! Exercises native lossless strip decoders with arbitrary input bytes and
+//! fixed output geometry.
 #![cfg_attr(feature = "harness", no_main)]
 
 // Without the `harness` feature this is an ordinary (inert) program, so
@@ -25,7 +25,7 @@ mod harness {
         let Some(codec) = LosslessCodec::from_u8(codec_byte % 5) else {
             return;
         };
-        let Ok(geom) = strip_geom(GeometryId::Standard, strip_id) else {
+        let Ok(geom) = strip_geom(GeometryId::EvenRowBoundaries, strip_id) else {
             return;
         };
         let width = 1920usize;

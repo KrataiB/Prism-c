@@ -1,51 +1,92 @@
-# Prism
+# Prism — low-latency video over IP
 
-<a name="prism-protocol-rust-reference-implementation"></a>
+Prism is a Rust protocol, command-line tool, and SDK for moving live video
+between computers on a local network. The goal is to build an **open-source
+alternative to NDI** for live production: send a feed from one machine, bring
+it into a switcher on another, or record it without losing the original pixel
+values.
 
-Prism is a set of Rust tools for live video production and monitoring on a
-local network. A source computer can send a live feed to a second workstation
-so an operator can watch it or save a recording while the source keeps running.
+Prism uses its own UDP protocol. It does not send or receive NDI streams.
+For applications that already speak SRT or RTP, the H.264 bridge connects
+Prism to OBS Studio, FFmpeg, and VLC without a Prism-specific plugin.
 
-The goal is to make that setup easy to start and check, with a short delay
-between sending a picture and seeing it at the other end. The first test uses
-a generated pattern so you can tell whether video arrived before adding your
-own footage. Use the lossless video mode when you need to preserve the source
-picture, or connect an existing OBS Studio or FFmpeg workflow through the bridge.
+[Get started](docs/getting-started.txt) · [OBS and FFmpeg](docs/obs-ffmpeg.txt) · [Rust SDK](docs/rust-sdk.txt) · [Compatibility](docs/compatibility.txt)
+
+## Choose a video path
+
+| What you want to do | What to use |
+| --- | --- |
+| Preserve 8-bit video samples across the network | [Native lossless transport](docs/getting-started.txt) with planar 4:2:2 (`i422`) or 4:2:0 (`nv12`) |
+| Move an existing H.264 feed between production tools | [SRT or RTP bridge](docs/obs-ffmpeg.txt) with FFmpeg stream copy |
+| Preview a phone camera on a Mac | [Browser camera demo](docs/phone-camera.txt) over the same Wi-Fi network |
+| Build a sender, receiver, or recorder in Rust | [SDK example](crates/prism-sdk/src/lib.rs) and [frame handling](docs/rust-sdk.txt) |
+
+### Lossless video between two computers
+
+The native lossless codec divides a 1920 × 1080 picture into nine horizontal
+strips. Each strip can be decoded independently. With strip-level XOR repair,
+the receiver can reconstruct one missing data packet in a strip when it has
+the parity packet and the other data packets. If the frame deadline arrives
+first, a preview application can reuse the missing regions from the previous
+picture. A recorder can instead check whether the frame is complete.
+
+For a 1080p60 workflow, pair the endpoints once, then send a test pattern
+or a recording. PXV files store video samples and presentation timestamps.
+Use `prism pack` to import a source, `prism info` to inspect a recording,
+and `prism play` to watch it. Lossless transport preserves the samples you
+send; converting a source to another pixel format can change them.
+
+### OBS Studio, FFmpeg, and VLC
+
+For example, a production computer can send H.264 from OBS over SRT to a
+Prism ingest bridge. At the far end, an export bridge can deliver the same
+encoded video over RTP to VLC. The bridges change the transport without
+re-encoding the video.
+
+```text
+OBS Studio  -- SRT -->  Prism ingest  -- Prism/UDP -->  Prism export  -- RTP -->  VLC
+```
+
+The [bridge guide](docs/obs-ffmpeg.txt) covers both directions, including
+listener settings, ports, and the SDP file for RTP playback.
 
 ## Try it on one machine
 
-Install [Rust through rustup](https://rustup.rs/) and use a GitHub account
-with access to this repository. Clone the source and run the local test.
+Install [Rust with rustup](https://rustup.rs/), then run:
 
 ```sh
 git clone https://github.com/KrataiB/Prism-c.git
 cd Prism-c
-cargo run --locked --release -p prism-cli -- selftest --codec t4 --frames 4
+cargo run --locked --release -p prism-cli -- selftest --codec lossless --frames 4
 ```
 
-Look for `Prism selftest [PASS]` and `4/4 complete`. The test sends four
-generated frames over loopback and compares the received pixels with the
-source. Rust is enough to run it.
+## Send video over the LAN
 
-For a versioned source archive, see [Releases](https://github.com/KrataiB/Prism-c/releases).
+[Install the CLI and pair the computers](docs/getting-started.txt) first.
+The commands below use `camera` for the saved sender and `studio` for the
+saved receiver. Start the receiver first, then replace `RECEIVER_IP` with
+its LAN address on the sender.
 
-<a name="live-phone-camera"></a>
+```sh
+# Receiver
+prism recv --from camera --codec lossless --frames 60 --output received.pxv
 
-## Use Prism
+# Sender
+prism send --to studio --peer RECEIVER_IP:5290 --codec lossless --synthetic --frames 60
+```
 
-- [Send video between two computers](docs/getting-started.md). Start with a test pattern, then send a video file.
-- [Connect OBS or FFmpeg](docs/bridge.md). Use SRT or RTP for H.264 video.
-- [Try the phone camera demo](docs/phone-camera.md). Open a camera link on the phone and watch the preview on a Mac.
+To find an advertised receiver by name, use `prism discover`. Discovery helps
+locate a peer; it does not replace verifying the pairing code.
 
-Start with wired IPv4 for computer-to-computer streaming. See
-[what has been tested](docs/interop-compatibility.md) for platform results and
-open field checks.
+## Development status
 
-<a name="architecture"></a>
-<a name="build--test"></a>
+Prism is under active development. The native lossless path targets 1080p.
+Hardware H.264 and HEVC support depends on the OS, driver, and device. The
+[compatibility notes](docs/compatibility.txt) distinguish recorded tests from
+open field checks, including cross-host discovery and physical camera input.
+They do not establish a latency or throughput guarantee for your network.
 
-## Project references
-
-- [Rust API contracts](docs/api-contracts.md) and [SDK migration guide](docs/adaptive-video-migration.md)
-- [Protocol specification](prism-specification.md), [compatibility](docs/compatibility.md), and [conformance scope](docs/conformance.md)
-- [Contributing](CONTRIBUTING.md), [security reporting](SECURITY.md), and [license](LICENSE)
+- [Rust SDK](docs/rust-sdk.txt) — ownership, frame buffers, deadlines, and pacing
+- [Migration guide](docs/migration.txt) — CLI tokens and Rust names for existing users
+- [Protocol specification, v0.2.0](https://github.com/KrataiB/Prism-c/blob/v0.2.0/prism-specification.md) — archived wire reference for that release
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Releases](https://github.com/KrataiB/Prism-c/releases) · [MIT license](LICENSE)

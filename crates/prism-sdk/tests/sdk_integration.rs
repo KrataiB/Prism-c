@@ -49,7 +49,106 @@ fn nv12_fixture(pts: u32, seed: u8) -> prism_sdk::FrameBuffer {
 }
 
 #[test]
-fn t4_nv12_udp_repairs_and_holds_expected_rows_with_original_pts() {
+fn cancelled_handshakes_release_the_bound_port() {
+    use prism_sdk::SdkError;
+    use std::sync::atomic::AtomicBool;
+
+    let (tx, tx_pub, rx, rx_pub) = identities();
+    let cfg = StreamConfig::default_1080p60(loopback(0), rx, tx_pub, CodecKind::Lossless);
+    let bound = Receiver::bind(cfg).unwrap();
+    let addr = loopback(bound.local_port().unwrap());
+    let mut cfg = StreamConfig::default_1080p60(loopback(0), tx, rx_pub, CodecKind::Lossless);
+    cfg.peer_addr = Some(addr);
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        Sender::connect_interruptible(cfg, &cancelled),
+        Err(SdkError::Handshake("handshake interrupted"))
+    ));
+    assert!(matches!(
+        bound.accept_interruptible(&cancelled),
+        Err(SdkError::Handshake("handshake interrupted"))
+    ));
+    let _rebound = std::net::UdpSocket::bind(addr).unwrap();
+}
+
+#[test]
+fn lossless_udp_preserves_packed_recordings() {
+    use prism_sdk::{PixelFormat, PxvReader, PxvWriter};
+    use std::io::Cursor;
+
+    const PTS: [u32; 3] = [913, 2413, 3913];
+    for format in [PixelFormat::I422, PixelFormat::Nv12] {
+        let mut source = Cursor::new(Vec::new());
+        let mut writer =
+            PxvWriter::from_writer_with_pixel_format(&mut source, 1920, 1080, 60, 1, format)
+                .unwrap();
+        for (index, pts) in PTS.into_iter().enumerate() {
+            if format == PixelFormat::Nv12 {
+                writer
+                    .write_frame_buffer(&nv12_fixture(pts, index as u8))
+                    .unwrap();
+            } else {
+                let mut frame = VideoFrame::blank(1920, 1080, pts).unwrap();
+                frame.y.fill(32 + index as u8);
+                frame.u.fill(79 + index as u8);
+                frame.v.fill(162 - index as u8);
+                writer.write_frame(&frame).unwrap();
+            }
+        }
+        let header = writer.finish().unwrap();
+        assert_eq!(header.frame_count, PTS.len() as u32);
+        let source = source.into_inner();
+        let mut reader = PxvReader::from_reader(source.as_slice()).unwrap();
+        let (tx_id, tx_pub, rx_id, rx_pub) = identities();
+        let cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, CodecKind::Lossless);
+        let bound = Receiver::bind_with_pixel_format(cfg, format).unwrap();
+        let mut cfg =
+            StreamConfig::default_1080p60(loopback(0), tx_id, rx_pub, CodecKind::Lossless);
+        cfg.peer_addr = Some(loopback(bound.local_port().unwrap()));
+        cfg.pacing_mbps = Some(100);
+        let receiver = thread::spawn(move || {
+            let mut output = Cursor::new(Vec::new());
+            let mut writer =
+                PxvWriter::from_writer_with_pixel_format(&mut output, 1920, 1080, 60, 1, format)
+                    .unwrap();
+            let mut rx = bound.accept().unwrap();
+            rx.set_frame_policy(
+                prism_sdk::FramePolicy::DropIncomplete,
+                Duration::from_secs(2),
+            );
+            for (index, pts) in PTS.into_iter().enumerate() {
+                let got = rx
+                    .recv_frame_buffer(2_000)
+                    .unwrap()
+                    .expect("missing picture");
+                assert!(got.is_complete());
+                assert_eq!(got.frame_id, index as u32);
+                assert_eq!(got.pts_90khz, pts);
+                assert_eq!(got.frame.pts_90khz(), pts);
+                writer.write_frame_buffer(&got.frame).unwrap();
+            }
+            assert!(rx.recv_frame_buffer(0).unwrap().is_none(), "extra picture");
+            assert_eq!(writer.finish().unwrap(), header);
+            output.into_inner()
+        });
+        let mut tx = Sender::connect_with_pixel_format(cfg, format).unwrap();
+        for (index, pts) in PTS.into_iter().enumerate() {
+            let frame = reader
+                .read_frame_buffer()
+                .unwrap()
+                .expect("truncated source");
+            assert_eq!(frame.pts_90khz(), pts);
+            assert_eq!(tx.send_frame_buffer(&frame).unwrap().frame_id, index as u32);
+        }
+        assert!(reader.read_frame_buffer().unwrap().is_none());
+        let output = receiver.join().unwrap();
+        tx.close();
+        assert!(output == source, "{format:?} PXV bytes or length changed");
+    }
+}
+
+#[test]
+fn lossless_nv12_udp_repairs_and_holds_expected_rows_with_original_pts() {
     use prism::media::wire::header_decode;
     use prism::protocol::MsgType;
     use prism_sdk::{FramePolicy, PixelFormat};
@@ -57,7 +156,7 @@ fn t4_nv12_udp_repairs_and_holds_expected_rows_with_original_pts() {
     use std::sync::{Arc, mpsc};
 
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, CodecKind::T4);
+    let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, CodecKind::Lossless);
     let bound = Receiver::bind_with_pixel_format(rx_cfg, PixelFormat::Nv12).unwrap();
     let sink_addr = loopback(bound.local_port().unwrap());
     let proxy = std::net::UdpSocket::bind(loopback(0)).unwrap();
@@ -113,7 +212,7 @@ fn t4_nv12_udp_repairs_and_holds_expected_rows_with_original_pts() {
                 .unwrap();
         }
     });
-    let mut tx_cfg = StreamConfig::default_1080p60(loopback(0), tx_id, rx_pub, CodecKind::T4);
+    let mut tx_cfg = StreamConfig::default_1080p60(loopback(0), tx_id, rx_pub, CodecKind::Lossless);
     tx_cfg.peer_addr = Some(proxy_addr);
     tx_cfg.pacing_mbps = Some(60);
     let mut tx = Sender::connect_with_pixel_format(tx_cfg, PixelFormat::Nv12).unwrap();
@@ -174,17 +273,18 @@ fn t4_nv12_udp_repairs_and_holds_expected_rows_with_original_pts() {
 }
 
 #[test]
-fn t4_nv12_and_planar_peers_reject_each_other_during_handshake() {
+fn lossless_peers_with_different_pixel_formats_reject_each_other() {
     use prism::types::Status;
     use prism_sdk::{PixelFormat, SdkError};
     for (source, sink) in [
-        (PixelFormat::Nv12, PixelFormat::Yuv422p),
-        (PixelFormat::Yuv422p, PixelFormat::Nv12),
+        (PixelFormat::Nv12, PixelFormat::I422),
+        (PixelFormat::I422, PixelFormat::Nv12),
     ] {
         let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-        let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, CodecKind::T4);
+        let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, CodecKind::Lossless);
         let bound = Receiver::bind_with_pixel_format(rx_cfg, sink).unwrap();
-        let mut tx_cfg = StreamConfig::default_1080p60(loopback(0), tx_id, rx_pub, CodecKind::T4);
+        let mut tx_cfg =
+            StreamConfig::default_1080p60(loopback(0), tx_id, rx_pub, CodecKind::Lossless);
         tx_cfg.peer_addr = Some(loopback(bound.local_port().unwrap()));
         tx_cfg.handshake_timeout_ms = 250;
         let recv = thread::spawn(move || bound.accept());
@@ -247,17 +347,17 @@ fn raw_codec_round_trip_is_lossless() {
 }
 
 #[test]
-fn l2_codec_round_trip_is_lossless() {
+fn split_blocks_round_trip_is_lossless() {
     let src = VideoFrame::synthetic_1080p(0);
-    let got = round_trip(CodecKind::L2, &src);
+    let got = round_trip(CodecKind::SplitBlocks, &src);
     assert!(got.is_complete());
     assert_eq!(0, got.frame.quality_against(&src).3);
 }
 
 #[test]
-fn l3_codec_round_trip_is_lossless() {
+fn radix10_round_trip_is_lossless() {
     let src = VideoFrame::synthetic_1080p(0);
-    let got = round_trip(CodecKind::L3, &src);
+    let got = round_trip(CodecKind::Radix10, &src);
     assert!(got.is_complete());
     assert_eq!(0, got.frame.quality_against(&src).3);
 }
@@ -267,8 +367,8 @@ fn external_access_unit_round_trip_after_receiver_pauses() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
     let codec = CodecKind::External {
         profile: prism_sdk::CodecProfile::Avc422,
-        geometry_id: prism_sdk::GeometryId::Standard,
-        pixel_format: prism_sdk::PixelFormat::Yuv422p,
+        geometry_id: prism_sdk::GeometryId::EvenRowBoundaries,
+        pixel_format: prism_sdk::PixelFormat::I422,
         max_unit_bytes: 1 << 20,
     };
     let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
@@ -307,7 +407,7 @@ fn external_session_survives_idle_then_times_out_and_can_reconnect() {
     let receiver_identity = || KeyIdentity::from_secret_bytes([5; 32]);
     let codec = |max_unit_bytes| CodecKind::External {
         profile: CodecProfile::Avc422,
-        geometry_id: GeometryId::Standard,
+        geometry_id: GeometryId::EvenRowBoundaries,
         pixel_format: PixelFormat::Nv12,
         max_unit_bytes,
     };
@@ -391,7 +491,7 @@ fn external_session_survives_idle_then_times_out_and_can_reconnect() {
 fn handshake_fails_on_wrong_peer_key() {
     let (tx_id, tx_pub, rx_id, _rx_pub) = identities();
     let (_, wrong_pub, _, _) = identities();
-    let codec = CodecKind::T4;
+    let codec = CodecKind::Lossless;
 
     let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
     let bound = Receiver::bind(rx_cfg).unwrap();
@@ -416,7 +516,7 @@ fn handshake_fails_on_wrong_peer_key() {
 #[test]
 fn burst_fec_falls_back_when_the_peer_is_xor_only() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let codec = CodecKind::T4;
+    let codec = CodecKind::Lossless;
     let mut rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
     rx_cfg.fec = prism_sdk::FecMode::StripXor;
     let bound = Receiver::bind(rx_cfg).unwrap();
@@ -447,7 +547,7 @@ fn burst_fec_falls_back_when_the_peer_is_xor_only() {
 #[test]
 fn zero_timeout_recv_frame_still_polls_queued_datagrams() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let codec = CodecKind::T4;
+    let codec = CodecKind::Lossless;
     let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
     let bound = Receiver::bind(rx_cfg).unwrap();
     let rx_addr = loopback(bound.local_port().unwrap());
@@ -483,7 +583,7 @@ fn zero_timeout_recv_frame_still_polls_queued_datagrams() {
 #[test]
 fn incomplete_frame_expires_and_reports_stats() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let codec = CodecKind::T4;
+    let codec = CodecKind::Lossless;
     let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
     let bound = Receiver::bind(rx_cfg).unwrap();
     let rx_addr = loopback(bound.local_port().unwrap());
@@ -528,11 +628,27 @@ fn key_identity_save_load_and_debug_redacts_secrets() {
     let path = dir.join("device.key");
 
     let created = KeyIdentity::load_or_generate(&path).unwrap();
-    let loaded = KeyIdentity::load_or_generate(&path).unwrap();
+    let loaded = prism_sdk::config::KeyIdentity::load_or_generate(&path).unwrap();
     assert_eq!(created.public_key(), loaded.public_key());
+    let public = loaded.public_hex();
+    assert_eq!(
+        prism_sdk::parse_public_key_hex(&public).unwrap(),
+        created.public_key()
+    );
+    assert_eq!(
+        prism_sdk::config::parse_public_key_hex(&public).unwrap(),
+        created.public_key()
+    );
+    let synthetic = "ab".repeat(32);
+    assert!(*prism_sdk::parse_psk_hex(&synthetic).unwrap() == [0xab; 32]);
+    assert!(*prism_sdk::config::parse_psk_hex(&synthetic).unwrap() == [0xab; 32]);
 
-    let cfg =
-        StreamConfig::default_1080p60(loopback(0), created, loaded.public_key(), CodecKind::T4);
+    let cfg = StreamConfig::default_1080p60(
+        loopback(0),
+        created,
+        loaded.public_key(),
+        CodecKind::Lossless,
+    );
     let dbg = format!("{cfg:?}");
     assert!(dbg.contains("local_fingerprint"));
     assert!(!dbg.contains(loaded.secret_hex().as_str()));
@@ -544,7 +660,7 @@ fn external_codec_allows_non_1080p_and_rejects_recv_frame() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
     let codec = CodecKind::External {
         profile: prism_sdk::CodecProfile::Avc422,
-        geometry_id: prism_sdk::GeometryId::Standard,
+        geometry_id: prism_sdk::GeometryId::EvenRowBoundaries,
         pixel_format: prism_sdk::PixelFormat::Nv12,
         max_unit_bytes: 1 << 20,
     };
@@ -582,7 +698,7 @@ fn external_codec_allows_non_1080p_and_rejects_recv_frame() {
 #[test]
 fn handshake_recovers_from_dropped_first_hello() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let codec = CodecKind::T4;
+    let codec = CodecKind::Lossless;
 
     let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
     let bound = Receiver::bind(rx_cfg).unwrap();
@@ -649,8 +765,8 @@ fn decode_failure_requests_recovery_before_next_send() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
     let codec = CodecKind::External {
         profile: prism_sdk::CodecProfile::Hevc422,
-        geometry_id: prism_sdk::GeometryId::Standard,
-        pixel_format: prism_sdk::PixelFormat::Yuv422p,
+        geometry_id: prism_sdk::GeometryId::EvenRowBoundaries,
+        pixel_format: prism_sdk::PixelFormat::I422,
         max_unit_bytes: 1 << 20,
     };
     let bound = Receiver::bind(StreamConfig::default_1080p60(
@@ -719,7 +835,7 @@ fn delayed_strip_round_trip(hold_previous: bool) {
     use std::sync::{Arc, mpsc};
 
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let codec = CodecKind::T4;
+    let codec = CodecKind::Lossless;
     let bound = Receiver::bind(StreamConfig::default_1080p60(
         loopback(0),
         rx_id,
@@ -825,7 +941,7 @@ fn delayed_strip_round_trip(hold_previous: bool) {
             let partial = rx.recv_frame(3000).unwrap().unwrap();
             assert_eq!(held_frame, partial.frame_id);
             assert_eq!(8, partial.completed_strips);
-            let geom = prism_sdk::GeometryId::T3T4;
+            let geom = prism_sdk::GeometryId::ShortTail;
             let (_, actual) = partial.frame.strip_view(geom, 8).unwrap();
             let (_, expected) = previous.strip_view(geom, 8).unwrap();
             assert_eq!(
@@ -863,8 +979,8 @@ fn adaptive_keyframe_arrives_before_expiry_without_raising_steady_pacing() {
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
     let codec = CodecKind::External {
         profile: prism_sdk::CodecProfile::Hevc422,
-        geometry_id: prism_sdk::GeometryId::Standard,
-        pixel_format: prism_sdk::PixelFormat::Yuv422p,
+        geometry_id: prism_sdk::GeometryId::EvenRowBoundaries,
+        pixel_format: prism_sdk::PixelFormat::I422,
         max_unit_bytes: 1 << 20,
     };
     let mut receiver_config = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
@@ -913,7 +1029,7 @@ fn adaptive_keyframe_arrives_before_expiry_without_raising_steady_pacing() {
     rx.join().unwrap();
 }
 
-/// Verify that the default display budget delivers consecutive T4 pictures.
+/// Verify that the default display budget delivers consecutive lossless pictures.
 #[test]
 fn software_codec_delivers_every_frame_with_the_default_budget() {
     let frames = [0, 1, 2].map(|index| {
@@ -925,7 +1041,7 @@ fn software_codec_delivers_every_frame_with_the_default_budget() {
         }
     });
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let codec = CodecKind::T4;
+    let codec = CodecKind::Lossless;
     let rx_cfg = StreamConfig::default_1080p60(loopback(0), rx_id, tx_pub, codec);
     let bound = Receiver::bind(rx_cfg).unwrap();
     let rx_addr = loopback(bound.local_port().unwrap());

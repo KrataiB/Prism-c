@@ -321,7 +321,7 @@ impl Receiver {
         Self::bind_inner(cfg, None)
     }
 
-    /// Binds a receiver with an explicit pixel format. T4 uses Standard
+    /// Binds a receiver with an explicit pixel format. The native lossless profile uses the even-row
     /// geometry for `Nv12` and delivers those pictures via [`Self::recv_frame_buffer`].
     ///
     /// # Errors
@@ -775,7 +775,7 @@ impl Receiver {
                 received.map_buffer(|picture| match picture {
                     Picture::Nv12(frame) => Ok(frame),
                     Picture::Planar(frame) => {
-                        FrameBuffer::new(self.format, frame.pts_90khz, frame.to_tight_yuv422p())
+                        FrameBuffer::new(self.format, frame.pts_90khz, frame.to_tight_i422())
                     }
                 })
             })
@@ -853,7 +853,7 @@ impl Receiver {
                     .received_at
                     .checked_add(frame.budget)
                     .unwrap_or_else(|| raw.received_at + Duration::from_secs(u64::from(u32::MAX)));
-                if self.codec.profile() == CodecProfile::T4 {
+                if self.codec.profile() == CodecProfile::Lossless {
                     let decoded = frame.decoded.take();
                     let pts = frame.pts_90khz;
                     let decoded = self.decode_arriving_strip(decoded, raw.strip, pts)?;
@@ -930,7 +930,7 @@ impl Receiver {
             Picture::Nv12(frame) => {
                 let (y_rows, uv_rows) = nv12_strip_ranges(strip.strip_id)?;
                 let (y, uv) = frame.planes_mut();
-                lossless::decode_t4_nv12(
+                lossless::decode_lossless_nv12(
                     strip.strip_id,
                     strip.data(),
                     &mut y[y_rows],

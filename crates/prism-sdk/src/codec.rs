@@ -1,4 +1,4 @@
-//! Codec trait and pure-Rust strip encoders/decoders (`Raw`, `L2`, `L3`, `T4`, and `JpegXs`).
+//! Codec trait and pure-Rust strip encoders/decoders (`Raw`, `SplitBlocks`, `Radix10`, `Lossless`, and `JpegXs`).
 
 use prism::codec::geometry::{self, LosslessCodec, StripGeom};
 use prism::codec::lossless;
@@ -16,7 +16,7 @@ pub trait VideoCodec: Send + Sync {
     fn geometry_id(&self) -> GeometryId;
     /// Negotiated pixel format identifier carried in P3 `VIDEO_FORMAT`.
     fn pixel_format(&self) -> PixelFormat {
-        PixelFormat::Yuv422p
+        PixelFormat::I422
     }
     /// Number of strips per video frame (`9` for strip codecs, `1` for whole-frame access units).
     fn strip_count(&self) -> u8 {
@@ -135,7 +135,7 @@ impl VideoCodec for RawCodec {
     }
 
     fn geometry_id(&self) -> GeometryId {
-        GeometryId::Standard
+        GeometryId::EvenRowBoundaries
     }
 
     fn max_strip_size(&self) -> u32 {
@@ -220,7 +220,7 @@ impl VideoCodec for RawCodec {
     }
 }
 
-/// Adapter for Prism's native lossless strip codecs (`L2`, `L3`, `T4`).
+/// Adapter for Prism's native lossless profiles (`SplitBlocks`, `Radix10`, `Lossless`).
 #[derive(Clone, Copy, Debug)]
 pub struct LosslessAdapter {
     profile: CodecProfile,
@@ -229,13 +229,13 @@ pub struct LosslessAdapter {
 }
 
 impl LosslessAdapter {
-    /// Constructs an adapter for `L2`, `L3`, or `T4`.
+    /// Constructs an adapter for `SplitBlocks`, `Radix10`, or `Lossless`.
     #[must_use]
     pub const fn new(profile: CodecProfile, codec: LosslessCodec) -> Self {
         Self {
             profile,
             codec,
-            pixel_format: PixelFormat::Yuv422p,
+            pixel_format: PixelFormat::I422,
         }
     }
 }
@@ -247,7 +247,7 @@ impl VideoCodec for LosslessAdapter {
 
     fn geometry_id(&self) -> GeometryId {
         match self.pixel_format {
-            PixelFormat::Nv12 => GeometryId::Standard,
+            PixelFormat::Nv12 => GeometryId::EvenRowBoundaries,
             _ => geometry::geometry_for_profile(self.profile),
         }
     }
@@ -258,7 +258,7 @@ impl VideoCodec for LosslessAdapter {
 
     fn max_strip_size(&self) -> u32 {
         match self.pixel_format {
-            PixelFormat::Nv12 => geometry::T4_NV12_MAX_STRIP_BYTES as u32,
+            PixelFormat::Nv12 => geometry::LOSSLESS_NV12_MAX_STRIP_BYTES as u32,
             _ => geometry::lossless_max_bytes(self.codec) as u32,
         }
     }
@@ -360,11 +360,11 @@ impl VideoCodec for JpegXsCodec {
     }
 
     fn geometry_id(&self) -> GeometryId {
-        GeometryId::Standard
+        GeometryId::EvenRowBoundaries
     }
 
     fn max_strip_size(&self) -> u32 {
-        geometry::T3_MAX_STRIP_BYTES as u32
+        geometry::SHORT_TAIL_PLANAR_MAX_STRIP_BYTES as u32
     }
 
     fn encode_strip(
@@ -508,10 +508,12 @@ impl VideoCodec for ExternalCodec {
 pub fn build_codec(kind: CodecKind) -> Result<Box<dyn VideoCodec>> {
     match kind {
         CodecKind::Raw => Ok(Box::new(RawCodec)),
-        CodecKind::L2 | CodecKind::L3 | CodecKind::T4 => Ok(Box::new(LosslessAdapter::new(
-            kind.profile(),
-            kind.lossless_codec().expect("native lossless codec"),
-        ))),
+        CodecKind::SplitBlocks | CodecKind::Radix10 | CodecKind::Lossless => {
+            Ok(Box::new(LosslessAdapter::new(
+                kind.profile(),
+                kind.lossless_codec().expect("native lossless codec"),
+            )))
+        }
         #[cfg(feature = "jpegxs")]
         CodecKind::JpegXs(cfg) => Ok(Box::new(JpegXsCodec::new(cfg)?)),
         CodecKind::External {
@@ -532,10 +534,13 @@ pub(crate) fn build_codec_for_format(
     kind: CodecKind,
     requested: Option<PixelFormat>,
 ) -> Result<Box<dyn VideoCodec>> {
-    if matches!((kind, requested), (CodecKind::T4, Some(PixelFormat::Nv12))) {
+    if matches!(
+        (kind, requested),
+        (CodecKind::Lossless, Some(PixelFormat::Nv12))
+    ) {
         return Ok(Box::new(LosslessAdapter {
-            profile: CodecProfile::T4,
-            codec: LosslessCodec::T4,
+            profile: CodecProfile::Lossless,
+            codec: LosslessCodec::RowRuns,
             pixel_format: PixelFormat::Nv12,
         }));
     }

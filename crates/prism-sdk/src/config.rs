@@ -23,12 +23,12 @@ use crate::error::{Result, SdkError};
 pub enum CodecKind {
     /// Uncompressed 8-bit 4:2:2 strips (lossless, ~2 Gbps at 1080p60).
     Raw,
-    /// Native lossless split-block codec L2.
-    L2,
-    /// Native lossless radix-10 codec L3.
-    L3,
-    /// Native lossless vertical-run codec T4.
-    T4,
+    /// Native lossless codec with split-block coding.
+    SplitBlocks,
+    /// Native lossless codec with radix-10 packing.
+    Radix10,
+    /// Native lossless coding with radix-10 runs.
+    Lossless,
     /// Pure-Rust ISO/IEC 21122 JPEG XS 8-bit 4:2:2 intra strips (visually lossless).
     #[cfg(feature = "jpegxs")]
     JpegXs(JpegXsConfig),
@@ -45,9 +45,9 @@ pub enum CodecKind {
 impl CodecKind {
     pub(crate) const fn lossless_codec(self) -> Option<geometry::LosslessCodec> {
         match self {
-            Self::L2 => Some(geometry::LosslessCodec::L2),
-            Self::L3 => Some(geometry::LosslessCodec::L3),
-            Self::T4 => Some(geometry::LosslessCodec::T4),
+            Self::SplitBlocks => Some(geometry::LosslessCodec::SplitBlocks),
+            Self::Radix10 => Some(geometry::LosslessCodec::Radix10),
+            Self::Lossless => Some(geometry::LosslessCodec::RowRuns),
             _ => None,
         }
     }
@@ -57,9 +57,9 @@ impl CodecKind {
     pub const fn profile(self) -> CodecProfile {
         match self {
             Self::Raw => CodecProfile::Raw,
-            Self::L2 => CodecProfile::L2,
-            Self::L3 => CodecProfile::L3,
-            Self::T4 => CodecProfile::T4,
+            Self::SplitBlocks => CodecProfile::SplitBlocks,
+            Self::Radix10 => CodecProfile::Radix10,
+            Self::Lossless => CodecProfile::Lossless,
             #[cfg(feature = "jpegxs")]
             Self::JpegXs(_) => CodecProfile::JpegXs422,
             Self::External { profile, .. } => profile,
@@ -92,7 +92,7 @@ impl CodecKind {
 pub struct JpegXsConfig {
     /// Quantization step with Annex H band weights and uniform rounding
     /// (`2` ≈ 45–51 dB Y / 45–56 dB UV, `3` ≈ 39–48 dB Y / 41–53 dB UV,
-    /// `4` ≈ 35–44 dB Y / 38–50 dB UV on 1080p `yuv422p` strips).
+    /// `4` ≈ 35–44 dB Y / 38–50 dB UV on 1080p planar 4:2:2 strips).
     pub quantization: u8,
     /// Horizontal DWT decomposition levels (`0..=5`, default `5`).
     pub levels_x: u8,
@@ -464,9 +464,86 @@ pub struct ReceiverStats {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_fec;
+    use super::{CodecKind, KeyIdentity, SdkError, StreamConfig, effective_fec};
     use prism::media::sender::FecMode;
-    use prism::protocol::{BurstGroupSize, capability};
+    use prism::protocol::{BurstGroupSize, CodecProfile, GeometryId, PixelFormat, capability};
+
+    fn valid_config() -> StreamConfig {
+        StreamConfig::default_1080p60(
+            ([127, 0, 0, 1], 0).into(),
+            KeyIdentity::from_secret_bytes([1; 32]),
+            KeyIdentity::from_secret_bytes([2; 32]).public_key(),
+            CodecKind::Lossless,
+        )
+    }
+
+    #[test]
+    fn stream_config_rejects_invalid_geometry_and_rates() {
+        let mut cfg = valid_config();
+        cfg.validate().unwrap();
+        for (width, height) in [
+            (0, 1080),
+            (1920, 0),
+            (1919, 1080),
+            (1920, 1079),
+            (3840, 2160),
+        ] {
+            (cfg.width, cfg.height) = (width, height);
+            assert!(matches!(cfg.validate(), Err(SdkError::InvalidConfig(_))));
+        }
+        let mut cfg = valid_config();
+        for (num, den) in [(0, 1), (60, 0)] {
+            (cfg.fps_num, cfg.fps_den) = (num, den);
+            assert!(matches!(cfg.validate(), Err(SdkError::InvalidConfig(_))));
+        }
+        let mut cfg = valid_config();
+        for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+            cfg.drop_rate = rate;
+            assert!(matches!(cfg.validate(), Err(SdkError::InvalidConfig(_))));
+        }
+        for rate in [0.0, 1.0] {
+            cfg.drop_rate = rate;
+            cfg.validate().unwrap();
+        }
+        cfg.pacing_mbps = Some(0);
+        assert!(matches!(cfg.validate(), Err(SdkError::InvalidConfig(_))));
+        cfg.pacing_mbps = Some(1);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn stream_config_enforces_mtu_and_external_capacity() {
+        let mut cfg = valid_config();
+        for mtu in [255, 8933] {
+            cfg.mtu_width = mtu;
+            assert!(matches!(cfg.validate(), Err(SdkError::InvalidConfig(_))));
+        }
+        for mtu in [256, 8932] {
+            cfg.mtu_width = mtu;
+            cfg.validate().unwrap();
+        }
+        cfg.mtu_width = 1390;
+        (cfg.width, cfg.height) = (3840, 2160);
+        let external = |max_unit_bytes| CodecKind::External {
+            profile: CodecProfile::Avc422,
+            geometry_id: GeometryId::EvenRowBoundaries,
+            pixel_format: PixelFormat::I422,
+            max_unit_bytes,
+        };
+        for size in [1, 2_843_940] {
+            cfg.codec = external(size);
+            cfg.validate().unwrap();
+        }
+        for size in [0, 2_843_941] {
+            cfg.codec = external(size);
+            assert!(matches!(cfg.validate(), Err(SdkError::InvalidConfig(_))));
+        }
+        cfg.codec = external(1);
+        for (width, height) in [(0, 2160), (3840, 0), (3839, 2160), (3840, 2159)] {
+            (cfg.width, cfg.height) = (width, height);
+            assert!(matches!(cfg.validate(), Err(SdkError::InvalidConfig(_))));
+        }
+    }
 
     #[test]
     fn burst_fec_requires_both_peers() {

@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -86,19 +88,41 @@ jobs:
         if: runner.os == 'Linux' && matrix.profile == 'release'
         shell: bash
         run: |
-          output="$(cargo run --locked --release -p prism-cli -- selftest --codec t4 --frames 4)"
+          output="$(cargo run --locked --release -p prism-cli -- selftest --codec lossless --frames 4)"
           printf '%s\n' "$output"
           [[ "$output" == *'Prism selftest [PASS]'* && "$output" == *'4/4 complete'* ]]
+
+      - name: Check Rust SDK documentation examples
+        if: runner.os == 'Linux' && matrix.profile == 'release'
+        shell: bash
+        run: |
+          cargo test --locked --release -p prism-sdk --doc -- --color never | tee "$RUNNER_TEMP/sdk-doc.log"
+          grep -E '^test .*src/lib.rs - \(line [0-9]+\) \.\.\. ok$' "$RUNNER_TEMP/sdk-doc.log"
 
       - name: Test (unit and integration, including real loopback UDP)
         shell: bash
         run: |
           if [ "${{ matrix.profile }}" = release ]; then
-            cargo test --locked --workspace --all-targets --release
+            cargo test --locked --workspace --all-targets --release -- --color never | tee "$RUNNER_TEMP/workspace.log"
           else
             # Real-time loopback tests share CPU with other debug tests otherwise.
             cargo test --locked --workspace --all-targets -- --test-threads=1
           fi
+
+      - name: Require executed contract tests
+        if: runner.os == 'Linux' && matrix.profile == 'release'
+        shell: bash
+        run: |
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
+            config::tests::stream_config_rejects_invalid_geometry_and_rates \
+            config::tests::stream_config_enforces_mtu_and_external_capacity \
+            cancelled_handshakes_release_the_bound_port \
+            key_identity_save_load_and_debug_redacts_secrets \
+            codec::lossless::tests::native_codec_fixture_streams_match_literal_bytes \
+            lossless_nv12_udp_repairs_and_holds_expected_rows_with_original_pts \
+            lossless_udp_preserves_packed_recordings \
+            pxv::tests::literal_pxv_v1_records_preserve_format_samples_and_pts \
+            pxv::tests::pxv_decode_rejects_malformed_headers_and_truncation
 
       - name: Test (JPEG XS feature)
         shell: bash
@@ -160,11 +184,10 @@ jobs:
       - name: Verify Cargo.lock after cache setup
         run: git diff --exit-code -- Cargo.lock
 
-      - name: Allow the RTP test receive buffer on the runner
+      - name: Allow the SDK receive buffer on the runner
         run: |
-          # Linux otherwise clamps SO_RCVBUF below the buffer requested by the fixture.
-          if [ "$(sysctl -n net.core.rmem_max)" -lt 2097152 ]; then
-            sudo sysctl -w net.core.rmem_max=2097152
+          if [ "$(sysctl -n net.core.rmem_max)" -lt 4194304 ]; then
+            sudo sysctl -w net.core.rmem_max=4194304
           fi
 
       - name: Build the release bridge CLI
@@ -181,6 +204,36 @@ jobs:
           python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe rtp --frames 60
           python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe rtp --frames 60 --mp4
           python3 -B tests/interop/verify_bridge_shutdown.py target/release/prism --ffmpeg ffmpeg
+
+      - name: Check lossless NV12 import, recording, and playback
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: python3 -B tests/interop/verify_lossless_nv12.py target/release/prism
+
+      - name: Check out the Prism v0.2.0 reference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 6e9cc0a15cd402bbe37c234fafcc835db85d1863
+          path: prism-reference
+          persist-credentials: false
+
+      - name: Verify CLI and SDK wire and PXV compatibility with v0.2.0
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/prism-interop.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mv prism-reference "$work/reference"
+          cargo build --locked --release --manifest-path "$work/reference/Cargo.toml" \
+            --target-dir "$work/target" -p prism-cli
+          export PRISM_REFERENCE="$work/target/release/prism"
+          export PRISM_INTEROP_DIR="$work"
+          python3 -B tests/interop/verify_mixed_revisions.py "$PRISM_REFERENCE" target/release/prism
+          cargo test --locked --release -p prism-sdk --test mixed_revisions -- \
+            --ignored --test-threads=1 --color never | tee "$work/results.log"
+          python3 -I tools/require-tests.py < "$work/results.log" \
+            sdk_to_reference_i422 sdk_to_reference_nv12 reference_to_sdk_i422 reference_to_sdk_nv12
 
   lint:
     name: format and clippy
@@ -199,7 +252,7 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   fuzz:
     name: fuzz harnesses (bounded)
@@ -216,7 +269,19 @@ jobs:
 
       - name: Build and run each harness for a bounded number of runs
         run: |
-          cargo build -p prism-fuzz --bins --features harness
+          cargo build --locked -p prism-fuzz --bins --features harness
           for bin in fuzz_p1_header fuzz_p2_header fuzz_lossless_decode fuzz_tlv_negotiation fuzz_annexb_split; do
             "target/debug/$bin" -artifact_prefix="$RUNNER_TEMP/" -runs=50000
           done
+
+  required:
+    name: Required checks
+    if: always()
+    needs: [build, lint, interop, bridge-interop, fuzz]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$RESULTS"

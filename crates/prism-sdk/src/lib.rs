@@ -5,34 +5,31 @@
 //!
 //! # Quickstart
 //!
-//! ```no_run
-//! use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+//! Bind the receiver before connecting the sender. Each endpoint owns its
+//! session on one thread. Use persistent, verified peer keys outside loopback.
+//!
+//! ```
+//! use std::net::{Ipv4Addr, SocketAddr};
 //! use prism_sdk::{CodecKind, KeyIdentity, Receiver, Sender, StreamConfig, VideoFrame};
 //!
 //! let tx_id = KeyIdentity::generate()?;
 //! let rx_id = KeyIdentity::generate()?;
 //! let (tx_pub, rx_pub) = (tx_id.public_key(), rx_id.public_key());
-//! let codec = CodecKind::T4;
+//! let codec = CodecKind::Lossless;
 //!
-//! let rx_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5290);
-//! let rx_cfg = StreamConfig::default_1080p60(rx_bind, rx_id, tx_pub, codec);
-//! let mut tx_cfg = StreamConfig::default_1080p60(
-//!     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-//!     tx_id,
-//!     rx_pub,
-//!     codec,
-//! );
-//! tx_cfg.peer_addr = Some(rx_bind);
+//! let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+//! let bound = Receiver::bind(StreamConfig::default_1080p60(bind, rx_id, tx_pub, codec))?;
+//! let mut tx_cfg = StreamConfig::default_1080p60(bind, tx_id, rx_pub, codec);
+//! tx_cfg.peer_addr = Some(SocketAddr::new(bind.ip(), bound.local_port()?));
 //!
-//! let rx_handle = std::thread::spawn(move || {
-//!     let mut receiver = Receiver::bind_and_accept(rx_cfg)?;
-//!     receiver.recv_frame(500)
-//! });
+//! let source = VideoFrame::synthetic_1080p(1);
+//! let rx_handle = std::thread::spawn(move || bound.accept()?.recv_frame(2_000));
 //! let mut sender = Sender::connect(tx_cfg)?;
-//! sender.send_frame(&VideoFrame::synthetic_1080p(0))?;
-//! if let Some(frame) = rx_handle.join().unwrap()? {
-//!     assert!(frame.is_complete());
-//! }
+//! sender.send_frame(&source)?;
+//! let received = rx_handle.join().unwrap()?.expect("timed out waiting for video");
+//! assert!(received.is_complete());
+//! assert_eq!(received.pts_90khz, source.pts_90khz);
+//! assert!(received.frame == source);
 //! # Ok::<(), prism_sdk::SdkError>(())
 //! ```
 
@@ -88,18 +85,19 @@ mod tests {
     }
 
     #[test]
-    fn sdk_end_to_end_lossless_t4_with_burst_fec_and_drop() {
+    fn sdk_lossless_with_burst_fec_and_drop() {
         let tx_id = KeyIdentity::generate().unwrap();
         let rx_id = KeyIdentity::generate().unwrap();
         let tx_pub = tx_id.public_key();
         let rx_pub = rx_id.public_key();
 
-        let rx_cfg = StreamConfig::default_1080p60(loopback_addr(0), rx_id, tx_pub, CodecKind::T4);
+        let rx_cfg =
+            StreamConfig::default_1080p60(loopback_addr(0), rx_id, tx_pub, CodecKind::Lossless);
         let bound = Receiver::bind(rx_cfg).unwrap();
         let rx_addr = loopback_addr(bound.local_port().unwrap());
 
         let mut tx_cfg =
-            StreamConfig::default_1080p60(loopback_addr(0), tx_id, rx_pub, CodecKind::T4);
+            StreamConfig::default_1080p60(loopback_addr(0), tx_id, rx_pub, CodecKind::Lossless);
         tx_cfg.peer_addr = Some(rx_addr);
         tx_cfg.drop_rate = 0.01;
 

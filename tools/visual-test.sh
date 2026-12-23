@@ -4,7 +4,7 @@
 # can see the moving test pattern with their own eyes.
 #
 # Usage:
-#   tools/visual-test.sh [--input FILE.mp4|.pxv] [--codec t4|auto|hevc422|h264]
+#   tools/visual-test.sh [--input FILE.mp4|.pxv] [--codec lossless|radix10|split-blocks|raw]
 #                        [--frames N] [--drop-rate P] [--release]
 #                        [--no-play] [--no-open]
 #
@@ -16,9 +16,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/debug/prism"
-PROFILE=debug
+PROFILE=dev
 INPUT=""
-CODEC="t4"
+CODEC="lossless"
 FRAMES=60
 DROP_RATE="0"
 PLAY=1
@@ -53,10 +53,7 @@ for tool in ffmpeg ffprobe; do
   }
 done
 
-if [ ! -x "$BIN" ]; then
-  echo "building prism-cli ($PROFILE)..."
-  (cd "$ROOT" && cargo build -p prism-cli --profile "$PROFILE")
-fi
+(cd "$ROOT" && cargo build --locked -p prism-cli --profile "$PROFILE")
 
 mkdir -p "$ROOT/visual-test-out"
 OUT="$(mktemp -d "$ROOT/visual-test-out/loopback.XXXXXX")"

@@ -1,8 +1,7 @@
 //! macOS `VideoToolbox` hardware encoder and decoder implementation.
 //!
-//! All `unsafe` calls in this module are strictly bounded to Apple `CoreMedia` /
-//! `CoreVideo` / `IOSurface` raw pointer boundaries required by `apple-cf` and
-//! `videotoolbox`, with explicit safety justifications per `rules/project.md`.
+//! Access pixel planes only while the backing surface is locked. Use each
+//! plane's actual row stride, which may include padding.
 
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -165,7 +164,7 @@ fn allocate_surface(
         })
 }
 
-/// Copies an 8-bit planar `yuv422p` [`VideoFrame`] into an owned `IOSurface`.
+/// Copies an 8-bit planar YCbCr 4:2:2 [`VideoFrame`] into an owned `IOSurface`.
 #[allow(unsafe_code)]
 fn upload_frame_to_surface(
     frame: &VideoFrame,
@@ -682,7 +681,7 @@ impl VtEncoder {
         Ok(range_changed || matrix_changed)
     }
 
-    /// Encodes one 8-bit `yuv422p` frame, optionally forcing an immediate IDR keyframe.
+    /// Encodes one 8-bit planar YCbCr 4:2:2 frame, optionally forcing an immediate IDR keyframe.
     ///
     /// # Errors
     /// Returns [`VtError`] on geometry mismatch or hardware encode failure.
@@ -768,7 +767,7 @@ impl VtEncoder {
 }
 
 /// Hardware `VideoToolbox` decoder converting Annex B H.264/HEVC access units back
-/// into 8-bit `yuv422p` [`VideoFrame`]s.
+/// into 8-bit planar YCbCr 4:2:2 [`VideoFrame`]s.
 pub struct VtDecoder {
     profile: VtProfile,
     output_range: ColorRange,

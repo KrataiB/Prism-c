@@ -29,10 +29,10 @@ use prism_sdk::{
 };
 use serde_json::json;
 
-use args::{CodecChoice, Opts, parse_opts};
+use args::{CodecChoice, Opts, parse_opts, pixel_format_name};
 use media_io::{
-    FfmpegReader, FrameSource, InputFrame, RemuxPipe, VideoSink, convert_pxv_frame, format_1080p,
-    has_ext, pixel_format_name, probe_fps, synthetic_frame,
+    FfmpegReader, FrameSource, InputFrame, RemuxPipe, VideoSink, convert_pxv_frame,
+    ffmpeg_pixel_format, format_1080p, has_ext, probe_fps, synthetic_frame,
 };
 use studio::{StudioOpts, run_studio};
 
@@ -42,14 +42,15 @@ fn usage() {
          Usage:\n  \
          prism identity [show|init|path] [--key-file PATH]\n  \
          prism pair --peer-pub PUB_HEX [--key-file PATH]\n  \
-         prism selftest|loopback [--codec auto|hevc|hevc422|hevc10|h264|t4|l3|l2|raw] [--frames N] [--drop-rate P] [--mbps N] [--adaptive] [--json]\n  \
+         prism selftest|loopback [--codec auto|hevc|hevc422|hevc10|h264|lossless|radix10|split-blocks|raw] [--frames N] [--drop-rate P] [--mbps N] [--adaptive] [--json]\n  \
          prism send --peer IP:PORT --peer-pub PUB_HEX [--input FILE.mp4|.pxv|--synthetic] [--codec auto|...] [--mbps N] [--adaptive] [--key-file PATH]\n  \
          prism recv --bind IP:PORT --peer-pub PUB_HEX [--output FILE.mp4|.mkv|.mov|.ts|.pxv] [--codec auto|...] [--key-file PATH]\n  \
          prism studio --cam name=CAM1,src=FILE|test[,drop=P] ... [--program OUT.mp4] [--record-dir DIR] [--multiview GRID.mp4] [--json]\n  \
-         prism pack --input FILE.mp4|.y4m|.pxv --output FILE.pxv [--pix-format yuv422p|nv12] [--fps N] [--frames N]\n  \
+         prism pack --input FILE.mp4|.y4m|.pxv --output FILE.pxv [--pix-format i422|nv12] [--fps N] [--frames N]\n  \
          prism info FILE.pxv\n  \
          prism play FILE.pxv\n\n\
-         Use --codec t4 --pix-format nv12 with send, recv or selftest for lossless 4:2:0."
+         The default pixel format is i422 (8-bit planar YCbCr 4:2:2).\n\
+         Use --codec lossless --pix-format nv12 with send, recv or selftest for lossless 4:2:0."
     );
 }
 
@@ -82,9 +83,9 @@ impl ResolvedCodec {
             Self::Hw(HwProfile::HevcMain10) => "hevc10 (hw)",
             Self::Hw(HwProfile::H264High) => "h264 (hw)",
             Self::Hw(HwProfile::ProRes422) => "prores (hw)",
-            Self::Sw(CodecKind::T4) => "t4 (software lossless)",
-            Self::Sw(CodecKind::L3) => "l3 (software lossless)",
-            Self::Sw(CodecKind::L2) => "l2 (software lossless)",
+            Self::Sw(CodecKind::Lossless) => "lossless",
+            Self::Sw(CodecKind::Radix10) => "radix10",
+            Self::Sw(CodecKind::SplitBlocks) => "split-blocks",
             Self::Sw(CodecKind::Raw) => "raw",
             Self::Sw(CodecKind::External { .. }) => "external",
         }
@@ -94,7 +95,7 @@ impl ResolvedCodec {
         match self {
             Self::Hw(p) => CodecKind::External {
                 profile: p.prism_profile(),
-                geometry_id: GeometryId::Standard,
+                geometry_id: GeometryId::EvenRowBoundaries,
                 pixel_format: p.prism_pixel_format(),
                 max_unit_bytes: max_strip_bytes(P2_DEFAULT_MTU_WIDTH, FecMode::StripXor) as u32,
             },
@@ -142,7 +143,7 @@ fn resolve_encoder(
                     return Ok((ResolvedCodec::Hw(p), Some(enc)));
                 }
             }
-            Ok((ResolvedCodec::Sw(CodecKind::T4), None))
+            Ok((ResolvedCodec::Sw(CodecKind::Lossless), None))
         }
         CodecChoice::Hevc | CodecChoice::Hevc422 | CodecChoice::Hevc10 | CodecChoice::H264 => {
             let profile = match choice {
@@ -164,9 +165,9 @@ fn resolve_encoder(
             .map_err(|e| e.to_string())?;
             Ok((ResolvedCodec::Hw(profile), Some(encoder)))
         }
-        CodecChoice::T4 => Ok((ResolvedCodec::Sw(CodecKind::T4), None)),
-        CodecChoice::L3 => Ok((ResolvedCodec::Sw(CodecKind::L3), None)),
-        CodecChoice::L2 => Ok((ResolvedCodec::Sw(CodecKind::L2), None)),
+        CodecChoice::Lossless => Ok((ResolvedCodec::Sw(CodecKind::Lossless), None)),
+        CodecChoice::Radix10 => Ok((ResolvedCodec::Sw(CodecKind::Radix10), None)),
+        CodecChoice::SplitBlocks => Ok((ResolvedCodec::Sw(CodecKind::SplitBlocks), None)),
         CodecChoice::Raw => Ok((ResolvedCodec::Sw(CodecKind::Raw), None)),
     }
 }
@@ -220,15 +221,15 @@ fn resolve_recv_codec(choice: CodecChoice) -> ResolvedCodec {
                     return ResolvedCodec::Hw(p);
                 }
             }
-            ResolvedCodec::Sw(CodecKind::T4)
+            ResolvedCodec::Sw(CodecKind::Lossless)
         }
         CodecChoice::Hevc => ResolvedCodec::Hw(HwProfile::HevcMain),
         CodecChoice::Hevc422 => ResolvedCodec::Hw(HwProfile::HevcMain42210),
         CodecChoice::Hevc10 => ResolvedCodec::Hw(HwProfile::HevcMain10),
         CodecChoice::H264 => ResolvedCodec::Hw(HwProfile::H264High),
-        CodecChoice::T4 => ResolvedCodec::Sw(CodecKind::T4),
-        CodecChoice::L3 => ResolvedCodec::Sw(CodecKind::L3),
-        CodecChoice::L2 => ResolvedCodec::Sw(CodecKind::L2),
+        CodecChoice::Lossless => ResolvedCodec::Sw(CodecKind::Lossless),
+        CodecChoice::Radix10 => ResolvedCodec::Sw(CodecKind::Radix10),
+        CodecChoice::SplitBlocks => ResolvedCodec::Sw(CodecKind::SplitBlocks),
         CodecChoice::Raw => ResolvedCodec::Sw(CodecKind::Raw),
     }
 }
@@ -275,12 +276,15 @@ fn selftest_reference(
 }
 
 fn select_pixel_format(opt: &Opts, pack: bool) -> Result<PixelFormat, String> {
-    match opt.pix_format.as_deref() {
-        None | Some("yuv422p") => Ok(PixelFormat::Yuv422p),
-        Some("nv12") if pack || matches!(opt.codec, CodecChoice::T4) => Ok(PixelFormat::Nv12),
-        Some("nv12") => Err("--pix-format nv12 requires --codec t4 for Prism streaming".to_owned()),
-        Some(format) => Err(format!(
-            "unsupported --pix-format '{format}'; use yuv422p or nv12"
+    match opt.pix_format.unwrap_or_default() {
+        PixelFormat::I422 => Ok(PixelFormat::I422),
+        PixelFormat::Nv12 if pack || opt.codec == CodecChoice::Lossless => Ok(PixelFormat::Nv12),
+        PixelFormat::Nv12 => {
+            Err("--pix-format nv12 requires --codec lossless for Prism streaming".to_owned())
+        }
+        format => Err(format!(
+            "unsupported --pix-format '{}'; use i422 or nv12",
+            pixel_format_name(format)
         )),
     }
 }
@@ -443,7 +447,7 @@ fn cmd_info(path: &str) -> Result<ExitCode, String> {
     let mib = bytes as f64 / 1_048_576.0;
     let format = match hdr.pixfmt {
         PixelFormat::Nv12 => "nv12 8-bit 4:2:0",
-        _ => "yuv422p 8-bit planar",
+        _ => "i422 (8-bit planar YCbCr 4:2:2)",
     };
     println!(
         "file:        {path}\nformat:      PXV{} ({format})\nresolution:  {}x{}\nfps:         {}/{} ({:.3})\nframes:      {}\nduration:    {:.3} s\nfile_size:   {bytes} bytes ({mib:.2} MiB)",
@@ -469,7 +473,7 @@ fn cmd_play(path: &str) -> Result<ExitCode, String> {
             "-f",
             "rawvideo",
             "-pixel_format",
-            pixel_format_name(hdr.pixfmt),
+            ffmpeg_pixel_format(hdr.pixfmt),
             "-video_size",
             &size,
             "-framerate",
@@ -1356,13 +1360,7 @@ fn cmd_bridge(args: &[String]) -> Result<ExitCode, String> {
         url,
         sdp: opt.sdp.clone(),
         latency_ms: opt.latency_ms.unwrap_or(120),
-        pixel_format: match opt.pix_format.as_deref() {
-            None | Some("yuv422p") => prism_sdk::PixelFormat::Yuv422p,
-            Some("nv12") => prism_sdk::PixelFormat::Nv12,
-            Some("p210") => prism_sdk::PixelFormat::P210Le,
-            Some("p010") => prism_sdk::PixelFormat::P010Le,
-            Some(other) => return Err(format!("unsupported --pix-format '{other}'")),
-        },
+        pixel_format: opt.pix_format.unwrap_or_default(),
         ffmpeg: opt.ffmpeg.clone().unwrap_or_else(|| "ffmpeg".to_owned()),
         bind: opt
             .bind
@@ -1408,13 +1406,13 @@ fn main() -> ExitCode {
         Some("bridge") => cmd_bridge(&args[1..]),
         Some("studio") => parse_opts(&args[1..]).and_then(|o| {
             let codec = match o.codec {
-                CodecChoice::Auto | CodecChoice::T4 => CodecKind::T4,
-                CodecChoice::L3 => CodecKind::L3,
-                CodecChoice::L2 => CodecKind::L2,
+                CodecChoice::Auto | CodecChoice::Lossless => CodecKind::Lossless,
+                CodecChoice::Radix10 => CodecKind::Radix10,
+                CodecChoice::SplitBlocks => CodecKind::SplitBlocks,
                 CodecChoice::Raw => CodecKind::Raw,
                 _ => {
                     return Err(
-                        "studio currently supports software codecs: auto, t4, l3, l2, raw"
+                        "studio currently supports software codecs: auto, lossless, radix10, split-blocks, raw"
                             .to_owned(),
                     );
                 }

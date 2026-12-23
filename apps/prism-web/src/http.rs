@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn rgba_converts_to_gray_yuv422() {
+    fn rgba_converts_to_gray_i422() {
         // Opaque mid-gray 4x2: Y stays mid, chroma sits at neutral 128.
         let rgba = [128u8, 128, 128, 255].repeat(8);
         let frame = rgba_to_frame(4, 2, &rgba, 0).unwrap();

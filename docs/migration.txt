@@ -1,0 +1,50 @@
+Migrating CLI commands and Rust code
+====================================
+
+Update command lines, saved scripts, and comparisons against text or JSON
+output. The names changed; the wire profile IDs, pixel-format IDs, and PXV v1
+recording layout did not. Existing recordings need no conversion.
+
+CLI
+---
+
+  Old                    Current
+  --codec t4             --codec lossless
+  --codec l2             --codec split-blocks
+  --codec l3             --codec radix10
+  --pix-format yuv422p   --pix-format i422
+
+The same codec names apply to --profile. In Prism, i422 means 8-bit planar
+YCbCr 4:2:2. Keep yuv422p when calling FFmpeg or ffplay directly.
+
+Rust profiles and pixel formats
+------------------------------
+
+  Old                    Current
+  CodecKind::T4          CodecKind::Lossless
+  CodecProfile::T4       CodecProfile::Lossless
+  LosslessCodec::T4      LosslessCodec::RowRuns
+  L2                     SplitBlocks
+  L3                     Radix10
+  LosslessCodec::L1      LosslessCodec::PredictiveBlocks
+  LosslessCodec::T3      LosslessCodec::Radix10ShortTail
+  PixelFormat::Yuv422p   PixelFormat::I422
+  GeometryId::Standard   GeometryId::EvenRowBoundaries
+  GeometryId::T3T4       GeometryId::ShortTail
+
+Rust helpers and size limits
+----------------------------
+
+  Old                            Current
+  encode_t4_nv12                 encode_lossless_nv12
+  decode_t4_nv12                 decode_lossless_nv12
+  VideoFrame::from_tight_yuv422p VideoFrame::from_tight_i422
+  VideoFrame::to_tight_yuv422p   VideoFrame::to_tight_i422
+  PxvHeader::new_yuv422p         PxvHeader::new_i422
+  MAX_RUN_T4                     MAX_RADIX10_RUN
+  L2_MAX_STRIP_BYTES             EVEN_ROWS_PLANAR_MAX_STRIP_BYTES
+  T3_MAX_STRIP_BYTES             SHORT_TAIL_PLANAR_MAX_STRIP_BYTES
+  T4_NV12_MAX_STRIP_BYTES        LOSSLESS_NV12_MAX_STRIP_BYTES
+
+For the Rust replacement for the legacy C ABI, NV12 setup, receive policy,
+external codecs, and pacing, see rust-sdk.txt.

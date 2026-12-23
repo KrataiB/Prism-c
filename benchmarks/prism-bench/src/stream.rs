@@ -29,8 +29,8 @@ fn fill_samples(samples: &mut [u8]) {
     }
 }
 
-fn t4_planar(strip_id: u8) -> bool {
-    let geom = geometry::strip_geom(GeometryId::T3T4, strip_id).unwrap();
+fn lossless_planar(strip_id: u8) -> bool {
+    let geom = geometry::strip_geom(GeometryId::ShortTail, strip_id).unwrap();
     let width = usize::from(geometry::WIDTH_1080P);
     let luma = width * usize::from(geom.height);
     let mut input = vec![0; luma * 2];
@@ -38,13 +38,13 @@ fn t4_planar(strip_id: u8) -> bool {
     let (y, chroma) = input.split_at(luma);
     let (u, v) = chroma.split_at(luma / 2);
     let mut output = vec![0; input.len()];
-    let mut coded = vec![0; geometry::T3_MAX_STRIP_BYTES];
+    let mut coded = vec![0; geometry::SHORT_TAIL_PLANAR_MAX_STRIP_BYTES];
     let mut enc_scratch = lossless::Scratch::default();
     let mut dec_scratch = lossless::Scratch::default();
     let mut coded_len = 0;
     let mut encode = measure(|| {
         coded_len = lossless::encode_with_scratch(
-            geometry::LosslessCodec::T4,
+            geometry::LosslessCodec::RowRuns,
             strip_id,
             black_box(lossless::Strip {
                 width: geometry::WIDTH_1080P,
@@ -59,13 +59,13 @@ fn t4_planar(strip_id: u8) -> bool {
             &mut coded,
             &mut enc_scratch,
         )
-        .expect("encode planar T4");
+        .expect("encode planar lossless strip");
     });
     let (y, chroma) = output.split_at_mut(luma);
     let (u, v) = chroma.split_at_mut(luma / 2);
     let mut decode = measure(|| {
         lossless::decode_with_scratch(
-            geometry::LosslessCodec::T4,
+            geometry::LosslessCodec::RowRuns,
             strip_id,
             black_box(&coded[..coded_len]),
             lossless::StripMut {
@@ -80,7 +80,7 @@ fn t4_planar(strip_id: u8) -> bool {
             },
             &mut dec_scratch,
         )
-        .expect("decode planar T4");
+        .expect("decode planar lossless strip");
         black_box(&*y);
     });
     assert_eq!(input, output);
@@ -94,37 +94,37 @@ fn t4_planar(strip_id: u8) -> bool {
     )
 }
 
-fn t4_nv12(strip_id: u8) -> bool {
-    let geom = geometry::strip_geom(GeometryId::Standard, strip_id).unwrap();
+fn lossless_nv12(strip_id: u8) -> bool {
+    let geom = geometry::strip_geom(GeometryId::EvenRowBoundaries, strip_id).unwrap();
     let luma = usize::from(geometry::WIDTH_1080P) * usize::from(geom.height);
     let mut input = vec![0; luma + luma / 2];
     fill_samples(&mut input);
     let (y, uv) = input.split_at(luma);
     let mut output = vec![0; input.len()];
     let (oy, ouv) = output.split_at_mut(luma);
-    let mut coded = vec![0; geometry::T4_NV12_MAX_STRIP_BYTES];
+    let mut coded = vec![0; geometry::LOSSLESS_NV12_MAX_STRIP_BYTES];
     let mut enc_scratch = lossless::Nv12Scratch::default();
     let mut dec_scratch = lossless::Nv12Scratch::default();
     let mut coded_len = 0;
     let mut encode = measure(|| {
-        coded_len = lossless::encode_t4_nv12(
+        coded_len = lossless::encode_lossless_nv12(
             strip_id,
             black_box(y),
             black_box(uv),
             &mut coded,
             &mut enc_scratch,
         )
-        .expect("encode NV12 T4");
+        .expect("encode lossless NV12 strip");
     });
     let mut decode = measure(|| {
-        lossless::decode_t4_nv12(
+        lossless::decode_lossless_nv12(
             strip_id,
             black_box(&coded[..coded_len]),
             oy,
             ouv,
             &mut dec_scratch,
         )
-        .expect("decode NV12 T4");
+        .expect("decode lossless NV12 strip");
         black_box(&*oy);
     });
     assert_eq!(input, output);
@@ -148,12 +148,12 @@ fn report_codec(
 ) -> bool {
     let buffer_bytes = decoded_bytes * 2 + coded_capacity;
     report(
-        &format!("T4 {layout} {rows} rows warmed encode"),
+        &format!("lossless {layout} {rows} rows warmed encode"),
         encode,
         decoded_bytes,
         buffer_bytes,
     ) & report(
-        &format!("T4 {layout} {rows} rows warmed decode"),
+        &format!("lossless {layout} {rows} rows warmed decode"),
         decode,
         decoded_bytes,
         buffer_bytes,
@@ -165,7 +165,7 @@ fn p2() -> bool {
     fill_samples(&mut payload);
     let tx_cfg = sender::Config {
         session_id: 42,
-        profile: CodecProfile::T4 as u8,
+        profile: CodecProfile::Lossless as u8,
         flags: flags::AUTH | flags::ENCRYPTED,
         ..sender::Config::default()
     };
@@ -277,5 +277,5 @@ fn p2() -> bool {
 }
 
 pub(super) fn run() -> bool {
-    t4_planar(0) & t4_planar(1) & t4_nv12(0) & t4_nv12(2) & p2()
+    lossless_planar(0) & lossless_planar(1) & lossless_nv12(0) & lossless_nv12(2) & p2()
 }

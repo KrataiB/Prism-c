@@ -62,7 +62,7 @@ def main():
             port = sock.getsockname()[1]
         receiver = start([
             prism, "recv", "--advertise", name, "--bind", f"0.0.0.0:{port}",
-            "--peer-pub", public, "--key-file", root / "receiver.key", "--codec", "t4",
+            "--peer-pub", public, "--key-file", root / "receiver.key", "--codec", "lossless",
         ])
         observe(browser, name, "Add", 5)
         started = time.monotonic()
