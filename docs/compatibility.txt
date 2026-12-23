@@ -4,49 +4,57 @@ Compatibility and test coverage
 Connecting two endpoints
 ------------------------
 
-Prism speaks its own UDP protocol. Both endpoints must agree on codec, pixel
-format, and frame rate. The native lossless profile uses different strip
-layouts for i422 and NV12. Set the same format on both sides. For CLI and
-Rust name changes that preserve wire IDs and PXV v1 files, see migration.txt.
+Prism uses its own UDP protocol. NDI endpoints cannot connect directly.
+Configure both peers with the same codec, dimensions, frame rate and pixel
+format. Verify each peer's public key before opening a session. P1 strip
+framing alone provides no peer authentication or confidentiality.
 
-NDI endpoints cannot connect directly. For H.264 applications that support
-SRT or RTP, see obs-ffmpeg.txt.
+The native lossless profile uses nine strips at 1920 x 1080. The strip
+boundaries depend on the pixel format. The two layouts use different chroma
+sampling and cannot be substituted for each other during a transfer.
 
-Hardware codec backends
------------------------
+  Layout    ID    Sample order                    Bytes per 1080p frame
+  i422       0    Y, then U, then V                  4,147,200
+  NV12       2    Y, then interleaved UV             3,110,400
 
-  macOS     VideoToolbox       H.264 and HEVC tests, including opt-in UHD runs.
-  Windows   Media Foundation   CI tests available software transforms.
-  Linux     V4L2 M2M           Build coverage; encoding and decoding need a
-                               compatible device.
+PXV v1 stores a 32-byte header followed by a 4-byte presentation timestamp
+and the samples for each frame. Timestamps use a 90 kHz clock. Lossless
+coding preserves the input samples. Converting between layouts can change
+them. See migration.txt for the Rust names and the application changes.
 
-A platform build does not establish hardware support on any given machine.
+What the tests cover
+--------------------
 
-Recorded results for v0.2.0
----------------------------
+The SDK tests in ../crates/prism-sdk/tests/mixed_revisions.rs use v0.2.0
+as the other endpoint. CI builds that executable separately and requires
+four transfers, one in each direction for each layout. The tests compare
+identity readback, pairing codes, frame order, timestamps and complete PXV
+files against synthetic data. See ../tests/fixtures/README.txt for inputs.
 
-The tagged revision passed the workspace build and test matrix on Ubuntu,
-macOS, and Windows. The Ubuntu jobs also checked the CLI quick start and
-FFmpeg bridge. These results do not certify later revisions.
+For the revision you use, check the corresponding GitHub Actions run. The
+workspace tests leave these four cases to the SDK interoperability job.
+Loopback results cannot predict sustained throughput or end-to-end latency
+on a physical network. Cross-host loss, routed MTU behavior and full protocol
+conformance need separate measurements.
 
-  Lossless   CLI and SDK loopback. Mixed-revision transfers between the
-             rewrite build recorded in v0.2.0 and fef5c4d matched PXV bytes,
-             presentation timestamps, and identity readback in both layouts.
-  Bridge     H.264 over SRT and RTP on loopback: frame order, timestamps,
-             MP4 output, and process shutdown.
-  Players    Local OBS SRT loopback and VLC RTP playback on macOS.
-  Browser    Local hub viewer slots and a synthetic phone-monitor feed.
+Platform codecs
+---------------
 
-The record leaves cross-host discovery, physical peers on wired and Wi-Fi
-networks, and a physical phone camera as open field checks. Full protocol
-conformance and routed-path MTU behavior remain unverified.
+  macOS     VideoToolbox       4K, 8K and sustained runs are opt-in.
+  Windows   Media Foundation   Windows CI requires H.264 output and checks
+                               the sequence of presentation timestamps.
+  Linux     V4L2 M2M           Encoding and decoding need a compatible device.
 
-References
-----------
+A build alone cannot establish hardware support. Some optional checks return
+without encoding when a backend is unavailable. The FFmpeg comparison also
+requires FFmpeg on the runner. Confirm the actual codec path on the device.
 
-  CI run: https://github.com/KrataiB/Prism-c/actions/runs/51311832372
-  Tagged test setup and historical measurements:
+Release history
+---------------
+
+The v0.2.0 results below cover that release, including its applications.
+For the current library checks, see ../CONTRIBUTING.md.
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51311832372
   https://github.com/KrataiB/Prism-c/blob/v0.2.0/docs/interop-compatibility.md#streaming-rewrite-results
-
-For current checks see ../CONTRIBUTING.md. The wire, codec, and storage
-fixtures are listed in ../tests/fixtures/README.txt.
+  https://github.com/KrataiB/Prism-c/blob/v0.2.0/prism-specification.md

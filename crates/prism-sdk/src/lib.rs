@@ -1,7 +1,7 @@
-//! High-level pure-Rust SDK for streaming low-latency 4:2:2 video over Prism.
+//! Rust SDK for low-latency video over IP and PXV recording with Prism.
 //!
-//! Built strictly on top of [`prism`] and [`prism_platform`] with zero C/FFI
-//! dependencies, zero `build.rs`, and `#![deny(unsafe_code)]`.
+//! Send lossless i422 or NV12 frames and externally encoded access units.
+//! The SDK combines [`prism`] sessions with UDP and key storage from [`prism_platform`].
 //!
 //! # Quickstart
 //!

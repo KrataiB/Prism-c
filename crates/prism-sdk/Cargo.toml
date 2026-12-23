@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "High-level pure-Rust SDK for streaming low-latency 4:2:2 video over Prism"
+description = "Rust SDK for low-latency video over IP and PXV recording with Prism"
 
 [lib]
 name = "prism_sdk"

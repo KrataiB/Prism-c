@@ -1,12 +1,45 @@
-Rust SDK: sending and receiving video
-====================================
+Send and receive video in Rust
+==============================
 
-Start with the sender and receiver example in ../crates/prism-sdk/src/lib.rs.
-It creates two identities, binds the receiver, and sends a generated frame
-using CodecKind::Lossless. For a network session, replace loopback with the
-receiver's address and use persistent paired identities.
+Quick start
+-----------
 
-Choose the frame API that matches your input:
+Install Rust 1.100 or newer. This checkout pins 1.100.1 with rustup. If your
+Rust project and the Prism-c checkout share a parent directory, add this
+entry to the dependencies section of your project's Cargo.toml.
+
+    prism-sdk = { path = "../Prism-c/crates/prism-sdk" }
+
+Use the Quickstart in ../crates/prism-sdk/src/lib.rs. For a standalone
+program, place the example body inside a function with this signature and
+return Ok(()) after the assertions.
+
+    fn main() -> Result<(), prism_sdk::SdkError>
+
+The example uses CodecKind::Lossless and temporary identities. Receiver::bind
+reserves a port before the sender connects. With port zero, local_port()
+returns the port the OS assigned. Run accept() on the receiving thread so
+both peers can complete the handshake. A receive timeout returns None.
+Check is_complete() before using a picture as an exact copy of the source.
+
+Connect two computers
+---------------------
+
+1. Load a separate KeyIdentity::load_or_generate(path) on each computer.
+   Share only public_hex(). Verify the public keys over a trusted channel
+   and use parse_public_key_hex to obtain the remote key at each endpoint.
+2. Use StreamConfig::default_1080p60 with the local identity and the verified
+   remote public key. Set the receiver's bind_addr to its LAN address and
+   a fixed UDP port, for example 5290. Allow inbound UDP on that port.
+3. Bind the sender to its own address and port zero. Set peer_addr to
+   Some(receiver_address) with the receiver's LAN address and port. Match
+   the codec, pixel format and frame rate at both ends.
+4. Start the receiver first. If the handshake times out, check the addresses,
+   firewall and peer keys. On Linux, a small receive buffer can cause packet
+   loss even on loopback. The default configuration requests 4 MiB.
+
+Frame APIs
+----------
 
   i422    VideoFrame, Sender::send_frame, Receiver::recv_frame
   nv12    FrameBuffer, Sender::send_frame_buffer, Receiver::recv_frame_buffer
@@ -58,10 +91,14 @@ For the native lossless profile, select PixelFormat::Nv12 at both endpoints. Use
 Sender::connect_with_pixel_format and Receiver::bind_with_pixel_format. Send and receive with
 send_frame_buffer and recv_frame_buffer.
 
-Use PxvWriter::create_with_pixel_format and write_frame_buffer to record packed NV12. Read it
-with PxvReader::read_frame_buffer. The SDK's planar VideoFrame uses PixelFormat::I422 and
-Y || U || V order. FrameBuffer also describes tightly packed P010 and P210. Codec support
-depends on the profile and backend. See compatibility.txt for platform limits.
+Use PxvWriter::create_with_pixel_format and write_frame_buffer to record
+packed NV12. Call finish() and check the result so the header records the
+final frame count. Read the file with PxvReader::read_frame_buffer. Preserve
+the original pts_90khz values, including gaps between frames.
+
+The SDK's planar VideoFrame uses PixelFormat::I422 and Y || U || V order.
+FrameBuffer also describes tightly packed P010 and P210. Codec support depends
+on the profile and backend. See compatibility.txt for platform limits.
 
 Adaptive video transport
 ------------------------
@@ -81,4 +118,4 @@ Adaptive video transport
   polling can adjust the rate. Read active_pacing_mbps for the current rate and
   last_access_unit_pacing_mbps for the last external unit.
 
-For changes to CLI tokens and Rust names, see migration.txt.
+For changes to the available programs and Rust names, see migration.txt.

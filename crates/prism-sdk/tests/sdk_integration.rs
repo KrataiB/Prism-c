@@ -640,8 +640,11 @@ fn key_identity_save_load_and_debug_redacts_secrets() {
         created.public_key()
     );
     let synthetic = "ab".repeat(32);
-    assert!(*prism_sdk::parse_psk_hex(&synthetic).unwrap() == [0xab; 32]);
-    assert!(*prism_sdk::config::parse_psk_hex(&synthetic).unwrap() == [0xab; 32]);
+    assert_eq!(*prism_sdk::parse_psk_hex(&synthetic).unwrap(), [0xab; 32]);
+    assert_eq!(
+        *prism_sdk::config::parse_psk_hex(&synthetic).unwrap(),
+        [0xab; 32]
+    );
 
     let cfg = StreamConfig::default_1080p60(
         loopback(0),

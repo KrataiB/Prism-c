@@ -1,21 +1,30 @@
-Migrating CLI commands and Rust code
-====================================
+Moving to the Rust libraries
+============================
 
-Update command lines, saved scripts, and comparisons against text or JSON
-output. The names changed; the wire profile IDs, pixel-format IDs, and PXV v1
-recording layout did not. Existing recordings need no conversion.
+Application removal
+-------------------
 
-CLI
----
+The workspace no longer builds the CLI, studio switcher, web hub, phone
+camera or live demo. Scripts that expect commands, JSON output or exit
+codes must change. The SDK has no built-in discovery service, saved peer
+address book, SRT/RTP bridge, player or user interface.
 
-  Old                    Current
-  --codec t4             --codec lossless
-  --codec l2             --codec split-blocks
-  --codec l3             --codec radix10
-  --pix-format yuv422p   --pix-format i422
+For a Rust integration, start with rust-sdk.txt. The closest APIs are
 
-The same codec names apply to --profile. In Prism, i422 means 8-bit planar
-YCbCr 4:2:2. Keep yuv422p when calling FFmpeg or ffplay directly.
+  Identity files         KeyIdentity::load_or_generate
+  Peer public keys       parse_public_key_hex
+  Send and receive       Sender and Receiver
+  Recording and replay   PxvWriter and PxvReader
+  Encoded video          CodecKind::External and access units
+
+Your application supplies addresses, verifies peer keys, and handles capture
+and playback. The application sources for v0.2.0 remain in the tagged tree.
+
+  https://github.com/KrataiB/Prism-c/tree/v0.2.0
+
+The Rust name changes below preserve wire IDs and PXV v1 files. Existing
+recordings need no conversion. In Prism, i422 means 8-bit planar YCbCr 4:2:2.
+Keep yuv422p when calling FFmpeg directly.
 
 Rust profiles and pixel formats
 ------------------------------

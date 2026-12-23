@@ -21,6 +21,8 @@ jobs:
   build:
     name: ${{ matrix.os }} / ${{ matrix.profile }}
     runs-on: ${{ matrix.os }}
+    env:
+      TEST_PYTHON: ${{ matrix.os == 'windows-latest' && 'python' || 'python3' }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,14 +86,6 @@ jobs:
             sudo sysctl -w net.core.rmem_max=4194304
           fi
 
-      - name: Check the README quick start
-        if: runner.os == 'Linux' && matrix.profile == 'release'
-        shell: bash
-        run: |
-          output="$(cargo run --locked --release -p prism-cli -- selftest --codec lossless --frames 4)"
-          printf '%s\n' "$output"
-          [[ "$output" == *'Prism selftest [PASS]'* && "$output" == *'4/4 complete'* ]]
-
       - name: Check Rust SDK documentation examples
         if: runner.os == 'Linux' && matrix.profile == 'release'
         shell: bash
@@ -103,17 +97,24 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.profile }}" = release ]; then
-            cargo test --locked --workspace --all-targets --release -- --color never | tee "$RUNNER_TEMP/workspace.log"
+            cargo test --locked --workspace --all-targets --release -- --color never
           else
             # Real-time loopback tests share CPU with other debug tests otherwise.
-            cargo test --locked --workspace --all-targets -- --test-threads=1
-          fi
+            cargo test --locked --workspace --all-targets -- --color never --test-threads=1
+          fi | tee "$RUNNER_TEMP/workspace.log"
 
       - name: Require executed contract tests
-        if: runner.os == 'Linux' && matrix.profile == 'release'
         shell: bash
         run: |
-          python3 -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
+              tests::encoder_decoder_contract_never_panics \
+              tests::decoder_preserves_distinct_pts_across_frames \
+              windows::tests::h264_decoder_updates_dimensions_on_a_new_sequence
+          fi
+          "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
+            pairing_v1_matches_the_storage_fixture \
+            udp_e2e_full_lifecycle \
             config::tests::stream_config_rejects_invalid_geometry_and_rates \
             config::tests::stream_config_enforces_mtu_and_external_capacity \
             cancelled_handshakes_release_the_bound_port \
@@ -128,10 +129,12 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.profile }}" = release ]; then
-            cargo test --locked -p prism-sdk --features jpegxs --release
+            cargo test --locked -p prism-sdk --features jpegxs --release -- --color never
           else
-            cargo test --locked -p prism-sdk --features jpegxs -- --test-threads=1
-          fi
+            cargo test --locked -p prism-sdk --features jpegxs -- --color never --test-threads=1
+          fi | tee "$RUNNER_TEMP/jpegxs.log"
+          "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
+            tests::sdk_end_to_end_jpegxs_parallel_loopback
 
   interop:
     name: noise interop
@@ -158,26 +161,24 @@ jobs:
           "$RUNNER_TEMP/prism-interop-venv/bin/python" tests/interop/verify_noise_interop.py \
             target/debug/noise-vector tests/fixtures/noise.json
 
-  bridge-interop:
-    name: FFmpeg bridge interoperability
+  sdk-interop:
+    name: SDK interoperability with v0.2.0
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust and FFmpeg
+      - name: Install Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
-          sudo apt-get update
-          sudo apt-get install --yes ffmpeg
 
-      - name: Cache Cargo dependencies for the bridge CLI
+      - name: Cache Cargo dependencies for SDK interoperability
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: prism-ci-v1
-          key: ubuntu-24.04-${{ runner.arch }}-bridge-cli-release
+          key: ubuntu-24.04-${{ runner.arch }}-sdk-interop-release
           cache-bin: 'false'
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -190,26 +191,6 @@ jobs:
             sudo sysctl -w net.core.rmem_max=4194304
           fi
 
-      - name: Build the release bridge CLI
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: cargo build --locked --release -p prism-cli
-
-      - name: Check numbered H.264 frames and timestamps over loopback
-        run: |
-          export TMPDIR="$RUNNER_TEMP"
-          python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe srt --frames 60 --export
-          python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe rtp --frames 60 --export
-          python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe rtp --frames 60 --export --direct-rtp
-          python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe rtp --frames 60
-          python3 tests/interop/verify_bridge_interop.py target/release/prism ffmpeg ffprobe rtp --frames 60 --mp4
-          python3 -B tests/interop/verify_bridge_shutdown.py target/release/prism --ffmpeg ffmpeg
-
-      - name: Check lossless NV12 import, recording, and playback
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: python3 -B tests/interop/verify_lossless_nv12.py target/release/prism
-
       - name: Check out the Prism v0.2.0 reference
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -217,7 +198,7 @@ jobs:
           path: prism-reference
           persist-credentials: false
 
-      - name: Verify CLI and SDK wire and PXV compatibility with v0.2.0
+      - name: Verify SDK wire and PXV compatibility with v0.2.0
         shell: bash
         env:
           TMPDIR: ${{ runner.temp }}
@@ -225,11 +206,10 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/prism-interop.XXXXXXXX")
           trap 'rm -rf -- "$work"' EXIT
           mv prism-reference "$work/reference"
-          cargo build --locked --release --manifest-path "$work/reference/Cargo.toml" \
-            --target-dir "$work/target" -p prism-cli
-          export PRISM_REFERENCE="$work/target/release/prism"
+          cargo build --locked --release --target-dir "$work/reference-build" \
+            --manifest-path "$work/reference/Cargo.toml" -p prism-cli
+          export PRISM_REFERENCE="$work/reference-build/release/prism"
           export PRISM_INTEROP_DIR="$work"
-          python3 -B tests/interop/verify_mixed_revisions.py "$PRISM_REFERENCE" target/release/prism
           cargo test --locked --release -p prism-sdk --test mixed_revisions -- \
             --ignored --test-threads=1 --color never | tee "$work/results.log"
           python3 -I tools/require-tests.py < "$work/results.log" \
@@ -247,6 +227,11 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_TOOLCHAIN"
+
+      - name: Check workspace targets and documentation
+        shell: bash
+        run: |
+          cargo metadata --locked --all-features --format-version 1 | python3 -I tools/check-workspace.py
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -268,16 +253,19 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
 
       - name: Build and run each harness for a bounded number of runs
+        shell: bash
         run: |
           cargo build --locked -p prism-fuzz --bins --features harness
           for bin in fuzz_p1_header fuzz_p2_header fuzz_lossless_decode fuzz_tlv_negotiation fuzz_annexb_split; do
-            "target/debug/$bin" -artifact_prefix="$RUNNER_TEMP/" -runs=50000
+            printf 'Running %s\n' "$bin"
+            "target/debug/$bin" -artifact_prefix="$RUNNER_TEMP/" -runs=50000 2>&1 | tee "$RUNNER_TEMP/$bin.log"
+            grep -q '^Done 50000 runs in ' "$RUNNER_TEMP/$bin.log"
           done
 
   required:
     name: Required checks
     if: always()
-    needs: [build, lint, interop, bridge-interop, fuzz]
+    needs: [build, lint, interop, sdk-interop, fuzz]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every job to succeed
