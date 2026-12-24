@@ -82,6 +82,9 @@ and that the late release cannot replace the subsequent complete picture.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.
+Four simultaneous unicast paths carry 300000, 310000, 320000 and 305000
+bytes per frame. Only the third exceeds 150 Mbps at 60 fps. Their total
+is 592.8 Mbps and their counters must remain separate.
 The paired comparison test uses eight alternating pairs with p50 lower
 by 1 ms, p95 unchanged and p99 higher by 1 ms. It also changes one
 workload field at a time and rejects missing or swapped runs.

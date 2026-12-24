@@ -179,7 +179,7 @@ impl Trial {
                 tx.set_studio_interleaving(env::var("PRISM_INTERLEAVE").as_deref() == Ok("1"))?;
                 tx
             };
-            publisher.attach(tx)?;
+            assert_eq!(publisher.attach(tx)?, viewer, "viewer order");
         }
         let end = Instant::now() + Duration::from_secs(5);
         while !publisher.stats().all(|v| v.tally.program) {
@@ -193,8 +193,7 @@ impl Trial {
         let coarse = env::var_os("PRISM_COARSE_TIMING").is_some();
         let spin = env::var_os("PRISM_SPIN_TIMING").is_some();
         let start = Instant::now();
-        let mut last_bytes = 0;
-        let mut last_drops = 0;
+        let mut previous = vec![(0, 0, 0); viewers];
         for id in 0..self.count {
             let due =
                 start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / u64::from(self.fps));
@@ -269,25 +268,24 @@ impl Trial {
                 publisher.wait_for_sent(u64::from(id) + 1, Duration::from_secs(2))?,
                 "worker timeout"
             );
-            assert!(
-                publisher.stats().all(|v| !v.stopped && v.discarded == 0),
-                "viewer dropped"
-            );
-            let stats = publisher.stats().next().unwrap().transport;
-            let bytes = stats.wire_payload_bytes + 28 * stats.packets_sent;
-            let jitter = publisher
-                .stats()
-                .map(|v| v.transport.last_jitter_us)
-                .max()
-                .unwrap();
-            writeln!(
-                trace,
-                "T {id} {at} {late} {} {encode} {} {jitter} {busy}",
-                bytes - last_bytes,
-                stats.packets_dropped - last_drops
-            )?;
-            last_bytes = bytes;
-            last_drops = stats.packets_dropped;
+            // Capture and encoding are shared. Transport counters belong to
+            // each negotiated session, even on an otherwise clean link.
+            write!(trace, "V {id} {at} {late} {encode} {busy}")?;
+            for (viewer, last) in publisher.stats().zip(&mut previous) {
+                assert!(!viewer.stopped && viewer.discarded == 0, "viewer dropped");
+                let stats = viewer.transport;
+                let bytes = stats.wire_payload_bytes + 28 * stats.packets_sent;
+                write!(
+                    trace,
+                    " {} {} {} {}",
+                    bytes - last.0,
+                    stats.packets_sent - last.1,
+                    stats.packets_dropped - last.2,
+                    stats.last_jitter_us
+                )?;
+                *last = (bytes, stats.packets_sent, stats.packets_dropped);
+            }
+            writeln!(trace)?;
         }
         writeln!(
             trace,

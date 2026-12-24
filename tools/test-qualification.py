@@ -32,15 +32,52 @@ class Measurements(unittest.TestCase):
                 print("T", index, at, 0, 300000, 500000, 0, 20, 0, file=output)
             print("S 20000 20000000 20000000", file=output)
 
-    def measure(self, records):
+    def measure(self, records, viewer=0):
         if self.args.mode=="studio":
             records="".join(line+" 1000\n" for line in records.splitlines())
         (self.root / "rx.trace").write_text(
             records + "L 0 0 2 0\nS 10000 20000000 20000000\n"
         )
         with redirect_stdout(StringIO()) as out:
-            failures = summarize(self.root, self.args)
+            failures = summarize(self.root, self.args, viewer=viewer)
         return json.loads(out.getvalue()), failures
+
+    def fanout_trace(self):
+        self.args.viewers = 4
+        with (self.root / "tx.trace").open("w") as output:
+            for index in range(123):
+                at = index * 1_000_000_000 // 60
+                print("V", index, at, 0, 500000, 0, "300000 210 0 20 310000 220 1 50",
+                      "320000 230 2 10 305000 215 0 30", file=output)
+            print("S 20000 20000000 20000000", file=output)
+
+    def test_fanout_uses_each_viewers_counters_and_shared_capture(self):
+        self.fanout_trace()
+        records = "R 120 2002000000 1 0\nR 121 2020666666 1 0\nR 122 2039333333 1 0\n"
+        first, clean = self.measure(records)
+        third, over = self.measure(records, viewer=2)
+        self.assertEqual((clean, over), ([], ["bandwidth"]))
+        self.assertEqual(first["sdk_us"], third["sdk_us"])
+        self.assertEqual((first["media_mbps"], third["media_mbps"]), (144, 153.6))
+        self.assertEqual((first["media_packets"], third["media_packets"]), (630, 690))
+        self.assertEqual((first["injected_drops"], third["injected_drops"]), (0, 6))
+        self.assertEqual((first["max_jitter_us"], third["max_jitter_us"]), (20, 10))
+        self.assertEqual(first["publisher_mbps"], 592.8)
+        self.assertEqual(first["publisher_mbps"], third["publisher_mbps"])
+
+    def test_fanout_rejects_ambiguous_or_incomplete_counters(self):
+        self.args.viewers = 4
+        with self.assertRaises(RuntimeError):
+            self.measure("")
+        self.fanout_trace()
+        with self.assertRaises(RuntimeError):
+            self.measure("", viewer=4)
+        path = self.root / "tx.trace"
+        for invalid in ("", "305000 215 0 -1", "305000 215 0 30 0"):
+            self.fanout_trace()
+            path.write_text(path.read_text().replace("305000 215 0 30", invalid, 1))
+            with self.assertRaises(RuntimeError):
+                self.measure("")
 
     def test_impairment_only_changes_video(self):
         relay = summarize.__globals__["Impairment"]("burst")
@@ -142,7 +179,7 @@ class Measurements(unittest.TestCase):
 
     def test_link_allocation_and_different_inputs(self):
         budget = summarize.__globals__["budget"]
-        self.args.viewers = 4
+        self.fanout_trace()
         self.assertEqual(budget(self.args), (1000, 200))
         self.args.link = "2500"
         self.args.scene = "detail"
@@ -158,7 +195,7 @@ class Measurements(unittest.TestCase):
             budget(self.args)
 
     def test_no_delivery_retains_workload_and_failures(self):
-        self.args.viewers = 4
+        self.fanout_trace()
         self.args.link = "2500"
         result, failures = self.measure("")
         self.assertEqual(result["failed_gates"], ["no deliveries"])

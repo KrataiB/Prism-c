@@ -237,8 +237,11 @@ workloads and lists failed gates across all five runs per profile.
   lan           10,800 pictures on the selected source and viewer OS pair.
   fanout        One source, four subscribers for Studio or Live. Each row
                 charges the entire shared sender and one receiver. The
-                driver waits for all four sends to collect counters. Wire
-                bytes come from the first identical clean unicast path.
+                driver waits for all four sends. Each row uses the selected
+                viewer's IPv4 wire bytes (media_mbps), media_packets, drops
+                and maximum jitter. publisher_mbps sums the four unicast
+                paths once and repeats that total in each row. Never sum
+                shared sender CPU, RSS or publisher_mbps across viewers.
   four-streams  Four independent sources and four independent receivers.
   soak-26h      One session, 5,616,000 main or 2,808,000 preview pictures.
   soak-72h      One session, 15,552,000 main or 7,776,000 preview pictures.

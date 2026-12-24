@@ -48,17 +48,33 @@ def budget(options):
     return link, link * 4 // (5 * paths)
 
 
-def rows(path, tag, summary):
+def rows(path, tag, summary, viewers=1, viewer=0):
     previous = -1
+    source_format = None
+    require(0 <= viewer < viewers, "invalid viewer index")
     with path.open() as trace:
         for line in trace:
             require(tag not in summary, "data after resource summary")
             key, *fields = line.split()
             numbers = list(map(int, fields))
-            if key == tag:
+            if key == tag or (tag == "T" and key == "V"):
                 require(tag == "T" or "L" not in summary, "data after receiver counters")
                 if tag == "T":
-                    require(len(numbers) == 8 and min(numbers) >= 0, "invalid source sample")
+                    require(source_format in (None, key), "mixed source formats")
+                    source_format = key
+                    if key == "V":
+                        require(len(numbers) == 5 + 4 * viewers and min(numbers) >= 0,
+                                "invalid viewer counters")
+                        index, at, lag, encode, busy, *counters = numbers
+                        offset = 4 * viewer
+                        size, packets, drops, delay = counters[offset:offset + 4]
+                        numbers = (index, at, lag, size, encode, drops, delay, busy,
+                                   packets, sum(counters[::4]))
+                    else:
+                        # Native and pinned single-viewer comparison binaries.
+                        require(viewers == 1 and len(numbers) == 8 and min(numbers) >= 0,
+                                "invalid source sample")
+                        numbers.extend((None, numbers[3]))
                 else:
                     require(len(numbers) in (4, 5, 6) and min(numbers[:4]) >= 0
                             and all(v >= -1 for v in numbers[4:5]) and all(v >= 0 for v in numbers[5:]),
@@ -87,7 +103,7 @@ def percentile(hist, p):
     raise ValueError("no measurements")
 
 
-def summarize(folder, options):
+def summarize(folder, options, *, viewer=0, source=None):
     # Merge ordered logs in bounded memory, even for a 72-hour run.
     fps = 30 if options.mode == "preview" else 60
     live = options.mode in WIRE_LIMIT
@@ -97,11 +113,14 @@ def summarize(folder, options):
     received = rows(folder / "rx.trace", "R", summary)
     current = next(received, None)
     sent = matched = late = repaired = total = dropped = jitter = 0
+    publisher_bytes = 0
+    media_packets = None
     sdk, scheduled, enc, dec, start_lag, between = (Counter() for _ in range(6))
     busy_lag, wake_lag = Counter(), Counter()
     first = last = schedule_start = last_video = last_output = None
     max_bucket = 1_000_000  # Saturate at one second to bound histogram memory.
-    for index, at, lag, size, encode, drops, delay, busy in rows(folder / "tx.trace", "T", summary):
+    sent_rows = rows((source or folder) / "tx.trace", "T", summary, options.viewers, viewer)
+    for index, at, lag, size, encode, drops, delay, busy, packets, all_bytes in sent_rows:
         require(index == sent, "incomplete send trace")
         sent += 1
         result = None
@@ -116,6 +135,9 @@ def summarize(folder, options):
         require(last is None or at >= last, "sender clock moved backwards")
         last = at
         total += size
+        publisher_bytes += all_bytes
+        if packets is not None:
+            media_packets = (media_packets or 0) + packets
         dropped += drops
         jitter = max(jitter, delay)
         enc[min(max_bucket, (encode + 999) // 1000)] += 1
@@ -166,6 +188,8 @@ def summarize(folder, options):
                    clock_error_us=options.skew_us, stream=folder.name,
                    frames=options.frames, received=matched, missed=late + options.frames - matched,
                    media_mbps=total * 8 * fps / options.frames / 1e6,
+                   media_packets=media_packets,
+                   publisher_mbps=publisher_bytes * 8 * fps / options.frames / 1e6,
                    injected_drops=dropped, max_jitter_us=jitter,
                    binary_bytes=options.binary.stat().st_size,
                    timer="spin" if "PRISM_SPIN_TIMING" in os.environ else
@@ -346,14 +370,11 @@ def run(args, base, temp):
             (folder / (role + ".pending")).rename(folder / (role + ".trace"))
         if "rx" in roles:
             failures = []
-            if args.viewers>1:
-                wait(base / "0" / "tx.trace")
             for i in range(paths):
                 folder = base / str(i)
-                if args.viewers>1 and i:
-                    shutil.copyfile(base / "0" / "tx.trace",folder / "tx.trace")
-                wait(folder / "tx.trace")
-                failures.extend(summarize(folder,args))
+                source = base / "0" if args.viewers > 1 else folder
+                wait(source / "tx.trace")
+                failures.extend(summarize(folder, args, viewer=i % args.viewers, source=source))
             require(not failures, f"failed gates {failures}")
     finally:
         if relay:
