@@ -27,6 +27,16 @@ on:
         type: choice
         required: true
         options: ['600', '10800']
+      scene:
+        description: Timing source for hosted and lab endpoints
+        type: choice
+        default: bars
+        options: [bars, detail]
+      link_mbps:
+        description: Nominal Mbps for the per-path pacing allocation
+        type: choice
+        default: default
+        options: [default, '1000', '2500', '5000', '10000']
       hosted_os:
         description: Apple Silicon image for hosted experiments
         type: choice
@@ -43,6 +53,8 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: '1.100.1'
+  PRISM_LINK_MBPS: ${{ inputs.link_mbps }}
+  PRISM_SCENE: ${{ inputs.scene }}
 
 defaults:
   run:

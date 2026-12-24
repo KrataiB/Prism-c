@@ -72,7 +72,11 @@ impl Trial {
             cfg.height = mode.format().height;
             cfg.fps_num = mode.format().fps_num;
         }
-        cfg.pacing_mbps = Some(prism_sdk::recovery::stream_budget_mbps(1000, self.paths)?);
+        cfg.pacing_mbps = Some(if let Ok(rate) = env::var("PRISM_PACING_MBPS") {
+            rate.parse()?
+        } else {
+            prism_sdk::recovery::stream_budget_mbps(1000, self.paths)?
+        });
         if tx {
             cfg.drop_rate = self.loss;
         } else {
@@ -92,8 +96,13 @@ impl Trial {
         let mut encoder = self.mode.map(LiveEncoder::new).transpose()?;
         let mut images = Vec::new();
         let mut planar = Vec::new();
+        let detail = env::var("PRISM_SCENE").as_deref() == Ok("detail");
         for i in 0..2 {
-            let mut frame = VideoFrame::synthetic_1080p(i);
+            let mut frame = if detail {
+                VideoFrame::synthetic_detail_1080p(i)
+            } else {
+                VideoFrame::synthetic_1080p(i)
+            };
             if let Some(mode) = self.mode {
                 let mut image = FrameBuffer::blank(mode.format(), 0)?;
                 let (y, uv) = image.planes_mut();
@@ -105,7 +114,19 @@ impl Trial {
                 {
                     *out = sample.clamp(16, 235);
                 }
-                uv.fill(128);
+                if detail {
+                    // Downsample 4:2:2 chroma vertically to limited-range NV12.
+                    let width = usize::from(mode.format().width);
+                    for (row, line) in uv.chunks_exact_mut(width).enumerate() {
+                        for (col, pair) in line.chunks_exact_mut(2).enumerate() {
+                            let pos = (row * 2 * 960 + col) * step;
+                            pair[0] = frame.u[pos].clamp(16, 240);
+                            pair[1] = frame.v[pos].clamp(16, 240);
+                        }
+                    }
+                } else {
+                    uv.fill(128);
+                }
                 images.push(image);
             } else {
                 frame.pts_90khz = 0;

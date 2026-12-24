@@ -35,8 +35,12 @@ fn publish(root: &Path, name: &str, value: String) {
     fs::rename(temp, root.join(name)).unwrap();
 }
 
-fn source(id: u32, nv12: bool) -> FrameBuffer {
-    let f = VideoFrame::synthetic_1080p(id);
+fn source(id: u32, nv12: bool, detail: bool) -> FrameBuffer {
+    let f = if detail {
+        VideoFrame::synthetic_detail_1080p(id)
+    } else {
+        VideoFrame::synthetic_1080p(id)
+    };
     let bytes = if nv12 {
         let mut bytes = f.y;
         bytes.reserve_exact(1920 * 540);
@@ -96,8 +100,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "studio" | "studio225" => CodecKind::JpegXs(prism_sdk::JpegXsConfig::default()),
         _ => panic!("unknown mode or missing jpegxs feature"),
     };
+    let detail = env::var("PRISM_SCENE").as_deref() == Ok("detail");
     let mut frames: Vec<_> = if tx || codec == CodecKind::Lossless {
-        (0..2).map(|i| source(i, nv12)).collect()
+        (0..2).map(|i| source(i, nv12, detail)).collect()
     } else {
         Vec::new()
     };
@@ -111,6 +116,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peer = parse_public_key_hex(&wait_file(&root.join(if tx { "rx" } else { "tx" })))?;
     let bind = if tx { "0.0.0.0:0".parse()? } else { addr };
     let mut cfg = StreamConfig::default_1080p60(bind, local, peer, codec);
+    if let Ok(rate) = env::var("PRISM_PACING_MBPS") {
+        cfg.pacing_mbps = Some(rate.parse()?);
+    }
     let mut trace = BufWriter::new(std::io::stdout().lock());
     let start_cpu;
     let mut warm_rss = 0;
@@ -121,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.peer_addr = Some(SocketAddr::from(([127, 0, 0, 1], port.parse::<u16>()?)));
         }
         cfg.drop_rate = loss;
-        if mode.starts_with("studio") {
+        if mode.starts_with("studio") && cfg.pacing_mbps.is_none() {
             cfg.pacing_mbps = Some(prism_sdk::recovery::stream_budget_mbps(
                 1000,
                 streams.parse()?,

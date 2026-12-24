@@ -2,20 +2,7 @@
 //! end-to-end fidelity gate and isolated encoder comparisons.
 use super::VideoFrame;
 pub(super) fn scene(id: u32) -> VideoFrame {
-    let mut picture = VideoFrame::synthetic_1080p(id);
-    let mut state = 37_u32;
-    for (i, y) in picture.y.iter_mut().enumerate() {
-        let (x, row) = (i % 1920, i / 1920);
-        let offset = x + id as usize * 11;
-        if (340..660).contains(&row) {
-            // Moving diagonal fine detail with deterministic sensor noise.
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *y = 16 + ((offset + row * 2) % 210) as u8 + (state >> 29) as u8;
-        } else if row > 800 && (offset % 41 < 3 || row % 37 < 3) {
-            *y = 235;
-        }
-    }
-    picture
+    VideoFrame::synthetic_detail_1080p(id)
 }
 
 // Nonoverlapping 8x8 blocks, population covariance, 8-bit dynamic range.

@@ -66,6 +66,11 @@ calling thread into user-initiated scheduling. Packet pacing uses
 prism_platform::clock::wait_for_pacing. A sender now rejects pacing
 changes below its configured Studio budget before changing the rate.
 
+VideoFrame::synthetic_detail_1080p is an additional deterministic test
+source. Existing bars remain available through synthetic_1080p. The timing
+workflow records scene, link_mbps and pacing_mbps on every trial. Keep
+older trace summaries separate from the expanded comparison format.
+
 Rust identifier changes
 -----------------------
 

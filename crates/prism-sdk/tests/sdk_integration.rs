@@ -11,6 +11,23 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
+#[test]
+fn synthetic_detail_preserves_the_studio_fidelity_fixture() {
+    let picture = VideoFrame::synthetic_detail_1080p(0);
+    assert_eq!(picture.y[339 * 1920], 3);
+    // The first generator value from seed 37 is 1,075,491,648.
+    assert_eq!(picture.y[340 * 1920], 68);
+    assert_eq!(picture.y[660 * 1920], 0);
+    assert_eq!(&picture.y[801 * 1920..][..4], &[235, 235, 235, 2]);
+    assert_eq!(picture.u[120], 116);
+    assert_eq!(picture.v[960 + 120], 137);
+    let shifted = VideoFrame::synthetic_detail_1080p(1);
+    assert_eq!(shifted.y[340 * 1920], 79);
+    assert_eq!(shifted.pts_90khz, 1500);
+    let wrapped = VideoFrame::synthetic_detail_1080p(u32::MAX);
+    assert_eq!(wrapped.pts_90khz, u32::MAX - 1499);
+}
+
 /// Fresh identities plus their public keys, so callers never move a key
 /// before reading it.
 fn identities() -> (KeyIdentity, [u8; 32], KeyIdentity, [u8; 32]) {

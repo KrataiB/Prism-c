@@ -21,22 +21,47 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
+LINKS = ("default", "1000", "2500", "5000", "10000")
+
+
+def budget(options):
+    """Return nominal link and per-path pacing in decimal Mbps."""
+    require(options.link in LINKS, "unknown link budget")
+    if options.link == "default" and options.mode not in WIRE_LIMIT:
+        # Preserve the historical Native codec default with no link claim.
+        return None, 2500
+    link = 1000 if options.link == "default" else int(options.link)
+    paths = options.streams * options.viewers
+    return link, link * 4 // (5 * paths)
+
+
 def rows(path, tag, summary):
     previous = -1
     with path.open() as trace:
         for line in trace:
+            require(tag not in summary, "data after resource summary")
             key, *fields = line.split()
             numbers = list(map(int, fields))
             if key == tag:
+                require(tag == "T" or "L" not in summary, "data after receiver counters")
+                if tag == "T":
+                    require(len(numbers) == 8 and min(numbers) >= 0, "invalid source sample")
+                else:
+                    require(len(numbers) in (4, 5) and min(numbers[:4]) >= 0 and numbers[-1] >= -1,
+                            "invalid received sample")
                 require(numbers[0] > previous, "nonmonotonic or duplicate frame")
                 previous = numbers[0]
                 yield numbers
             elif key == "S":
+                require(len(numbers) == 3, "invalid resource summary")
                 summary[tag] = numbers
             elif key == "L":
+                require(tag == "R" and key not in summary and len(numbers) == 4 and min(numbers) >= 0,
+                        "invalid receiver counters")
                 summary[key] = numbers
             else:
                 raise ValueError("unexpected trace record")
+    require(tag in summary and (tag == "T" or "L" in summary), "missing endpoint summary")
 
 
 def percentile(hist, p):
@@ -110,13 +135,23 @@ def summarize(folder, options):
             late += int((elapsed + lag) * fps > 1_000_000_000)
     require(current is None and sent == options.frames + 120, "inconsistent endpoint traces")
     require(last > first, "invalid trial duration")
+    link, pacing = budget(options)
+    metrics = dict(revision=os.environ["GITHUB_SHA"], mode=options.mode,
+                   profile=options.profile, streams=options.streams, viewers=options.viewers,
+                   scene=options.scene, link_mbps=link, pacing_mbps=pacing, loss=options.loss,
+                   impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
+                   path="loopback" if options.role == "both" else "lan",
+                   clock_error_us=options.skew_us, stream=folder.name,
+                   frames=options.frames, received=matched, missed=late + options.frames - matched,
+                   media_mbps=total * 8 * fps / options.frames / 1e6,
+                   injected_drops=dropped, max_jitter_us=jitter,
+                   binary_bytes=options.binary.stat().st_size,
+                   timer="spin" if "PRISM_SPIN_TIMING" in os.environ else
+                         "coarse" if "PRISM_COARSE_TIMING" in os.environ else "absolute")
     if not matched:
-        print(json.dumps(dict(revision=os.environ["GITHUB_SHA"], mode=options.mode,
-                              profile=options.profile, loss=options.loss, impairment=getattr(options,"impairment",None),
-                              frames=options.frames, received=0, missed=options.frames,
-                              binary_bytes=options.binary.stat().st_size,
-                              media_mbps=total*8*fps/options.frames/1e6, sdk_us=None)), flush=True)
-        return ["no deliveries"] if options.gate or not (options.loss or getattr(options,"impairment",None)) else []
+        metrics.update(sdk_us=None, delivered_fps=0, failed_gates=["no deliveries"])
+        print(json.dumps(metrics, sort_keys=True), flush=True)
+        return metrics["failed_gates"] if options.gate or not (options.loss or metrics["impairment"]) else []
     for role in ("T", "R"):
         used, start_rss, end_rss = summary[role]
         require(used > 0 and end_rss >= start_rss > 0, "resource sample unavailable")
@@ -127,41 +162,30 @@ def summarize(folder, options):
     # Include backlog that remains at the last decoded frame in throughput.
     delivery = max(options.frames / fps, duration,
                    (last_output + options.skew_us * 1000 - schedule_start) / 1e9)
-    missed = late + options.frames - matched
-    metrics = dict(revision=os.environ["GITHUB_SHA"], mode=options.mode,
-                   profile=options.profile, streams=options.streams, viewers=options.viewers, loss=options.loss,
-                   audio_ready_p99_us=percentile(audio,99) if audio else None,
+    metrics.update(audio_ready_p99_us=percentile(audio,99) if audio else None,
                    missing_audio=missing_audio,
-                   impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
-                   path="loopback" if options.role == "both" else "lan",
-                   clock_error_us=options.skew_us, stream=folder.name,
-                   frames=options.frames, received=matched, missed=missed,
                    delivered_fps=matched/delivery, expired=expired, evicted=evicted,
                    repaired_strips=repaired, recycled=hits, rekeys=rekeys,
-                   injected_drops=dropped, max_jitter_us=jitter,
-                   media_mbps=total * 8 * fps / options.frames / 1e6,
                    cpu_cores=cpu/1e6/duration, peak_rss_mib=peak/2**20,
                    tx_cpu_cores=summary["T"][0]/1e6/duration,
                    rx_cpu_cores=summary["R"][0]/1e6/duration,
                    tx_peak_mib=summary["T"][2]/2**20,
                    rx_peak_mib=summary["R"][2]/2**20,
                    peak_growth=peak/initial-1 if initial else None,
-                   binary_bytes=options.binary.stat().st_size,
                    sdk_us=[percentile(sdk, p) for p in (50, 95, 99)],
                    scheduled_p99_us=percentile(scheduled, 99),
                    start_lag_us=[percentile(start_lag, p) for p in (50, 95, 99)],
                    busy_lag_us=[percentile(busy_lag, p) for p in (50, 95, 99)],
                    wake_lag_us=[percentile(wake_lag, p) for p in (50, 95, 99)],
                    between_codecs_us=[percentile(between, p) for p in (50, 95, 99)] if between else None,
-                   timer="spin" if "PRISM_SPIN_TIMING" in os.environ else
-                         "coarse" if "PRISM_COARSE_TIMING" in os.environ else "absolute",
                    encode_p50_us=percentile(enc, 50), decode_p50_us=percentile(dec, 50),
                    encode_p95_us=percentile(enc, 95), decode_p95_us=percentile(dec, 95))
     checks = {
         "throughput": matched == options.frames and matched/delivery >= fps*0.999,
-        "deadlines": missed * 1000 < options.frames,
+        "deadlines": metrics["missed"] * 1000 < options.frames,
         "sdk_latency": all(x <= y for x, y in zip(metrics["sdk_us"], (8000,12000,16667))),
         "bandwidth": not live or 0 < metrics["media_mbps"] <= WIRE_LIMIT[options.mode],
+        "link": link is None or 0 < metrics["media_mbps"] <= pacing,
         "audio": not live or (bool(audio) and missing_audio == 0 and metrics["audio_ready_p99_us"] <= 20000),
         "memory": initial > 0 and peak <= 80*2**20 and peak <= 1.05*initial,
         "cpu": 0 < metrics["cpu_cores"] <= 1.5,
@@ -242,6 +266,8 @@ def run(args, base, temp):
     children = []
     env = os.environ.copy()
     env.pop("PRISM_TEST_RELAY", None)
+    env["PRISM_PACING_MBPS"] = str(budget(args)[1])
+    env["PRISM_SCENE"] = args.scene
     relay = Impairment(args.impairment) if args.impairment else None
     if relay:
         env["PRISM_TEST_RELAY"] = str(relay.sock.getsockname()[1])
@@ -302,6 +328,8 @@ if __name__ == "__main__":
     parser.add_argument("binary",type=Path)
     parser.add_argument("mode",choices=(*WIRE_LIMIT,"i422","nv12"))
     parser.add_argument("--profile", default="release")
+    parser.add_argument("--link", choices=LINKS, default=os.environ.get("PRISM_LINK_MBPS", "default"))
+    parser.add_argument("--scene", choices=("bars", "detail"), default=os.environ.get("PRISM_SCENE", "bars"))
     parser.add_argument("--role",choices=("rx","tx","both"),default="both")
     parser.add_argument("--frames",type=int,default=10800)
     parser.add_argument("--streams",type=int,choices=range(1,7),default=1)
@@ -311,6 +339,7 @@ if __name__ == "__main__":
     parser.add_argument("--gate",action="store_true")
     args=parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS")=="true","Actions only")
+    require(args.scene in ("bars", "detail") and args.link in LINKS, "invalid scene or link")
     require(not args.impairment or (args.role=="both" and args.viewers==args.streams==1 and not args.gate and not args.loss),
             "impairments run only in a diagnostic loopback trial")
     require(args.viewers==1 or (args.streams==1 and args.mode in WIRE_LIMIT and args.loss==0),
@@ -332,7 +361,7 @@ if __name__ == "__main__":
             root=share/("run-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
             root.mkdir(exist_ok=True)
             identity=json.dumps([os.environ["GITHUB_SHA"],args.mode,args.frames,args.streams,args.viewers,
-                                 args.profile,str(args.ip),args.skew_us,args.loss])
+                                 args.profile,str(args.ip),args.skew_us,args.loss,args.scene,budget(args)])
             pending=root/(args.role+".tmp")
             pending.write_text(identity)
             pending.rename(root/(args.role+".json"))

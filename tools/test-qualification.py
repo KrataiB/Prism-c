@@ -22,6 +22,7 @@ class Measurements(unittest.TestCase):
         self.args = SimpleNamespace(
             binary=Path(__file__), frames=3, streams=1, loss=0, skew_us=100,
             mode="studio", viewers=1, profile="performance", role="rx", gate=True,
+            link="default", scene="bars",
         )
         with (self.root / "tx.trace").open("w") as output:
             for index in range(123):
@@ -62,6 +63,33 @@ class Measurements(unittest.TestCase):
         self.assertAlmostEqual(result["cpu_cores"], 0.6)
         self.assertEqual(result["start_lag_us"], [0, 0, 0])
         self.assertEqual(result["failed_gates"], [])
+        self.assertEqual((result["link_mbps"], result["pacing_mbps"]), (1000, 800))
+        self.assertEqual(result["scene"], "bars")
+
+    def test_link_allocation_and_different_inputs(self):
+        budget = summarize.__globals__["budget"]
+        self.args.viewers = 4
+        self.assertEqual(budget(self.args), (1000, 200))
+        self.args.link = "2500"
+        self.args.scene = "detail"
+        result, _ = self.measure("R 120 2002000000 1 0\n")
+        self.assertEqual((result["link_mbps"], result["pacing_mbps"]), (2500, 500))
+        self.assertEqual(result["scene"], "detail")
+        self.args.mode, self.args.link, self.args.viewers = "i422", "default", 1
+        self.assertEqual(budget(self.args), (None, 2500))
+        self.args.streams, self.args.link = 4, "10000"
+        self.assertEqual(budget(self.args), (10000, 2000))
+        self.args.link = "0"
+        with self.assertRaises(RuntimeError):
+            budget(self.args)
+
+    def test_no_delivery_retains_workload_and_failures(self):
+        self.args.viewers = 4
+        self.args.link = "2500"
+        result, failures = self.measure("")
+        self.assertEqual(result["failed_gates"], ["no deliveries"])
+        self.assertEqual(failures, result["failed_gates"])
+        self.assertEqual((result["viewers"], result["pacing_mbps"]), (4, 500))
 
     def test_late_start_is_separate_from_sdk_latency(self):
         path = self.root / "tx.trace"
@@ -119,6 +147,11 @@ class Measurements(unittest.TestCase):
         with redirect_stdout(StringIO()) as out:
             compare(trials)
         self.assertIn("-10.00%", out.getvalue())
+        self.assertIn("throughput (5/5)", out.getvalue())
+        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"),
+                            ("link_mbps", 2500), ("impairment", "burst"), ("clock_error_us", 200)]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                compare([dict(trials[0], **{name: value}), *trials[1:]])
         with self.assertRaises(ValueError):
             compare(trials[:-1])
 
@@ -129,9 +162,18 @@ class Measurements(unittest.TestCase):
         self.assertEqual(set(failures), {"throughput", "deadlines", "sdk_latency"})
 
     def test_bad_clock_and_duplicate_are_rejected(self):
-        for records in ["R 120 1999000000 1 0\n", "R 120 2000000000 1 0\n" * 2]:
+        for records in ["R 120 1999000000 1 0\n", "R 120 2000000000 1 0\n" * 2,
+                        "R 120 2000000000 -1 0\n", "R 120 2000000000 1 -2\n"]:
             with self.assertRaises(RuntimeError):
                 self.measure(records)
+
+    def test_incomplete_or_replaced_resource_summaries_fail(self):
+        path = self.root / "tx.trace"
+        trace = path.read_text()
+        for bad in [trace.split("S ")[0], trace + "S 1 1 1\n", trace + "T 123 0 0 1 1 0 0 0\n"]:
+            path.write_text(bad)
+            with self.assertRaises(RuntimeError):
+                self.measure("R 120 2002000000 500000 0\n")
 
 
 if __name__ == "__main__":

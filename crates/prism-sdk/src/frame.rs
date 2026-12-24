@@ -127,7 +127,9 @@ impl VideoFrame {
         let w = usize::from(geometry::WIDTH_1080P);
         let h = usize::from(geometry::HEIGHT_1080P);
         let cw = w / 2;
-        let shift = (frame_idx.wrapping_mul(16)) as usize;
+        // The luma and chroma bars repeat after at most 256 bars. Reduce
+        // the shift before adding a column on 32-bit targets.
+        let shift = (frame_idx.wrapping_mul(16) % (240 * 256)) as usize;
         let mut y = vec![0u8; w * h];
         let mut u = vec![0u8; cw * h];
         let mut v = vec![0u8; cw * h];
@@ -149,6 +151,27 @@ impl VideoFrame {
             v,
             pts_90khz: frame_idx.wrapping_mul(1500),
         }
+    }
+
+    /// Generate the deterministic Studio fidelity scene. It adds a moving
+    /// ramp, seeded luma noise and a bright grid to [`Self::synthetic_1080p`].
+    /// The time base is 90 kHz at 60 frames per second.
+    #[must_use]
+    pub fn synthetic_detail_1080p(frame_idx: u32) -> Self {
+        let mut picture = Self::synthetic_1080p(frame_idx);
+        let mut state = 37_u32;
+        let shift = (frame_idx as usize % (41 * 210)) * 11;
+        for (i, y) in picture.y.iter_mut().enumerate() {
+            let (x, row) = (i % 1920, i / 1920);
+            let offset = x + shift;
+            if (340..660).contains(&row) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *y = 16 + ((offset + row * 2) % 210) as u8 + (state >> 29) as u8;
+            } else if row > 800 && (offset % 41 < 3 || row % 37 < 3) {
+                *y = 235;
+            }
+        }
+        picture
     }
 
     /// Borrows the three planar slices of strip `strip_id`.

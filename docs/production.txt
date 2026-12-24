@@ -53,6 +53,13 @@ to the allocated link rate. On a 1 Gbps link the harness allocates 800 Mbps
 to one stream or 200 Mbps per stream for four streams. The actual mean
 throughput also depends on the achieved frame rate.
 
+For four 250,000-byte pictures from one capture, even the fixed budgets
+above need 4 x 298,962 x 8 bits. Sending all four over one 1 Gbps uplink
+takes at least 9.57 ms before Ethernet overhead, encoding, queueing or
+decoding. That exceeds the 8 ms median target for the last completion.
+Try 2.5 Gbps or faster for four simultaneous Studio viewers and repeat
+on the real switch. A virtual pacing change cannot validate the link.
+
 Live presets request limited-range BT.709 NV12, constant bitrate, no B
 pictures and at most 20 pictures between IDRs. Repeat parameter sets on
 each IDR. A closed GOP and actual rate require independent measurement.
@@ -96,6 +103,22 @@ comparison. Keep measurements from different images separate. Save
 the run URL, exact SHA, Apple model, OS, Rust version and network settings
 with each decision. Run CI and the separate Miri workflow at that SHA.
 A missing job or failed gate leaves the affected capability unqualified.
+
+The scene and link_mbps inputs apply to endpoint timing experiments,
+including lab runs. With scene=bars (default), alternate two retained
+moving bar frames. Live and preview use clamped luma and neutral chroma.
+With scene=detail, use the same two offsets of the original noisy diagonal
+ramp and grid used for fidelity. Live uses limited-range chroma sampled
+from 4:2:2 into NV12. Preview samples every third pixel and row. These
+two-frame inputs test repeatable costs. Rehearse full-motion footage too.
+
+The default link budget is 1000 Mbps for Studio and Live. Native retains
+its historical 2500 Mbps pacing cap per path with no assumed link rate.
+Explicit 1000, 2500, 5000 and 10000 Mbps choices divide 80% equally across
+paths for all modes. Each endpoint negotiates that allocation. The link
+check compares nominal video Mbps to the share whenever a link is set.
+Record the actual NIC speed separately. The comparison refuses mixed
+workloads and lists failed gates across all five runs per profile.
 
   compare       One macOS runner, five rotating rounds of release,
                 performance (fat LTO) and compact (size optimization and
