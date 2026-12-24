@@ -55,6 +55,8 @@ impl Decoder {
         self.previous.resize(WIDTH * 4, 0);
         self.work.resize(WIDTH * 4, 0);
         let mut scratch = [0; WIDTH];
+        let mut last = None;
+        let mut run = 0;
         for row in 0..usize::from(height) / 2 {
             if row.is_multiple_of(SLICE_ROWS)
                 && take(&mut data, 6)? != slice_header(row / SLICE_ROWS)
@@ -74,6 +76,27 @@ impl Decoder {
                 return Ok(false);
             }
             let mut body = take(&mut data, size)?;
+            // D=10 has no dependency on the previous entropy state. With
+            // four identical precincts, the two current inverse 5/3 outputs
+            // have the same neighbours as the previous pair. The retained
+            // even row and detail are already current.
+            let coded = (header, body);
+            if last == Some(coded) {
+                run += 1;
+            } else {
+                last = Some(coded);
+                run = 1;
+            }
+            if run >= 4 {
+                for (plane, w) in planes.iter_mut().zip(WIDTHS) {
+                    let pos = (2 * row - 1) * w;
+                    plane.copy_within(pos - 2 * w..pos, pos);
+                    if pos + 3 * w == plane.len() {
+                        plane.copy_within(pos..pos + w, pos + 2 * w);
+                    }
+                }
+                continue;
+            }
             self.work.fill(0);
             for (start, end) in PACKETS {
                 if body.first().is_some_and(|&v| v & 0x80 != 0) {

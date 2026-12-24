@@ -153,6 +153,7 @@ jobs:
           "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
             codec::studio_filter_preserves_edges_and_partial_tiles \
             codec::studio_reference::studio_pixels_match_general_jpegxs_decode \
+            codec::studio_reference::studio_repeated_precincts_match_independent_inverse_lifting \
             sender::tests::studio_input_storage_is_reused_without_mutating_the_source \
             sender::tests::viewers_share_ready_strips_and_wake_on_an_aborted_picture \
             tests::sdk_end_to_end_jpegxs_parallel_loopback \
@@ -172,6 +173,7 @@ jobs:
             codec::studio::tests::sparse_groups_cannot_reuse_magnitudes_from_an_earlier_picture \
             codec::studio::tests::centered_strip_decodes_and_never_accepts_short_entropy_data \
             codec::studio::tests::decode_reuses_allocations_and_replaces_every_plane \
+            codec::studio::tests::repeated_rows_preserve_coded_bytes_around_transitions_and_edges \
             codec::studio::tests::inverse_lifting_uses_the_next_even_sample_and_extends_the_edges \
             codec::studio::tests::weights_refine_one_band_at_a_time \
             codec::studio::tests::encoded_sign_cost_matches_uniform_quantization

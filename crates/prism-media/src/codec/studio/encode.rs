@@ -146,6 +146,15 @@ impl Encoder {
         height: u16,
         target: usize,
     ) -> Result<Vec<u8>, Status> {
+        self.encode_inner::<true>(planes, height, target)
+    }
+
+    pub(super) fn encode_inner<const REUSE: bool>(
+        &mut self,
+        planes: [&[u8]; 3],
+        height: u16,
+        target: usize,
+    ) -> Result<Vec<u8>, Status> {
         if !matches!(height, 16 | 128 | 136 | 144)
             || target > 250_000
             || planes
@@ -162,14 +171,39 @@ impl Encoder {
             return Err(Status::BufferTooSmall);
         }
 
-        self.groups.resize(rows * GROUPS, [0; 4]);
-        self.widths.resize(rows * GROUPS, 0);
-        self.rows.resize_with(rows, Precinct::default);
+        // Keep the largest scratch extent seen on this worker. Each live
+        // group is overwritten before use. Short strips never read the tail.
+        if self.rows.len() < rows {
+            self.groups.resize(rows * GROUPS, [0; 4]);
+            self.widths.resize(rows * GROUPS, 0);
+            self.rows.resize_with(rows, Precinct::default);
+        }
         self.previous.resize(WIDTH * 2, 0);
         self.work.resize(WIDTH * 4, 0);
         let mut scratch = [0; WIDTH];
         let positions = [0, 2 * WIDTH, 3 * WIDTH];
-        for (row, cost) in self.rows.iter_mut().enumerate() {
+        let mut sources = [0usize; 72];
+        let mut runs = [0usize; 72];
+        let mut source = 0;
+        for (row, cost) in self.rows[..rows].iter_mut().enumerate() {
+            // The vertical 5/3 transform depends on rows r-2 through r+2.
+            // If that whole neighbourhood repeats at distance two, its high
+            // row (the state for the next transform) is unchanged too.
+            let repeated = REUSE
+                && row > 0
+                && planes.iter().zip(WIDTHS).all(|(&plane, w)| {
+                    let start = (2 * row).saturating_sub(4) * w;
+                    let end = ((2 * row + 3) * w).min(plane.len());
+                    plane[start..end - 2 * w] == plane[start + 2 * w..end]
+                });
+            if !repeated {
+                source = row;
+            }
+            sources[row] = source;
+            runs[source] += 1;
+            if repeated {
+                continue;
+            }
             for c in 0..3 {
                 let w = WIDTHS[c];
                 let offset = positions[c];
@@ -192,14 +226,22 @@ impl Encoder {
             }
         }
         let budget = target - fixed;
-        let rank = select_rank(0, |r| {
-            self.rows.iter().map(|p| p.bytes(r)).sum::<usize>() <= budget
-        });
-        let mut spare = budget - self.rows.iter().map(|p| p.bytes(rank)).sum::<usize>();
+        let cost = |rank| {
+            self.rows[..rows]
+                .iter()
+                .zip(&runs)
+                .filter(|(_, count)| **count != 0)
+                .map(|(p, &count)| p.bytes(rank) * count)
+                .sum::<usize>()
+        };
+        let rank = select_rank(0, |r| cost(r) <= budget);
+        let mut spare = budget - cost(rank);
         let mut out = vec![0; target];
         out[..HEADER].copy_from_slice(&main_header(height, target));
         let mut position = HEADER;
-        for (i, row) in self.rows.iter().enumerate() {
+        let mut last = None;
+        for (i, &source) in sources[..rows].iter().enumerate() {
+            let row = &self.rows[source];
             if i.is_multiple_of(SLICE_ROWS) {
                 out[position..position + 6].copy_from_slice(&slice_header(i / SLICE_ROWS));
                 position += 6;
@@ -219,6 +261,20 @@ impl Encoder {
             };
             spare -= used - base;
             let len = if i + 1 == rows { used + spare } else { used };
+            // These packets have no vertical entropy predictor. Equal
+            // coefficients and Q/R give byte-identical payloads, even at
+            // a slice boundary. The final length may include filler.
+            if let Some((previous, old_choice, start)) = last
+                && previous == source
+                && old_choice == choice
+            {
+                out.copy_within(start..start + used, position);
+                out[position..position + 3]
+                    .copy_from_slice(&((len - PRECINCT_HEADER) as u32).to_be_bytes()[1..]);
+                position += len;
+                continue;
+            }
+            last = Some((source, choice, position));
             let precinct = &mut out[position..][..len];
             precinct[..3].copy_from_slice(&((len - PRECINCT_HEADER) as u32).to_be_bytes()[1..]);
             let q = Quantizer::from_rank(choice);
@@ -229,7 +285,7 @@ impl Encoder {
             let mut cursor = PRECINCT_HEADER;
             for (start, end) in PACKETS {
                 let sizes = row.packet(start, end, q);
-                cursor += self.write_packet(i, start, end, sizes, q, &mut precinct[cursor..]);
+                cursor += self.write_packet(source, start, end, sizes, q, &mut precinct[cursor..]);
             }
             debug_assert_eq!(cursor, used);
             position += len;

@@ -99,6 +99,36 @@ fn encoded_sign_cost_matches_uniform_quantization() {
 }
 
 #[test]
+fn repeated_rows_preserve_coded_bytes_around_transitions_and_edges() {
+    let mut fast = Encoder::default();
+    let mut full = Encoder::default();
+    for rows in [16, 136] {
+        // A two-line stripe with nonzero vertical detail. Perturb each
+        // component separately near the beginning, middle and final pair.
+        let mut planes = super::WIDTHS.map(|width| {
+            (0..rows * width)
+                .map(|i| ((i / width % 2) * 77 + (i % width) / 16) as u8)
+                .collect::<Vec<_>>()
+        });
+        for (component, line) in [(0, 0), (1, rows / 2), (2, rows - 1)] {
+            let plane = &mut planes[component];
+            plane[line * super::WIDTHS[component] + 17] ^= 255;
+            let input = planes.each_ref().map(Vec::as_slice);
+            for size in [rows * 200, rows * 229 + 7] {
+                let expected = full
+                    .encode_inner::<false>(input, rows as u16, size)
+                    .unwrap();
+                let actual = fast.encode(input, rows as u16, size).unwrap();
+                assert!(
+                    actual == expected,
+                    "component {component} line {line} at {size} bytes"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn decode_reuses_allocations_and_replaces_every_plane() {
     let mut encoder = Encoder::default();
     let mut decoder = super::Decoder::default();

@@ -48,6 +48,39 @@ fn studio_decodes_with_svt() {
 }
 
 #[test]
+fn studio_repeated_precincts_match_independent_inverse_lifting() {
+    let mut encoder = prism::codec::studio::Encoder::default();
+    let mut decoder = prism::codec::studio::Decoder::default();
+    for rows in [16, 136] {
+        let mut planes = [1920, 960, 960].map(|w| {
+            (0..rows * w)
+                .map(|i| if i / w % 2 == 0 { 23 } else { 216 })
+                .collect::<Vec<_>>()
+        });
+        for line in [0, 8, rows - 3] {
+            planes[0][1920 * line + 700] = 128;
+            let bytes = encoder
+                .encode(
+                    planes.each_ref().map(Vec::as_slice),
+                    rows as u16,
+                    rows * 230,
+                )
+                .unwrap();
+            let general =
+                oxideav_jpegxs::decode_with(&bytes, &oxideav_jpegxs::DecodeOptions::default())
+                    .unwrap();
+            let fast = decoder.decode(&bytes, rows as u16).unwrap().unwrap();
+            for (plane, reference) in fast.iter().zip(&general.planes) {
+                assert!(
+                    plane == &reference.data,
+                    "height {rows}, changed row {line}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn studio_pixels_match_general_jpegxs_decode() {
     let codec = JpegXsCodec::new(crate::JpegXsConfig::default()).unwrap();
     let mut frame = VideoFrame::synthetic_1080p(3);

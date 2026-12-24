@@ -53,6 +53,9 @@ The general oxideav decoder supplies the expected bytes for those planes.
 Storage tests cycle centered gray through each Studio height over planes
 initially filled with 13 or 255. The encoder test replaces the top strip
 with gray and restores its original samples. Both check allocation reuse.
+Repeated-row cases alternate two different rows and perturb individual
+samples at vertical transitions. They compare encoded bytes with full
+lifting and decoded planes with the independent general decoder.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.
