@@ -116,7 +116,8 @@ Receive and synchronize
 Use subscription.receiver() or the Receiver from push. Give each mutable
 context a single owner. Keep polling to process control and feedback even
 when the display is idle. A timeout yields Ok(None). A zero timeout polls
-without waiting. Use the matching API for the negotiated representation.
+up to 256 datagrams without waiting for more input. Poll again to continue
+an incomplete picture. Use the API for the negotiated representation.
 
   i422 planes       recv_frame                  ReceivedFrame
   Packed samples    recv_frame_buffer           ReceivedFrameBuffer

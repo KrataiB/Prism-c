@@ -28,9 +28,13 @@ The workflow at ../../.github/workflows/ci.yml runs the workspace tests and
 the independent verifier. Change expected bytes only for a deliberate format
 change or an update to the independent reference.
 
-The SDK restart test queues a synthetic P2 control header on a fresh port.
-Its loopback relay discards the confirmation and forwards only the first
-data packet. The receiver must deliver the original picture without repair.
+The SDK restart test queues a synthetic P2 control header on both fresh
+ports. Its session ID begins with the numeric cookie challenge subtype.
+The relay discards the confirmation and forwards only the first data
+packet. The receiver must deliver the original picture without repair.
+An independent datagram test uses a third loopback port, a 12,000-byte
+datagram and an empty datagram. A zero-timeout poll has a shared budget
+of 256 packets even across several completed strips.
 
 Studio uses deterministic moving 1080p bars with diagonal luma detail,
 seeded low-amplitude noise and a high-contrast grid in

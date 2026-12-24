@@ -422,6 +422,8 @@ fn restart_ignores_old_control_and_delivers_media_that_confirms_the_handshake() 
     // A late control can reach a newly rebound port, before any HELLO.
     let mut old = [0; P2_HEADER_SIZE + 16];
     old[..3].copy_from_slice(b"P2\x66");
+    // Its session ID begins with the numeric HELLO_RETRY subtype.
+    old[4] = 3;
     relay.send_to(&old, addr).unwrap();
     let receiver = thread::spawn(move || {
         let mut rx = bound.accept().unwrap();
@@ -438,6 +440,11 @@ fn restart_ignores_old_control_and_delivers_media_that_confirms_the_handshake() 
             if from == addr {
                 relay.send_to(&packet[..n], source.unwrap()).unwrap();
                 continue;
+            }
+            if source.is_none() {
+                // Reusing the initiator port can also leave stale P2 control
+                // in front of the actual cookie challenge or response.
+                relay.send_to(&old, from).unwrap();
             }
             source = Some(from);
             match MsgType(packet[2] >> 4) {

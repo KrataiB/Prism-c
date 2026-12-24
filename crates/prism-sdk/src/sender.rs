@@ -509,18 +509,27 @@ impl Sender {
                     }
                     continue;
                 }
+                udp::RecvOutcome::Truncated { from, .. } if from != peer_addr => continue,
                 udp::RecvOutcome::Truncated { full_len, .. } => {
                     return Err(SdkError::TruncatedDatagram { full_len });
                 }
             };
+            // Both endpoints can reuse their UDP ports on reconnect.
+            // Only a HELLO subheader has a handshake subtype at byte four.
+            if msg_len < 5 || &buf[..2] != b"P2" || buf[2] >> 4 != MsgType::HELLO.0 {
+                continue;
+            }
             let now_ns = clock::monotonic_ns();
-            if msg_len >= 5 && &buf[..2] == b"P2" && buf[4] == HsType::HelloRetry as u8 {
+            if buf[4] == HsType::HelloRetry as u8 {
                 if retried {
                     return Err(SdkError::Handshake("duplicate HELLO_RETRY"));
                 }
                 retried = true;
                 let n = init_s.on_hello_retry(&buf[..msg_len], now_ns, &mut reply)?;
                 sock.send(peer_addr, &reply[..n])?;
+                continue;
+            }
+            if buf[4] != HsType::HelloResp as u8 {
                 continue;
             }
             let confirm_len = init_s.on_hello_resp(&buf[..msg_len], now_ns, &mut reply)?;
@@ -1416,7 +1425,9 @@ impl Sender {
             let len = match self.sock.receive_timeout(&mut self.rx_buf, Some(0))? {
                 udp::RecvOutcome::Datagram { len, from } if from == self.peer_addr => len,
                 udp::RecvOutcome::Datagram { .. } => continue,
-                udp::RecvOutcome::Timeout | udp::RecvOutcome::Empty { .. } => break,
+                udp::RecvOutcome::Timeout => break,
+                udp::RecvOutcome::Empty { .. } => continue,
+                udp::RecvOutcome::Truncated { from, .. } if from != self.peer_addr => continue,
                 udp::RecvOutcome::Truncated { full_len, .. } => {
                     return Err(SdkError::TruncatedDatagram { full_len });
                 }

@@ -50,6 +50,27 @@ struct RawStrip {
     received_at: Instant,
 }
 
+// Limit zero-timeout calls even when the socket never becomes empty.
+// Timed calls use the existing absolute deadline, including across strips.
+struct ReadBudget(Option<u16>);
+
+impl ReadBudget {
+    fn new(timeout_ms: u32) -> Self {
+        Self((timeout_ms == 0).then_some(256))
+    }
+
+    fn take(&mut self) -> bool {
+        match &mut self.0 {
+            None => true,
+            Some(0) => false,
+            Some(remaining) => {
+                *remaining -= 1;
+                true
+            }
+        }
+    }
+}
+
 const WINDOW: usize = protocol::P2_RING_FRAMES as usize;
 const CONTROL_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -311,6 +332,7 @@ impl BoundReceiver {
                     }
                     continue;
                 }
+                udp::RecvOutcome::Truncated { from, .. } if confirming != Some(from) => continue,
                 udp::RecvOutcome::Truncated { full_len, .. } => {
                     return Err(SdkError::TruncatedDatagram { full_len });
                 }
@@ -630,6 +652,8 @@ impl Receiver {
     /// `CodecKind::External` streams (`strip_count = 1`), returning `Ok(None)`
     /// on timeout. For inter-coded streams, call [`Self::finish_access_unit`]
     /// or [`Self::report_decode`] before receiving the next access unit.
+    /// A zero timeout processes up to 256 datagrams. Call again to continue
+    /// a partially received picture.
     ///
     /// # Errors
     /// Returns [`SdkError`] on closed session, configuration mismatch, or socket/protocol error.
@@ -640,6 +664,7 @@ impl Receiver {
             ));
         }
         let read_deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let mut budget = ReadBudget::new(timeout_ms);
         loop {
             self.expire_access_units()?;
             let wait_ms = if timeout_ms == 0 {
@@ -650,7 +675,7 @@ impl Receiver {
                     .as_millis()
                     .clamp(1, u128::from(u32::MAX)) as u32
             };
-            if let Some(raw) = self.next_raw_strip(wait_ms, true)? {
+            if let Some(raw) = self.next_raw_strip(wait_ms, true, &mut budget)? {
                 let RawStrip { strip, received_at } = raw;
                 self.pending_raw[strip.frame_id as usize % WINDOW] = None;
                 self.expire_before(strip.frame_id);
@@ -758,7 +783,12 @@ impl Receiver {
         Ok(())
     }
 
-    fn next_raw_strip(&mut self, timeout_ms: u32, assemble: bool) -> Result<Option<RawStrip>> {
+    fn next_raw_strip(
+        &mut self,
+        timeout_ms: u32,
+        assemble: bool,
+        budget: &mut ReadBudget,
+    ) -> Result<Option<RawStrip>> {
         if self.closed {
             return Err(SdkError::Closed);
         }
@@ -791,6 +821,9 @@ impl Receiver {
                     None => return Ok(None),
                 }
             };
+            if !budget.take() {
+                return Ok(None);
+            }
             polled = true;
             if self.first_media.is_none() && self.rx_batch.peek().is_none() {
                 self.sock.fill_batch(&mut self.rx_batch, wait_ms)?;
@@ -816,6 +849,11 @@ impl Receiver {
                         udp::RecvOutcome::Datagram { .. } | udp::RecvOutcome::Empty { .. },
                         _,
                     )) => {
+                        continue;
+                    }
+                    Some((udp::RecvOutcome::Truncated { from, .. }, _))
+                        if from != self.peer_addr =>
+                    {
                         continue;
                     }
                     Some((udp::RecvOutcome::Truncated { full_len, .. }, _)) => {
@@ -1005,7 +1043,7 @@ impl Receiver {
     }
 
     /// Receives and decodes the next completed strip within `timeout_ms`.
-    /// Returns `Ok(None)` on timeout.
+    /// Returns `Ok(None)` on timeout. A zero timeout polls up to 256 datagrams.
     ///
     /// # Errors
     /// Returns [`SdkError::Closed`] after peer close, or protocol/codec/socket errors.
@@ -1015,7 +1053,8 @@ impl Receiver {
                 "use Receiver::recv_frame_buffer for NV12",
             ));
         }
-        let Some(raw) = self.next_raw_strip(timeout_ms, false)? else {
+        let Some(raw) = self.next_raw_strip(timeout_ms, false, &mut ReadBudget::new(timeout_ms))?
+        else {
             return Ok(None);
         };
         let result = Self::decode_raw_strip(self.codec.as_ref(), self.format.width, &raw);
@@ -1141,7 +1180,8 @@ impl Receiver {
 
     /// Returns the next displayable picture. A read timeout leaves partial
     /// pictures in the receive window until their display deadline.
-    /// A zero timeout polls queued UDP datagrams without blocking.
+    /// A zero timeout processes up to 256 queued datagrams without waiting
+    /// for more input. Repeat the poll to continue an incomplete picture.
     ///
     /// # Errors
     /// Propagates socket, protocol, or codec errors.
@@ -1196,6 +1236,7 @@ impl Receiver {
             ));
         }
         let read_deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let mut budget = ReadBudget::new(timeout_ms);
         let mut polled = false;
         loop {
             if let Some(frame) = self.oldest_pending() {
@@ -1240,7 +1281,7 @@ impl Receiver {
                     .clamp(1, 50) as u32
             };
             polled = true;
-            if let Some(raw) = self.next_raw_strip(wait_ms, true)? {
+            if let Some(raw) = self.next_raw_strip(wait_ms, true, &mut budget)? {
                 let index = raw.strip.frame_id as usize % WINDOW;
                 let frame = self.pending_raw[index].as_mut().unwrap();
                 if raw.strip.strip_id == 0 {
@@ -1561,5 +1602,27 @@ impl Receiver {
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.shutdown_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonblocking_budget_is_shared_across_strips() {
+        let mut poll = ReadBudget::new(0);
+        // Even a frame crossing several receive batches and strips gets
+        // a single allowance, including unrelated datagrams.
+        for count in [16, 128, 112] {
+            for _ in 0..count {
+                assert!(poll.take());
+            }
+        }
+        assert!(!poll.take());
+        assert!(!poll.take());
+        assert!(ReadBudget::new(0).take());
+        let mut timed = ReadBudget::new(10);
+        assert!((0..512).all(|_| timed.take()));
     }
 }

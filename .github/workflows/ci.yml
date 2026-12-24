@@ -121,6 +121,8 @@ jobs:
             config::tests::stream_config_enforces_mtu_and_external_capacity \
             media::receiver::tests::confirmed_rekey_reuses_storage_and_forgets_the_old_window \
             four_subscribers_share_video_with_independent_tally \
+            unrelated_datagrams_do_not_interrupt_paired_video_or_feedback \
+            receiver::tests::nonblocking_budget_is_shared_across_strips \
             subscription_rekeys_and_requires_a_fresh_picture \
             live::tests::one_full_queue_does_not_block_another \
             live_presets_match_transport \

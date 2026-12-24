@@ -22,6 +22,32 @@ fn config(a: u8, b: u8) -> StreamConfig {
 }
 
 #[test]
+fn unrelated_datagrams_do_not_interrupt_paired_video_or_feedback() {
+    let bound = Publisher::bind(config(9, 1), false).unwrap();
+    let mut cfg = config(1, 9);
+    cfg.peer_addr = Some(([127, 0, 0, 1], bound.local_port().unwrap()).into());
+    let join = thread::spawn(move || Subscription::connect(cfg, false).unwrap());
+    let mut tx = bound.accept().unwrap();
+    let mut sub = join.join().unwrap();
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for port in [
+        tx.local_port().unwrap(),
+        sub.receiver().local_port().unwrap(),
+    ] {
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        other.send_to(&[0; 12_000], peer).unwrap();
+        other.send_to(&[], peer).unwrap();
+    }
+    tx.poll_feedback().unwrap();
+    tx.send_access_unit(b"unit", 90, true).unwrap();
+    let rx = sub.receiver();
+    let unit = rx.recv_access_unit(2000).unwrap().unwrap();
+    assert_eq!(unit.payload, b"unit");
+    rx.finish_access_unit(unit, true).unwrap();
+    tx.poll_feedback().unwrap();
+}
+
+#[test]
 fn four_subscribers_share_video_with_independent_tally() {
     let mut publisher = Publisher::new();
     let mut receivers = Vec::new();
