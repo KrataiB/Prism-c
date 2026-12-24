@@ -12,7 +12,7 @@ use std::time::Duration;
 use prism_core::Status;
 use prism_core::types::PeerAddr;
 
-/// Received-buffer size recommended by sections 7.8 and 8.11 (4 MB).
+/// Preferred socket queue size for high-rate video (4 MiB).
 pub const DEFAULT_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
 
 /// A socket address in protocol-neutral form.
@@ -272,6 +272,17 @@ fn send_datagram(
     Ok(())
 }
 
+// Some systems reject a request above the kernel limit instead of
+// clamping it. Retry smaller queues only while they improve the default.
+fn request_buffer(mut bytes: usize, current: Option<usize>, mut set: impl FnMut(usize) -> bool) {
+    while bytes != 0 && !set(bytes) {
+        bytes /= 2;
+        if current.is_none_or(|size| bytes <= size) {
+            break;
+        }
+    }
+}
+
 /// A bound UDP socket. Caches the last configured receive timeout and
 /// non-blocking mode to avoid redundant `setsockopt` calls per packet.
 pub struct Socket {
@@ -282,6 +293,8 @@ pub struct Socket {
 impl Socket {
     /// Binds an IPv4 or IPv6 datagram socket. `port` 0 picks an ephemeral
     /// port; `bind_ip` `None` binds the wildcard address.
+    /// A nonzero buffer request applies to both directions, best effort.
+    /// Inspect [`Self::buffer_sizes`] for the effective kernel settings.
     ///
     /// # Errors
     /// [`Status::Io`] when the address cannot be parsed or bound.
@@ -304,13 +317,30 @@ impl Socket {
         set_dont_fragment(&socket, ipv6)?;
         if rcvbuf_bytes > 0 {
             let sock_ref = socket2::SockRef::from(&socket);
-            let _ = sock_ref.set_recv_buffer_size(rcvbuf_bytes);
-            let _ = sock_ref.set_send_buffer_size(rcvbuf_bytes);
+            request_buffer(rcvbuf_bytes, sock_ref.recv_buffer_size().ok(), |bytes| {
+                sock_ref.set_recv_buffer_size(bytes).is_ok()
+            });
+            request_buffer(rcvbuf_bytes, sock_ref.send_buffer_size().ok(), |bytes| {
+                sock_ref.set_send_buffer_size(bytes).is_ok()
+            });
         }
         Ok(Self {
             inner: socket,
             wait_mode: Cell::new(WaitMode::Unset),
         })
+    }
+
+    /// Returns the OS-reported receive and send queue sizes in bytes.
+    /// Kernel accounting can include overhead for each datagram.
+    ///
+    /// # Errors
+    /// [`Status::Io`] if either socket option cannot be read.
+    pub fn buffer_sizes(&self) -> Result<(usize, usize), Status> {
+        let socket = socket2::SockRef::from(&self.inner);
+        Ok((
+            socket.recv_buffer_size().map_err(|_| Status::Io)?,
+            socket.send_buffer_size().map_err(|_| Status::Io)?,
+        ))
     }
 
     /// The bound local port.
@@ -615,6 +645,31 @@ mod tests {
     }
 
     #[test]
+    fn buffer_request_retries_without_shrinking_a_working_default() {
+        let mut attempts = Vec::new();
+        request_buffer(4 << 20, Some(64 << 10), |bytes| {
+            attempts.push(bytes);
+            bytes <= 1 << 20
+        });
+        assert_eq!(attempts, [4 << 20, 2 << 20, 1 << 20]);
+        attempts.clear();
+        request_buffer(512 << 10, Some(192 << 10), |bytes| {
+            attempts.push(bytes);
+            false
+        });
+        assert_eq!(attempts, [512 << 10, 256 << 10]);
+        attempts.clear();
+        request_buffer(128, None, |bytes| {
+            attempts.push(bytes);
+            false
+        });
+        assert_eq!(attempts, [128]);
+        let socket = Socket::open(Some("127.0.0.1"), 0, false, DEFAULT_RCVBUF_BYTES).unwrap();
+        let (receive, send) = socket.buffer_sizes().unwrap();
+        assert!(receive > 0 && send > 0);
+    }
+
+    #[test]
     fn batch_preserves_order_and_distinct_receive_outcomes() {
         for (ip, v6) in [("127.0.0.1", false), ("::1", true)] {
             let tx = Socket::open(Some(ip), 0, v6, 0).unwrap();
@@ -627,11 +682,11 @@ mod tests {
             tx.send(dst, b"b").unwrap();
 
             let mut batch = ReceiveBatch::new(16).unwrap();
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                rx.fill_batch(&mut batch, 100).unwrap();
-                assert_eq!(batch.len, 4);
-            }
+            // Even loopback can deliver the fourth packet after the first
+            // drain. A batch waits for one packet and then polls the queue.
+            rx.fill_batch(&mut batch, 100).unwrap();
+            assert!((1..=4).contains(&batch.len));
+            assert_eq!(rx.fill_batch(&mut batch, 0), Err(Status::State));
             for expected in [b"a".as_slice(), b"", &[5; 80], b"b"] {
                 if batch.peek().is_none() {
                     rx.fill_batch(&mut batch, 100).unwrap();
@@ -660,6 +715,7 @@ mod tests {
                     }
                 }
             }
+            assert!(batch.peek().is_none());
             rx.fill_batch(&mut batch, 0).unwrap();
             assert!(batch.pop().is_none());
             tx.send(dst, b"c").unwrap();

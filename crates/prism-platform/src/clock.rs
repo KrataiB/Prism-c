@@ -26,7 +26,7 @@ pub fn wait_until(deadline: Instant) {
             std::hint::spin_loop();
             continue;
         }
-        let delay = remaining - Duration::from_micros(80);
+        let delay = remaining.saturating_sub(Duration::from_micros(80));
         #[cfg(target_os = "macos")]
         if darwin_wait(delay) {
             continue;
