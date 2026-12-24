@@ -26,7 +26,7 @@ struct Precinct {
 }
 
 impl Precinct {
-    fn packet(&self, start: usize, end: usize, quant: Quantizer) -> [usize; 3] {
+    fn packet(&self, start: usize, end: usize, quant: Quantizer<'_>) -> [usize; 3] {
         let mut bits = Bits::default();
         for band in start..end {
             let delta = self.costs[band][usize::from(quant.truncation(band))];
@@ -37,8 +37,8 @@ impl Precinct {
         bits.bytes()
     }
 
-    fn bytes(&self, rank: usize) -> usize {
-        let q = Quantizer::from_rank(rank);
+    fn bytes(&self, rank: usize, gains: &[u8; BANDS]) -> usize {
+        let q = Quantizer::from_rank(rank, gains);
         let mut len = PRECINCT_HEADER;
         for (start, end) in PACKETS {
             let [count, data, sign] = self.packet(start, end, q);
@@ -146,7 +146,25 @@ impl Encoder {
         height: u16,
         target: usize,
     ) -> Result<Vec<u8>, Status> {
-        self.encode_inner::<true>(planes, height, target)
+        self.encode_with_gains(planes, height, target, &super::GAIN)
+    }
+
+    /// As [`Self::encode`], with explicit wavelet gains in JPEG XS band
+    /// order. Each group of three sets Y, Cb and Cr for one band. Larger
+    /// gains protect more bitplanes. Priorities retain their Annex H order.
+    /// The encoder writes these values to WGT.
+    ///
+    /// # Errors
+    /// Returns [`Status::Invalid`] for a gain outside 0..=6 or invalid
+    /// geometry and the same byte budget errors as [`Self::encode`].
+    pub fn encode_with_gains(
+        &mut self,
+        planes: [&[u8]; 3],
+        height: u16,
+        target: usize,
+        gains: &[u8; BANDS],
+    ) -> Result<Vec<u8>, Status> {
+        self.encode_inner::<true>(planes, height, target, gains)
     }
 
     pub(super) fn encode_inner<const REUSE: bool>(
@@ -154,8 +172,10 @@ impl Encoder {
         planes: [&[u8]; 3],
         height: u16,
         target: usize,
+        gains: &[u8; BANDS],
     ) -> Result<Vec<u8>, Status> {
         if !matches!(height, 16 | 128 | 136 | 144)
+            || gains.iter().any(|&g| g > 6)
             || target > 250_000
             || planes
                 .iter()
@@ -166,7 +186,7 @@ impl Encoder {
         }
         let rows = usize::from(height) / 2;
         let fixed = HEADER + rows.div_ceil(SLICE_ROWS) * 6 + EOC.len();
-        let minimum = Precinct::default().bytes(0);
+        let minimum = Precinct::default().bytes(0, gains);
         if target < fixed + rows * minimum {
             return Err(Status::BufferTooSmall);
         }
@@ -231,13 +251,13 @@ impl Encoder {
                 .iter()
                 .zip(&runs)
                 .filter(|(_, count)| **count != 0)
-                .map(|(p, &count)| p.bytes(rank) * count)
+                .map(|(p, &count)| p.bytes(rank, gains) * count)
                 .sum::<usize>()
         };
         let rank = select_rank(0, |r| cost(r) <= budget);
         let mut spare = budget - cost(rank);
         let mut out = vec![0; target];
-        out[..HEADER].copy_from_slice(&main_header(height, target));
+        out[..HEADER].copy_from_slice(&main_header(height, target, gains));
         let mut position = HEADER;
         let mut last = None;
         for (i, &source) in sources[..rows].iter().enumerate() {
@@ -246,18 +266,20 @@ impl Encoder {
                 out[position..position + 6].copy_from_slice(&slice_header(i / SLICE_ROWS));
                 position += 6;
             }
-            let base = row.bytes(rank);
+            let base = row.bytes(rank, gains);
             let limit = base + spare / (rows - i);
-            let choice =
-                if limit == base || rank == Quantizer::MAX_RANK || row.bytes(rank + 1) > limit {
-                    rank
-                } else {
-                    select_rank(rank + 1, |r| row.bytes(r) <= limit)
-                };
+            let choice = if limit == base
+                || rank == Quantizer::MAX_RANK
+                || row.bytes(rank + 1, gains) > limit
+            {
+                rank
+            } else {
+                select_rank(rank + 1, |r| row.bytes(r, gains) <= limit)
+            };
             let used = if choice == rank {
                 base
             } else {
-                row.bytes(choice)
+                row.bytes(choice, gains)
             };
             spare -= used - base;
             let len = if i + 1 == rows { used + spare } else { used };
@@ -277,7 +299,7 @@ impl Encoder {
             last = Some((source, choice, position));
             let precinct = &mut out[position..][..len];
             precinct[..3].copy_from_slice(&((len - PRECINCT_HEADER) as u32).to_be_bytes()[1..]);
-            let q = Quantizer::from_rank(choice);
+            let q = Quantizer::from_rank(choice, gains);
             precinct[3] = q.q;
             precinct[4] = q.r;
             // D=10 in each band. Significance groups, no vertical prediction.
@@ -300,7 +322,7 @@ impl Encoder {
         start: usize,
         end: usize,
         sizes: [usize; 3],
-        q: Quantizer,
+        q: Quantizer<'_>,
         out: &mut [u8],
     ) -> usize {
         let [count, data, sign] = sizes;

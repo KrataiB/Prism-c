@@ -147,7 +147,7 @@ fn studio_bytes(total: usize, id: u8) -> Result<usize> {
 // isolated edges and reserve a base allocation for every row, including
 // flat luma with complex chroma. Round cumulative totals exactly once.
 #[cfg(feature = "jpegxs")]
-fn studio_allocation(frame: &VideoFrame, size: usize) -> Result<[usize; 9]> {
+pub(crate) fn studio_allocation(frame: &VideoFrame, size: usize) -> Result<[usize; 9]> {
     let mut weights = [0u64; 9];
     for id in 0..STRIPS {
         let (_, strip) = frame.strip_view(GeometryId::EvenRowBoundaries, id)?;

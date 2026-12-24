@@ -10,16 +10,39 @@ fn five_three_lifting_uses_symmetric_edges() {
 }
 
 #[test]
+fn custom_weights_are_signalled_and_checked_before_encoding() {
+    let mut codec = Encoder::default();
+    let y = vec![19; 1920 * 16];
+    let c = vec![91; 960 * 16];
+    let planes = [&y[..], &c[..], &c[..]];
+    let mut gains = super::GAIN;
+    gains[0] = 6;
+    let data = codec.encode_with_gains(planes, 16, 3333, &gains).unwrap();
+    assert_eq!(&data[50..56], &[6, 0, 2, 1, 2, 2]);
+    assert!(
+        super::Decoder::default()
+            .decode(&data, 16)
+            .unwrap()
+            .is_some()
+    );
+    gains[1] = 7;
+    assert_eq!(
+        codec.encode_with_gains(planes, 16, 3333, &gains),
+        Err(Status::Invalid)
+    );
+}
+
+#[test]
 fn weights_refine_one_band_at_a_time() {
-    let coarse = Quantizer::from_rank(0);
-    let fine = Quantizer::from_rank(18 * 24);
+    let coarse = Quantizer::from_rank(0, &super::GAIN);
+    let fine = Quantizer::from_rank(Quantizer::MAX_RANK, &super::GAIN);
     for b in 0..24 {
         assert_eq!(coarse.truncation(b), 15);
         assert_eq!(fine.truncation(b), 0);
     }
     let mut previous = coarse;
-    for rank in 1..=18 * 24 {
-        let current = Quantizer::from_rank(rank);
+    for rank in 1..=Quantizer::MAX_RANK {
+        let current = Quantizer::from_rank(rank, &super::GAIN);
         let mut changed = 0;
         for band in 0..24 {
             let t = previous.truncation(band);
@@ -116,7 +139,7 @@ fn repeated_rows_preserve_coded_bytes_around_transitions_and_edges() {
             let input = planes.each_ref().map(Vec::as_slice);
             for size in [rows * 200, rows * 229 + 7] {
                 let expected = full
-                    .encode_inner::<false>(input, rows as u16, size)
+                    .encode_inner::<false>(input, rows as u16, size, &super::GAIN)
                     .unwrap();
                 let actual = fast.encode(input, rows as u16, size).unwrap();
                 assert!(

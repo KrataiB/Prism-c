@@ -104,6 +104,10 @@ A missing job or failed gate leaves the affected capability unqualified.
   quality       Eight Studio loopback pictures across both budgets. Require
                 each Y, U and V PSNR >= 40 dB and luma SSIM >= 0.98 per
                 picture. SSIM uses 8x8 blocks and population covariance.
+  rate-study    Isolated Studio encoder comparison. Use the same scene
+                and metric at two motion offsets and both budgets. Compare
+                wavelet gain tables with and without luma smoothing.
+                The qualification decision still requires quality over UDP.
   timing        Standard sleep, absolute deadline and busy wait, then the
                 same three in reverse order. Absolute and busy waits request
                 user-initiated scheduling on macOS. Busy waiting is a

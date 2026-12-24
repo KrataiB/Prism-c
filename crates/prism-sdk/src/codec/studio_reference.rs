@@ -109,3 +109,69 @@ fn studio_pixels_match_general_jpegxs_decode() {
         }
     }
 }
+
+// Diagnostic comparison only. The acceptance gate still runs the actual
+// UDP publisher and compares its output against all eight source pictures.
+#[test]
+#[ignore = "isolated Studio rate allocation experiment"]
+fn compare_studio_gains() {
+    use crate::studio_scene::{scene, ssim};
+    use prism::codec::studio::{Decoder, Encoder};
+    const GEOM: GeometryId = GeometryId::EvenRowBoundaries;
+    const BASE: [u8; 8] = [2, 2, 1, 1, 0, 0, 0, 0];
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    let mut output = VideoFrame::blank(1920, 1080, 0).unwrap();
+    let candidates = [
+        ("annex", BASE, BASE),
+        ("y1", BASE.map(|g| g + 1), BASE),
+        ("y2", BASE.map(|g| g + 2), BASE),
+        ("dc", [4, 2, 1, 1, 0, 0, 0, 0], BASE),
+        ("low", [4, 3, 2, 1, 1, 0, 0, 0], BASE),
+        ("flat", [2, 1, 1, 1, 1, 1, 1, 0], BASE),
+        ("edge", [3, 2, 2, 2, 2, 2, 1, 0], BASE),
+        ("detail", [3, 2, 2, 2, 2, 1, 2, 1], BASE),
+        ("chroma", [3, 2, 2, 1, 1, 1, 1, 0], [3, 1, 1, 0, 0, 0, 0, 0]),
+        ("all", [3, 2, 2, 1, 1, 1, 1, 0], [2, 2, 2, 1, 1, 1, 0, 0]),
+    ];
+    for source in [scene(0), scene(3)] {
+        for size in [225_000, 250_000] {
+            let allocation = crate::sender::studio_allocation(&source, size).unwrap();
+            assert_eq!(allocation.iter().sum::<usize>(), size);
+            for (name, luma, chroma) in candidates {
+                let gains = std::array::from_fn(|i| {
+                    if i % 3 == 0 {
+                        luma[i / 3]
+                    } else {
+                        chroma[i / 3]
+                    }
+                });
+                for smooth_y in [true, false] {
+                    for (id, &bytes) in allocation.iter().enumerate() {
+                        let (geom, strip) = source.strip_view(GEOM, id as u8).unwrap();
+                        let mut image = JpegXsCodec::prepare(strip).unwrap();
+                        for plane in image.planes.iter_mut().skip(usize::from(!smooth_y)) {
+                            super::studio_filter(&mut plane.data, plane.stride);
+                        }
+                        let input = std::array::from_fn(|i| image.planes[i].data.as_slice());
+                        let coded = encoder
+                            .encode_with_gains(input, geom.height, bytes, &gains)
+                            .unwrap();
+                        assert_eq!(coded.len(), bytes);
+                        let [y, u, v] = decoder.decode(&coded, geom.height).unwrap().unwrap();
+                        let (_, dst) = output.strip_view_mut(GEOM, id as u8).unwrap();
+                        dst.y.copy_from_slice(&y);
+                        dst.u.copy_from_slice(&u);
+                        dst.v.copy_from_slice(&v);
+                    }
+                    let (y, u, v, _) = output.quality_against(&source);
+                    let score = ssim(&source.y, &output.y);
+                    eprintln!(
+                        "trial {} {size} {name} {smooth_y} {y:.5} {u:.5} {v:.5} {score:.7}",
+                        source.pts_90khz
+                    );
+                }
+            }
+        }
+    }
+}

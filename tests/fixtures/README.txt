@@ -38,7 +38,9 @@ zero timeout has a shared budget of 256 packets across completed strips.
 
 Studio uses deterministic moving 1080p bars with diagonal luma detail,
 seeded low-amplitude noise and a high-contrast grid in
-../../crates/prism-sdk/tests/studio_quality.rs. Constant black and white
+../../crates/prism-sdk/tests/support/studio_scene.rs. The acceptance test in
+../../crates/prism-sdk/tests/studio_quality.rs and the separate rate
+study use the same generator and scoring code. Constant black and white
 images give independent metric checks. sdk_integration.rs uses two literal
 G8 packet counts and a fragmented silent LPCM16 block near PTS wrap.
 The Studio filter test puts adjacent tiles of range three and four next

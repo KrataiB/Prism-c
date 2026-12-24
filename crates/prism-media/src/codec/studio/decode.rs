@@ -39,9 +39,12 @@ impl Decoder {
         height: u16,
         planes: &mut [Vec<u8>; 3],
     ) -> Result<bool, Status> {
-        if !matches!(height, 16 | 128 | 136 | 144)
-            || bytes.len() > 250_000
-            || bytes.get(..HEADER) != Some(&main_header(height, bytes.len())[..])
+        if !matches!(height, 16 | 128 | 136 | 144) || !(HEADER..=250_000).contains(&bytes.len()) {
+            return Ok(false);
+        }
+        let gains = std::array::from_fn(|i| bytes[50 + i * 2]);
+        if gains.iter().any(|&g| g > 6)
+            || bytes[..HEADER] != main_header(height, bytes.len(), &gains)
         {
             return Ok(false);
         }
@@ -68,6 +71,7 @@ impl Decoder {
             let q = Quantizer {
                 q: header[3],
                 r: header[4],
+                gains: &gains,
             };
             if size >= 1 << 20 || q.q > 31 || usize::from(q.r) >= BANDS {
                 return Err(Status::Invalid);
@@ -134,7 +138,7 @@ fn decode_packet(
     work: &mut [i32],
     start: usize,
     end: usize,
-    q: Quantizer,
+    q: Quantizer<'_>,
 ) -> Result<(), Status> {
     let header = take(data, 5)?;
     let values = usize::from(u16::from_be_bytes([header[0], header[1]]));

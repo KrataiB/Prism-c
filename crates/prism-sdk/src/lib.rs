@@ -41,6 +41,10 @@
 //! # Ok::<(), prism_sdk::SdkError>(())
 //! ```
 
+#[cfg(all(feature = "jpegxs", test))]
+#[path = "../tests/support/studio_scene.rs"]
+mod studio_scene;
+
 pub mod codec;
 #[cfg(feature = "discovery")]
 pub use prism_platform::discovery;

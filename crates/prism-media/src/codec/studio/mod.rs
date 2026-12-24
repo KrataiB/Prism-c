@@ -80,30 +80,32 @@ fn significance_bytes(bands: &[Band]) -> usize {
 }
 
 #[derive(Clone, Copy)]
-struct Quantizer {
+struct Quantizer<'a> {
     q: u8,
     r: u8,
+    gains: &'a [u8; BANDS],
 }
 
-impl Quantizer {
+impl<'a> Quantizer<'a> {
     // Each step reintroduces at most one bitplane in one band.
-    const MAX_RANK: usize = 18 * BANDS;
+    const MAX_RANK: usize = 22 * BANDS;
 
-    const fn from_rank(rank: usize) -> Self {
+    const fn from_rank(rank: usize, gains: &'a [u8; BANDS]) -> Self {
         Self {
-            q: 18 - (rank / BANDS) as u8,
+            q: 22 - (rank / BANDS) as u8,
             r: (rank % BANDS) as u8,
+            gains,
         }
     }
 
     fn truncation(self, band: usize) -> u8 {
         self.q
-            .saturating_sub(GAIN[band] + u8::from(PRIORITY[band] < self.r))
+            .saturating_sub(self.gains[band] + u8::from(PRIORITY[band] < self.r))
             .min(15)
     }
 }
 
-fn main_header(height: u16, length: usize) -> [u8; HEADER] {
+fn main_header(height: u16, length: usize, gains: &[u8; BANDS]) -> [u8; HEADER] {
     let mut bytes = [0u8; HEADER];
     // SOC, CAP with packet raw-mode signalling, PIH with exact Lcod.
     bytes[..12].copy_from_slice(&[0xff, 0x10, 0xff, 0x50, 0, 4, 0, 0x80, 0xff, 0x12, 0, 26]);
@@ -117,7 +119,7 @@ fn main_header(height: u16, length: usize) -> [u8; HEADER] {
         0xff, 0x13, 0, 8, 8, 0x11, 8, 0x21, 8, 0x21, 0xff, 0x14, 0, 50,
     ]);
     for (i, pair) in bytes[50..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        *pair = [GAIN[i], PRIORITY[i]];
+        *pair = [gains[i], PRIORITY[i]];
     }
     bytes
 }

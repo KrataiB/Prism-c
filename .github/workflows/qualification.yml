@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, quality, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, quality, rate-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -50,7 +50,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","quality","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","quality","rate-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
     runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
@@ -72,6 +72,15 @@ jobs:
             rustc -vV | grep -F 'host: aarch64-apple-darwin'
           fi
           python3 -c 'import sys; assert sys.version_info >= (3,10)'
+      - name: Compare Studio gain tables on the same input samples
+        if: inputs.experiment == 'rate-study'
+        run: |
+          log=$(mktemp "$RUNNER_TEMP/rate-study.XXXXXXXX")
+          trap 'rm -f -- "$log"' EXIT
+          cargo test --release --locked -p prism-sdk --features jpegxs --lib compare_studio_gains -- \
+            --ignored --color never --show-output | tee "$log"
+          python3 -I tools/require-tests.py < "$log" codec::studio_reference::compare_studio_gains
+          grep '^trial ' "$log" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure Studio fidelity
         if: inputs.experiment == 'quality'
         run: |
@@ -117,7 +126,7 @@ jobs:
           python3 -I tools/require-tests.py < "$PRISM_SVT_WORK/results" \
             codec::studio_reference::studio_decodes_with_svt
       - name: Measure stripped executable and network performance
-        if: inputs.experiment != 'quality' && inputs.experiment != 'hosted-codecs' && inputs.experiment != 'hosted-studio'
+        if: inputs.experiment != 'quality' && inputs.experiment != 'rate-study' && inputs.experiment != 'hosted-codecs' && inputs.experiment != 'hosted-studio'
         env:
           EXPERIMENT: ${{ inputs.experiment }}
           MODE: ${{ inputs.mode }}

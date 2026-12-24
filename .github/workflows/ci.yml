@@ -176,6 +176,7 @@ jobs:
             codec::studio::tests::repeated_rows_preserve_coded_bytes_around_transitions_and_edges \
             codec::studio::tests::inverse_lifting_uses_the_next_even_sample_and_extends_the_edges \
             codec::studio::tests::weights_refine_one_band_at_a_time \
+            codec::studio::tests::custom_weights_are_signalled_and_checked_before_encoding \
             codec::studio::tests::encoded_sign_cost_matches_uniform_quantization
           cargo clippy --locked -p prism-media --features studio --all-targets -- -D warnings
           cargo clippy --locked -p prism-sdk --features discovery,jpegxs --all-targets -- -D warnings
