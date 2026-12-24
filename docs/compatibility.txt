@@ -57,7 +57,7 @@ For the current library checks, see ../CONTRIBUTING.md.
 
   https://github.com/KrataiB/Prism-c/actions/runs/51311832372
   https://github.com/KrataiB/Prism-c/blob/v0.2.0/docs/interop-compatibility.md#streaming-rewrite-results
-  https://github.com/KrataiB/Prism-c/blob/v0.2.0/prism-specification.md
+  https://github.com/KrataiB/Prism-c/tree/v0.2.0
 
 Subscription extension
 ----------------------

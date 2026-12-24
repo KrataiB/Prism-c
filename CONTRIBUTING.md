@@ -24,9 +24,10 @@ uses a build script for platform SDK link paths.
 
 ## Compatibility and safety
 
-Check the target revision, applicable specification and literal fixtures. The
-[v0.2.0 specification](https://github.com/KrataiB/Prism-c/blob/v0.2.0/prism-specification.md)
-describes that release, not `main`. Preserve wire IDs, markers, storage layouts
+Read the [current protocol registry](crates/prism-core/src/protocol.rs),
+[compatibility notes](docs/compatibility.txt) and literal fixtures at the
+target revision. The [v0.2.0 tree](https://github.com/KrataiB/Prism-c/tree/v0.2.0)
+is a historical reference. Preserve wire IDs, markers, storage layouts
 and external identifiers. Advertise only implemented, tested codecs. Update
 callers, tests, fixtures, examples and the [migration guide](docs/migration.txt)
 together for API changes. Record consequential design decisions in an English ADR.

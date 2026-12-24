@@ -19,6 +19,3 @@ NOTES.md
 # Non-published documentation
 docs/decisions/
 docs/migration.md
-docs/performance.md
-docs/conformance.md
-docs/compatibility.md
