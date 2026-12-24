@@ -54,54 +54,57 @@ struct Coding<'a> {
 
 // Invert the signed mapping of Table C.13. Negative steps stop at t,
 // after which larger positive differences use consecutive symbols.
-pub(super) fn delta_symbol(above: u8, width: u8, t: u8) -> u8 {
-    let top = above.max(t);
-    let value = width.max(t);
+pub(super) const fn delta_symbol(above: u8, width: u8, t: u8) -> u8 {
+    let top = if above > t { above } else { t };
+    let value = if width > t { width } else { t };
     if value < top {
         2 * (top - value) - 1
+    } else if 2 * (value - top) < value - t {
+        2 * (value - top)
     } else {
-        (2 * (value - top)).min(value - t)
+        value - t
     }
 }
 
-// Compute all 16 costs with a sweep over truncation levels. For a rising
-// width m > a, the unary ones cost min(2(m-a), max(0,m-t)). For a falling
-// width, use twice the difference of surviving bitplanes minus one.
-// Every changed group adds one terminator for each of its members.
+// A byte per possible truncation. The largest unary symbol is 29,
+// so adding the eight symbols in a significance group cannot carry
+// into the next byte, even after their terminators are included.
+static SYMBOL_BITS: [[u128; 16]; 16] = {
+    let mut table = [[0; 16]; 16];
+    let mut a = 0;
+    while a < 16 {
+        let mut m = 0;
+        while m < 16 {
+            let mut bits = [0; 16];
+            let mut t = 0;
+            while t < 16 {
+                bits[t] = delta_symbol(a as u8, m as u8, t as u8);
+                t += 1;
+            }
+            table[a][m] = u128::from_le_bytes(bits);
+            m += 1;
+        }
+        a += 1;
+    }
+    table
+};
+
 pub(super) fn prediction_cost(top: &[u8], current: &[u8]) -> [u16; 16] {
-    let mut slope = [0i16; 16];
-    let mut steps = [0i16; 16];
+    let mut costs = [0; 16];
     for (before, after) in top.chunks(8).zip(current.chunks(8)) {
         if before == after {
             continue;
         }
-        let mut active = 0;
+        let mut symbols = 0_u128;
         for (&a, &m) in before.iter().zip(after) {
-            let a = usize::from(a);
-            let m = usize::from(m);
-            if a == m {
-                continue;
-            }
-            active = active.max(a).max(m);
-            if m > a {
-                slope[m] += 1;
-                slope[(2 * a).saturating_sub(m)] -= 1;
-            } else {
-                slope[a] += 2;
-                slope[m] -= 2;
-                steps[a] -= 1;
+            symbols += SYMBOL_BITS[usize::from(a)][usize::from(m)];
+        }
+        let terminators = after.len() as u16;
+        for (total, n) in costs.iter_mut().zip(symbols.to_le_bytes()) {
+            if n != 0 {
+                *total += u16::from(n) + terminators;
             }
         }
-        steps[active] += i16::from(after.len() as u8);
-    }
-    let mut costs = [0; 16];
-    let mut planes = 0;
-    let mut bits = 0;
-    for width in (1..16).rev() {
-        planes += slope[width];
-        bits += planes + steps[width];
-        debug_assert!(bits >= 0);
-        costs[width - 1] = bits as u16;
     }
     costs
 }

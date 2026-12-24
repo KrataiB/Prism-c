@@ -394,6 +394,33 @@ fn vertical_costs_match_explicit_codewords_for_all_truncations() {
 }
 
 #[test]
+fn dense_predictions_accumulate_the_longest_code_without_lane_carry() {
+    use super::encode::prediction_cost;
+    // The longest falling symbol is 29 ones followed by a zero.
+    // Eight of those fill 240 bits in one significance group. The longest
+    // band has 240 widths, so it takes more than one byte in total.
+    let widest = [15; 240];
+    let empty = [0; 240];
+    let down = prediction_cost(&widest, &empty);
+    let up = prediction_cost(&empty, &widest);
+    for t in 0..15 {
+        assert_eq!(down[t], (30 - 2 * t) as u16 * 240);
+        assert_eq!(up[t], (16 - t) as u16 * 240);
+    }
+    assert_eq!(down[15], 0);
+    assert_eq!(up[15], 0);
+    // A full group can set just one lane past 127. Short groups must
+    // include one terminator per present group only.
+    let mut mixed = [0; 15];
+    mixed[..8].fill(15);
+    mixed[8] = 2;
+    let bits = prediction_cost(&mixed, &[0; 15]);
+    assert_eq!(bits[0], 240 + 10);
+    assert_eq!(bits[1], 224 + 8);
+    assert_eq!(bits[2], 208);
+}
+
+#[test]
 fn nonidentical_dc_groups_can_share_a_vertical_predictor() {
     // With 14 unchanged groups a single altered width is cheaper to
     // signal using a delta, including the terminating bits of neighbours.
