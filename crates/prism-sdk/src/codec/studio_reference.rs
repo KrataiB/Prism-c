@@ -365,6 +365,7 @@ fn compare_high_gains() {
     let mut encoder = HighEncoder::default();
     let mut decoder = Decoder::default();
     let mut output = VideoFrame::blank(1920, 1080, 0).unwrap();
+    high_rate_curve(&scene(0));
     for source in [scene(0), scene(3)] {
         for size in [225_000, 250_000] {
             let weighted = crate::sender::studio_allocation(&source, size).unwrap();
@@ -415,6 +416,82 @@ fn compare_high_gains() {
                     );
                 }
             }
+        }
+    }
+}
+
+// Diagnostic coordinate search on a single strip at a time. It estimates
+// headroom for a content-aware allocator. Never run this on the send path
+// or select a setting based on a frame number or fixture type.
+fn high_rate_curve(source: &VideoFrame) {
+    use crate::studio_scene::strip_metrics;
+    use prism::codec::studio::{Decoder, HighEncoder};
+    let mut encoder = HighEncoder::default();
+    let mut decoder = Decoder::default();
+    for id in [1, 4, 7] {
+        let (geom, strip) = source
+            .strip_view(GeometryId::EvenRowBoundaries, id)
+            .unwrap();
+        let mut image = JpegXsCodec::prepare(strip).unwrap();
+        for plane in &mut image.planes[1..] {
+            super::studio_filter(&mut plane.data, plane.stride);
+        }
+        let input = std::array::from_fn(|i| image.planes[i].data.as_slice());
+        for bpp in [
+            40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 110, 120, 130, 140, 150, 160, 170,
+        ] {
+            let size = strip.y.len() * bpp / 800;
+            let mut best = (f64::NEG_INFINITY, 0.0, [0.0; 3], [0; 20]);
+            let mut cost = |weights: [u8; 20]| {
+                let gains = std::array::from_fn(|i| weights[i / 3 + 10 * usize::from(i % 3 != 0)]);
+                let coded = encoder
+                    .encode_with_gains(input, geom.height, size, &gains)
+                    .unwrap();
+                let [y, u, v] = decoder.decode(&coded, geom.height).unwrap().unwrap();
+                let (score, ye) = strip_metrics(strip.y, &y);
+                let error = |a: &[u8], b: &[u8]| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(&x, &y)| f64::from(x.abs_diff(y)).powi(2))
+                        .sum::<f64>()
+                        / f64::from(u32::try_from(a.len()).unwrap())
+                };
+                let mse = [ye, error(strip.u, &u), error(strip.v, &v)];
+                let excess = mse.iter().map(|e| (*e - 6.3).max(0.0)).sum::<f64>();
+                let merit = score - 0.004 * excess;
+                (merit, score, mse, weights)
+            };
+            for weights in [
+                [4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 3, 2, 2, 1, 1, 1, 0, 0, 0, 0],
+                [5, 4, 4, 3, 3, 3, 2, 2, 2, 2, 3, 2, 2, 1, 1, 1, 0, 0, 0, 0],
+                [5, 3, 3, 2, 2, 2, 3, 1, 1, 1, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+                [4, 3, 3, 2, 2, 2, 2, 1, 1, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0],
+                [4, 3, 3, 2, 2, 2, 4, 1, 1, 2, 3, 2, 2, 1, 1, 1, 0, 0, 0, 0],
+            ] {
+                let row = cost(weights);
+                if row.0 > best.0 {
+                    best = row;
+                }
+            }
+            for _ in 0..2 {
+                for k in [6, 9, 4, 8, 7, 5, 10, 11, 12, 13, 14, 17, 3, 0, 1, 2] {
+                    let mut weights = best.3;
+                    for value in weights[k].saturating_sub(2)..=(weights[k] + 2).min(6) {
+                        if value == best.3[k] {
+                            continue;
+                        }
+                        weights[k] = value;
+                        let row = cost(weights);
+                        if row.0 > best.0 {
+                            best = row;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "frontier {id} {bpp} {:.7} {:.5?} {:?}",
+                best.1, best.2, best.3
+            );
         }
     }
 }

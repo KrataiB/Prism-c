@@ -84,6 +84,146 @@ The result covers these synthetic inputs on that runner.
 
   https://github.com/KrataiB/Prism-c/actions/runs/51527222591
 
+Selected subsequent trials
+--------------------------
+
+Unless noted these runs used GitHub-hosted Apple M1 (Virtual), macOS
+15.8.3, arm64, 1080p60 loopback with the performance build. They used
+separate hosts across runs. Use within-run comparisons to limit changes
+in background load. The tables use milliseconds. Failures are coded as
+T for throughput or delivery, D for scheduled deadlines, L for SDK latency,
+A for audio, C for CPU, M for memory and B for video bandwidth. A miss
+counts a missing picture or a picture whose scheduled playout was late.
+
+Studio, 250,000 bytes, interleaved G8, one viewer
+
+  Revision  Input      Received   Miss   SDK p50    p95     p99    Fail
+  ea180f8   bars    10788/10800    147     4.944   8.920  13.683   TD
+  28b29c9   bars        600/600      1     4.197   6.321   8.142   D
+  28b29c9   detail      596/600     15     9.220  13.379  17.562   TDL
+
+  ea180f80667452cf7a5edf959590e9287dbc893e
+  https://github.com/KrataiB/Prism-c/actions/runs/51535045630
+  28b29c9d87ce61df6631d4914cee82cbad45ce50
+  https://github.com/KrataiB/Prism-c/actions/runs/51539197186
+  https://github.com/KrataiB/Prism-c/actions/runs/51539192046
+
+The longer bars run used 0.79 combined cores, 64.19 MiB peak memory
+and 143.502 Mbps of video. Its stripped binary was 1,370,960 bytes.
+The shorter runs used the same 1,387,472-byte executable. Repeated
+rows can avoid transform work on bars. Evaluate detailed material too.
+
+At 4cc8a1a37ae2ee274ef005feebadb987e0bc288e, all three PSNR
+minima passed on four moving detail frames per budget. Luma SSIM failed
+at both sizes. The sources and acceptance thresholds are unchanged.
+
+  Coded bytes   Minimum PSNR Y / U / V dB   Minimum SSIM-Y
+      225,000         41.51  43.50  42.56         0.966005
+      250,000         42.46  43.95  43.11         0.969264
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51546526814
+
+Live picture quality and recovery
+
+Revision 81451d1787b87743f275fe9d6852de22f2bd8ec3 used 41 pictures
+per rendition and a separate feedback test. Each IDR was decoded from
+a fresh start. Both macOS images produced the same measured SSIM-Y.
+The results describe the hosted environment only. The feedback interval
+ends at decoded IDR and excludes display.
+
+  Rendition   Platform   x264/x265    IDR ms, macOS 15.8.3    macOS 26.7.3
+  AVC         0.999628    0.999855                    16.306          14.559
+  HEVC        0.999399    0.999269                    13.470          13.256
+  Preview     0.999001    0.999218                     5.263           7.214
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51544488461
+  https://github.com/KrataiB/Prism-c/actions/runs/51544493915
+
+Revision e198167a8ed65b0ef7676539aa67043acd354c20 also ran an Ubuntu
+switcher test with x265 program and an x264 preview. A replacement
+monitor subscribed on frame 20 and took program on frame 30. Discovery,
+Tally, metadata, matching stereo silence and independent FFmpeg decode
+passed. Acknowledgements between frames prevent a throughput inference.
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51551190166
+
+Late audio
+
+At 7fe216b48af2580c4c1d950dc21fb60007613388, the relay delayed
+the first fragment by 1 ms in every audio unit, then 22 ms in every
+tenth unit in a separate trial. The receiver waited up to 3 ms after
+video. Missing audio counts only received pictures without matching audio.
+
+  Mode       Delay   Received   Missing audio   Miss   Fail
+  Studio225   1 ms    600/600               0      3   D
+  Studio225  22 ms    594/600              58     32   TDLA
+  AVC         1 ms    600/600               0    210   DL
+  AVC        22 ms    600/600              60    299   DLA
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51549216774
+  https://github.com/KrataiB/Prism-c/actions/runs/51549222421
+
+Cross-strip burst recovery
+
+Revision b854b6f5a4e2d9b30a6d1d049152d01fdbe42b39 used a nominal
+1 Gbps link, 800 Mbps pacing and 600 measured pictures per row after
+120 warmup pictures. Each burst trial dropped five consecutive video
+packets per 500 through a loopback relay. Each clean trial had no relay.
+Compare like paths within one input. Repair counts refer to strips.
+Spreading leaves the byte budget and the number of repairs unchanged
+on the sender. Clock delay, relay load and receiver expiry can still
+lose whole pictures. SDK percentiles include only delivered pictures.
+
+  Studio225 bars, 225,000 bytes, 1,390 induced packet drops per burst run
+
+  #  Policy    Path     Got   Miss   Fix      p50      p95      p99    Fail
+  1  ordinary  clean    600      4      0      5.151    9.549   14.825    D
+  1  ordinary  burst    378    256     17      8.776   22.161   44.158    TDLAM
+  2  spread    clean    599     17      0      5.364   10.541   16.374    TD
+  2  spread    burst    591     47    498      8.700   17.234   31.890    TDL
+  3  spread    clean    600     18      0      5.063    8.521   18.595    DL
+  3  spread    burst    598     13    490      6.362   12.307   28.163    TDL
+  4  ordinary  clean    600     30      0      4.843    9.881   25.208    DL
+  4  ordinary  burst    382    236     20      7.431   16.110   35.209    TDLM
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51553186388
+
+  Studio detail, 250,000 bytes, 1,525 induced drops per burst run
+
+  #  Policy    Path     Got   Miss   Fix      p50      p95      p99    Fail
+  1  ordinary  clean    587     74      0     10.149   18.282   21.589    TDLC
+  1  ordinary  burst    455    152    108      9.084   15.007   16.685    TDLM
+  2  spread    clean    599     44      0     10.417   16.704   24.499    TDLAC
+  2  spread    burst    544    272    457     15.332   94.791  108.126    TDLAC
+  3  spread    clean    597     85      0     10.423   19.065   25.863    TDLAC
+  3  spread    burst    595     76    502     10.284   21.608   28.803    TDLA
+  4  ordinary  clean    600     19      0      7.259   13.157   23.326    DL
+  4  ordinary  burst    444    186    100      9.288   16.607   23.405    TDLM
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51553191636
+
+On the impaired path, delivery rose from 760 to 1,189 of 1,200 pictures
+on bars and from 899 to 1,139 of 1,200 on detail. Timing varied widely.
+Keep this optional per viewer and test it on the deployment link.
+
+Two vertical levels with 4:2:2 samples
+
+Revision 4709ce62cf55c9920160fceba22ec8187a7034cf passed a sample-by-sample
+comparison with SVT-JPEG-XS v0.10.0 on 16 codestreams, eight Main and
+eight High. The separate High encoder study used two frames at both
+budgets with three allocations and ten luma weight sets. For each input
+the highest observed SSIM-Y among trials passing 40 dB per channel was
+
+  Frame    225,000 bytes   250,000 bytes
+      0         0.975235        0.976584
+      3         0.975168        0.976981
+
+All were below 0.98. These are selected maxima from an encoder study.
+The eight-picture UDP fidelity gate remains a separate requirement.
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51554464094
+  https://github.com/KrataiB/Prism-c/actions/runs/51554455218
+
 Record for the next decision
 -----------------------------
 

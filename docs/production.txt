@@ -153,7 +153,9 @@ workloads and lists failed gates across all five runs per profile.
                 two vertical levels, 16-row slices and ten packets per
                 four-row precinct. Compare both budgets, three allocations
                 and luma gains against the original samples. The normal
-                Studio sender continues to use Main 422.10.
+                Studio sender continues to use Main 422.10. Frontier lines
+                in the log explore gains on individual strips over a range
+                of bits per pixel. This diagnostic search is offline only.
   rate-study    Isolated Studio encoder comparison. Use the same scene
                 and metric at two motion offsets and both budgets. Compare
                 wavelet gain tables with and without luma smoothing.
