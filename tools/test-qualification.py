@@ -122,6 +122,10 @@ class Measurements(unittest.TestCase):
         validate(self.args, "darwin")
         result, _ = self.measure("R 120 2002000000 1 0\n")
         self.assertTrue(result["studio_interleaving"])
+        for mode in ["studio-high", "studio-high225"]:
+            self.args.mode = mode
+            validate(self.args, "darwin")
+            self.assertEqual(summarize.__globals__["WIRE_LIMIT"][mode], 150)
         self.args.mode = "avc"
         with self.assertRaises(RuntimeError):
             validate(self.args, "darwin")

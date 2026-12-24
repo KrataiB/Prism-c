@@ -552,12 +552,30 @@ impl Publisher {
     /// Requires a Studio publisher and a valid i422 frame and byte budget.
     #[cfg(feature = "jpegxs")]
     pub fn send_studio(&self, frame: &crate::VideoFrame, size: usize) -> Result<usize> {
+        self.send_studio_with_profile(frame, size, crate::StudioProfile::Main)
+    }
+
+    /// Publish one 4:2:2 picture using the selected JPEG XS profile for all
+    /// viewers. Check receiver support before choosing High. Negotiation
+    /// identifies JPEG XS, while the codestream declares the profile.
+    /// The byte budget, queue policy and return value match [`Self::send_studio`].
+    ///
+    /// # Errors
+    /// Requires a Studio publisher, a 1920x1080 i422 frame and a budget
+    /// of 225,000 to 250,000 bytes. A failed encode can leave a partial frame.
+    #[cfg(feature = "jpegxs")]
+    pub fn send_studio_with_profile(
+        &self,
+        frame: &crate::VideoFrame,
+        size: usize,
+        profile: crate::StudioProfile,
+    ) -> Result<usize> {
         let pool = self
             .pool
             .as_ref()
             .filter(|_| self.format.is_some_and(|p| p.strip_count == 9))
             .ok_or(SdkError::InvalidConfig("Studio publisher required"))?;
-        crate::sender::shared_studio(pool, frame, size, |picture| {
+        crate::sender::shared_studio(pool, frame, size, profile, |picture| {
             self.enqueue(&Item::Studio(picture, frame.pts_90khz))
         })
     }

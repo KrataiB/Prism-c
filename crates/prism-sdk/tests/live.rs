@@ -345,7 +345,7 @@ fn spread_and_ordinary_viewers_share_the_same_studio_picture() {
         viewers.push(join.join().unwrap());
     }
     let mut last = 0;
-    for (id, budget) in [(0, 225_000), (1, 250_000)] {
+    for (id, budget) in [(0, 225_000), (1, 250_000), (2, 225_000), (3, 250_000)] {
         let picture = prism_sdk::VideoFrame::synthetic_detail_1080p(id);
         let received = thread::scope(|scope| {
             let tasks = viewers
@@ -364,7 +364,12 @@ fn spread_and_ordinary_viewers_share_the_same_studio_picture() {
                     })
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(publisher.send_studio(&picture, budget).unwrap(), 2);
+            let accepted = if id < 2 {
+                publisher.send_studio(&picture, budget)
+            } else {
+                publisher.send_studio_with_profile(&picture, budget, prism_sdk::StudioProfile::High)
+            };
+            assert_eq!(accepted.unwrap(), 2);
             assert!(
                 publisher
                     .wait_for_sent(u64::from(id) + 1, Duration::from_secs(5))

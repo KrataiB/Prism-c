@@ -53,6 +53,8 @@ struct Trial {
     paths: u32,
     #[cfg(feature = "studio")]
     bytes: usize,
+    #[cfg(feature = "studio")]
+    profile: prism_sdk::StudioProfile,
 }
 
 #[cfg(target_os = "macos")]
@@ -248,7 +250,14 @@ impl Trial {
                         publisher.send_audio(AudioCodec::Lpcm16, pts, Arc::clone(&silence))?,
                         viewers
                     );
-                    assert_eq!(publisher.send_studio(&planar[slot], self.bytes)?, viewers);
+                    assert_eq!(
+                        publisher.send_studio_with_profile(
+                            &planar[slot],
+                            self.bytes,
+                            self.profile
+                        )?,
+                        viewers
+                    );
                     t0.elapsed().as_nanos()
                 }
                 #[cfg(not(feature = "studio"))]
@@ -447,7 +456,7 @@ fn main() -> Result<()> {
         "hevc" => Some(Mode::Hevc),
         "preview" => Some(Mode::Preview),
         #[cfg(feature = "studio")]
-        "studio" | "studio225" => None,
+        "studio" | "studio225" | "studio-high" | "studio-high225" => None,
         _ => return Err("unknown live rendition".into()),
     };
     let codec = match mode {
@@ -466,7 +475,13 @@ fn main() -> Result<()> {
         loss: loss.parse()?,
         paths: streams.parse()?,
         #[cfg(feature = "studio")]
-        bytes: if name == "studio225" {
+        profile: if name.starts_with("studio-high") {
+            prism_sdk::StudioProfile::High
+        } else {
+            prism_sdk::StudioProfile::Main
+        },
+        #[cfg(feature = "studio")]
+        bytes: if name.ends_with("225") {
             225_000
         } else {
             250_000

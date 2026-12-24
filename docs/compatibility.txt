@@ -34,9 +34,12 @@ remain available for compatible peers. A pixel format enum value alone
 does not establish codec or hardware support.
 
 Studio carries nine independently decodable JPEG XS codestreams. Its
-fixed-budget encoder takes 8-bit planar 4:2:2 input and signals Main
-422.10. Compare both chroma planes and luma with the independent decoder
-on the chosen configuration. General JPEG XS uses separate settings and
+fixed-budget encoder takes 8-bit planar 4:2:2 input. Main 422.10 is the
+default. Subscribers can also receive High 444.12 with 4:2:2 sampling.
+The JPEG XS picture header distinguishes these profiles. Both have the
+same outer Prism identifier. Confirm profile support on every receiving
+endpoint before enabling High. Compare both chroma planes and luma with
+the independent decoder on the chosen configuration. General JPEG XS uses separate settings and
 a different encoder. The fixed-budget reference checks cover Studio only.
 See measurements.txt for results, including the earlier header mismatch.
 

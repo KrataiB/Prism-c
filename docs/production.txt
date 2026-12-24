@@ -34,8 +34,11 @@ only to Studio.
 Studio uses the optional jpegxs feature, CodecKind::JpegXs with default
 parallel settings on both ends and Sender::enable_studio after connect.
 The encoder splits an 8-bit 4:2:2 picture into nine independently budgeted
-codestreams. It uses the Main 422.10 profile with five horizontal and one
-vertical decomposition levels. It overrides the fixed quantizer settings.
+codestreams. Main 422.10 is the default with five horizontal levels and
+one vertical level. The subscription modes studio-high and studio-high225
+use High 444.12 with five horizontal and two vertical levels. They retain
+4:2:2 sampling and the same byte budgets. Each mode overrides the general
+quantizer settings.
 The Studio encoder computes costs for every truncation during one
 wavelet transform. It chooses a strip-wide quantizer and spends remaining
 bytes on precinct refinements. Within a slice the encoder counts the
@@ -84,7 +87,8 @@ the same total coded bytes across strips. This can change the fragment and
 parity counts above. Each session checks its actual wire cost before sending.
 The publisher replaces a 4x4 block with its rounded mean only when all
 samples are within three code values of each other. This lossy step applies
-to private copies of all three planes. The publisher schedules the short
+to private copies of all three planes in Main. High filters only chroma,
+retains the original luma for analysis and increases luma wavelet gains. The publisher schedules the short
 top strip first, followed by larger strip budgets first. Each worker
 waits independently on a nine-job queue. After the top strip, the sender
 emits completed strips in readiness order. The
@@ -156,7 +160,10 @@ workloads and lists failed gates across all five runs per profile.
                 settings, inputs and warmup. Report each trial, the median
                 paired change and the count of decreases. These are
                 descriptive results. A repeated file size is one build.
-  quality       Eight Studio loopback pictures across both budgets. Require
+                The pinned baseline predates the optional High publisher.
+  quality       Eight Studio loopback pictures across both budgets. Select
+                studio-high or studio-high225 to test the High profile.
+                The default tests Main. Both use the same gate. Require
                 each Y, U and V PSNR >= 40 dB and luma SSIM >= 0.98 per
                 picture. SSIM uses 8x8 blocks and population covariance.
   high-study    Isolated High 444.12 codestreams with 4:2:2 input at
@@ -187,7 +194,8 @@ workloads and lists failed gates across all five runs per profile.
   hosted-codecs Independent AVC, HEVC and preview checks on virtual macOS
                 using a hash-pinned FFmpeg wheel in temporary storage.
   hosted-studio Compare all 4:2:2 samples with SVT-JPEG-XS v0.10.0 on
-                eight synthetic strips per profile. The macOS release job in CI also
+                eight synthetic strips in each of three configurations, Main,
+                High with Annex H gains and High with publisher gains. The macOS release job in CI also
                 requires this test. The SDK does not ship the decoder.
   hosted-fanout One publisher and four loopback viewers of the same mode.
                 Requires Studio, Live or preview.

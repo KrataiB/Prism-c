@@ -267,7 +267,7 @@ impl EncoderPool {
         &self,
         id: u8,
         strip: lossless::Strip<'_>,
-        target: Option<usize>,
+        target: Option<(usize, crate::StudioProfile)>,
     ) -> Result<impl FnOnce() -> Result<Vec<u8>> + Send + 'static + use<>> {
         let codec = self.codec;
         let slot = Arc::clone(&self.inputs[usize::from(id)]);
@@ -288,7 +288,12 @@ impl EncoderPool {
         };
         Ok(move || {
             let result = match target {
-                Some(size) => crate::JpegXsCodec::live_strip(&mut image, size),
+                Some((size, crate::StudioProfile::Main)) => {
+                    crate::JpegXsCodec::live_strip(&mut image, size)
+                }
+                Some((size, crate::StudioProfile::High)) => {
+                    crate::JpegXsCodec::high_strip(&mut image, size)
+                }
                 None => codec.compress(&image),
             };
             *slot
@@ -313,6 +318,7 @@ pub(crate) fn shared_studio(
     pool: &EncoderPool,
     frame: &VideoFrame,
     size: usize,
+    profile: crate::StudioProfile,
     begin: impl FnOnce(Arc<StudioPicture>) -> usize,
 ) -> Result<usize> {
     validate_frame(frame, 1920, 1080)?;
@@ -331,7 +337,7 @@ pub(crate) fn shared_studio(
         |id| {
             let strip = frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1;
             let budget = allocation[usize::from(id)];
-            pool.prepare(id, strip, Some(budget))
+            pool.prepare(id, strip, Some((budget, profile)))
         },
         |id, bytes, _| writer.push(id, bytes),
     )?;
@@ -1346,7 +1352,11 @@ impl Sender {
                 1..strip_count,
                 |id| {
                     let bytes = target.map(|total| studio_bytes(total, id)).transpose()?;
-                    pool.prepare(id, frame.planar_strip(geom_id, id)?, bytes)
+                    pool.prepare(
+                        id,
+                        frame.planar_strip(geom_id, id)?,
+                        bytes.map(|n| (n, crate::StudioProfile::Main)),
+                    )
                 },
                 |id, data, last| {
                     coded_bytes += data.len();
@@ -1882,7 +1892,9 @@ mod tests {
             let (_, view) = picture
                 .strip_view(crate::GeometryId::EvenRowBoundaries, 0)
                 .unwrap();
-            pool.prepare(0, view, Some(3333)).unwrap()().unwrap()
+            pool.prepare(0, view, Some((3333, crate::StudioProfile::Main)))
+                .unwrap()()
+            .unwrap()
         };
         let original = frame.y[..1920 * 16].to_vec();
         let first = strip(&frame);

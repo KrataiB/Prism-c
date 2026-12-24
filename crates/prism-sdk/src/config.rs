@@ -103,6 +103,20 @@ pub struct JpegXsConfig {
     pub parallel_strips: bool,
 }
 
+/// Wavelet configuration for a fixed-budget 8-bit 4:2:2 rendition.
+/// The profile is identified inside each JPEG XS codestream. Confirm
+/// support on every intended receiver before selecting High.
+#[cfg(feature = "jpegxs")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StudioProfile {
+    /// Main 422.10 with one vertical level, two rows per precinct.
+    #[default]
+    Main,
+    /// High 444.12 with two vertical levels, four rows per precinct.
+    /// The input and output sampling remain 4:2:2.
+    High,
+}
+
 #[cfg(feature = "jpegxs")]
 impl Default for JpegXsConfig {
     fn default() -> Self {

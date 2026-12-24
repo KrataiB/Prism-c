@@ -63,7 +63,8 @@ to a partial row. nv12.rs checks unequal plane padding with marker 99
 and distinct chroma rows for the full-size hardware conversion.
 The independent Studio decoder check uses bars at offset seven with a
 720-column diagonal gradient and the moving detail scene at frame three.
-SVT-JPEG-XS decodes both sets in Main 422.10 and High 444.12 with 4:2:2 sampling.
+SVT-JPEG-XS decodes both sets in Main 422.10 and High 444.12 with
+4:2:2 sampling. High runs with both Annex H and the publisher weights.
 The test compares every Y, Cb and Cr sample at strip heights 16, 128, 144 and 136, covering the final partial slice.
 The Rust decoder tests also use a centered constant strip and high-entropy
 planes generated from 0x10203040 with a fixed linear congruential sequence.
@@ -169,8 +170,9 @@ the 52 possible five-packet runs in turn must leave all three original
 strips exactly recoverable. The schedule also covers G4, G16 and G32
 with unequal final groups, short payloads and error propagation.
 
-The release SDK test sends two synthetic detail pictures at 225,000
-and 250,000 bytes to two loopback viewers. The second subscriber uses
+The release SDK test sends four synthetic detail pictures at 225,000
+and 250,000 bytes to two loopback viewers, testing each budget in both
+Main and High. The second subscriber uses
 cross-strip interleaving. Both sessions must deliver identical decoded
 planes, timestamps, coded byte counts, packet totals and payload sizes.
 

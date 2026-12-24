@@ -6,7 +6,7 @@ features=()
 package=prism-hw
 example=qualify_live
 case "$2" in
-    studio|studio225) features=(--features studio) ;;
+    studio|studio225|studio-high|studio-high225) features=(--features studio) ;;
     avc|hevc|preview) ;;
     i422|nv12) package=prism-sdk; example=qualify ;;
     *) exit 2 ;;

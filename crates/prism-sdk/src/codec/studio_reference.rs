@@ -44,8 +44,10 @@ fn studio_decodes_with_svt() {
                 target,
             )
             .unwrap();
-        let main = JpegXsCodec::live_strip(&mut input, target).unwrap();
-        for (profile, bytes) in [("main", main), ("high", high)] {
+        let stream = JpegXsCodec::high_strip(&mut input, target).unwrap();
+        let main =
+            JpegXsCodec::live_strip(&mut JpegXsCodec::prepare(strip).unwrap(), target).unwrap();
+        for (profile, bytes) in [("main", main), ("high", high), ("publisher", stream)] {
             assert_eq!(bytes.len(), target);
             let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
             let source = root.join(format!("strip-{profile}-{case}.jxs"));

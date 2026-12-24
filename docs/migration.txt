@@ -43,7 +43,10 @@ For an existing push deployment
 4. For a software JPEG XS stream, leave the existing JpegXsConfig settings
    in place to keep general encoding. Opt into fixed-budget Studio with
    parallel strips and enable_studio after connecting. Check quality and
-   independent decode at the requested size.
+   independent decode at the requested size. Publisher::send_studio
+   keeps Main 422.10. To select High 444.12 on a subscription, call
+   send_studio_with_profile with StudioProfile::High. Roll back by
+   selecting Main. Both use 8-bit 4:2:2 samples.
 5. Keep a known working pair of endpoints for rollback. Verify that an
    older peer can negotiate the selected features before changing either
    side of a production route. See compatibility.txt for test coverage.

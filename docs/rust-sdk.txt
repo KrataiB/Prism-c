@@ -84,6 +84,16 @@ Publish program and preview
    complete codestreams across viewers. Transfers start as strips finish.
    An encoding failure can leave some receivers with a partial picture.
 
+   send_studio selects Main 422.10. To try a second vertical wavelet
+   level on an entire rendition, use
+
+       publisher.send_studio_with_profile(&frame, 250_000, prism_sdk::StudioProfile::High)?;
+
+   High uses the JPEG XS High 444.12 profile with 4:2:2 sampling.
+   Provision all viewers for that profile first. P3 negotiates JPEG XS
+   as a codec family. The profile appears in each codestream header.
+   Use one profile per rendition to keep worker memory predictable.
+
    On a link with consecutive losses, call tx.set_studio_interleaving(true)
    on the accepted sender before attach. Use interleaved burst XOR on
    both peers. This viewer waits for a batch of ready strips. It spreads

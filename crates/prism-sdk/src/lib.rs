@@ -65,12 +65,12 @@ mod workers;
 #[cfg(feature = "jpegxs")]
 pub use codec::JpegXsCodec;
 pub use codec::{ExternalCodec, LosslessAdapter, RawCodec, VideoCodec};
-#[cfg(feature = "jpegxs")]
-pub use config::JpegXsConfig;
 pub use config::{
     CodecKind, KeyIdentity, ReceiverStats, SenderStats, StreamConfig, parse_psk_hex,
     parse_public_key_hex,
 };
+#[cfg(feature = "jpegxs")]
+pub use config::{JpegXsConfig, StudioProfile};
 pub use error::{Result, SdkError};
 pub use format::{ColorMatrix, ColorRange, FrameBuffer, StreamCapabilities, VideoFormat};
 pub use frame::{DecodedStrip, ReceivedFrame, ReceivedFrameBuffer, VideoFrame};

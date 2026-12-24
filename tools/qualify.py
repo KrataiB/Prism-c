@@ -14,7 +14,8 @@ import tempfile
 import time
 
 
-WIRE_LIMIT = {"studio":150, "studio225":150, "avc":62, "hevc":50, "preview":3}
+STUDIO = ("studio", "studio225", "studio-high", "studio-high225")
+WIRE_LIMIT = {**dict.fromkeys(STUDIO, 150), "avc":62, "hevc":50, "preview":3}
 
 
 def require(ok, message):
@@ -28,7 +29,7 @@ LINKS = ("default", "1000", "2500", "5000", "10000")
 
 def validate_frame_path(options, platform):
     require(options.fragment_bytes in FRAGMENT_WIDTHS, "unsupported fragment width")
-    require(not options.studio_interleaving or options.mode in ("studio", "studio225"),
+    require(not options.studio_interleaving or options.mode in STUDIO,
             "cross-strip interleaving requires a Studio endpoint")
     require(options.frame_path == "packed" or (
         options.frame_path == "surface" and platform == "darwin"
@@ -386,6 +387,7 @@ if __name__ == "__main__":
     args=parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS")=="true","Actions only")
     if args.built_from is not None:
+        require(not args.mode.startswith("studio-high"), "paired baseline predates Studio High")
         require(args.fragment_bytes == 1390, "paired baseline requires the default fragment width")
         require(args.role == "both" and not args.gate, "paired comparison requires diagnostic loopback")
         args.revision = subprocess.check_output(

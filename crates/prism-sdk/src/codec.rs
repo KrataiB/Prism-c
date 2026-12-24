@@ -524,6 +524,30 @@ impl JpegXsCodec {
         .map_err(|e| SdkError::Codec(e.to_string()))
     }
 
+    pub(crate) fn high_strip(
+        img: &mut oxideav_jpegxs::JpegXsImage,
+        target: usize,
+    ) -> Result<Vec<u8>> {
+        use std::cell::RefCell;
+        thread_local! {
+            static ENCODER: RefCell<prism::codec::studio::HighEncoder> = RefCell::default();
+        }
+        // Give luma one more bitplane and the coarse diagonal band
+        // one additional refinement. Preserve the original luma samples
+        // through analysis. Only filter the two chroma planes.
+        const GAINS: [u8; 30] = [
+            4, 3, 3, 3, 2, 2, 3, 2, 2, 2, 1, 1, 2, 1, 1, 2, 1, 1, 2, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0,
+            0,
+        ];
+        for plane in &mut img.planes[1..] {
+            studio_filter(&mut plane.data, plane.stride);
+        }
+        let planes = std::array::from_fn(|i| img.planes[i].data.as_slice());
+        Ok(ENCODER.with_borrow_mut(|encoder| {
+            encoder.encode_with_gains(planes, img.height() as u16, target, &GAINS)
+        })?)
+    }
+
     pub(crate) fn live_strip(
         img: &mut oxideav_jpegxs::JpegXsImage,
         target: usize,

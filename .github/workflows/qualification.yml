@@ -11,7 +11,7 @@ on:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
         required: true
-        options: [studio, studio225, avc, hevc, preview, i422, nv12]
+        options: [studio, studio225, studio-high, studio-high225, avc, hevc, preview, i422, nv12]
       source_os:
         description: Source or hardware lab OS
         type: choice
@@ -129,10 +129,15 @@ jobs:
           grep '^high ' "$log" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure Studio fidelity
         if: inputs.experiment == 'quality'
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
+          name=studio_quality
+          if [[ "$MODE" == studio-high || "$MODE" == studio-high225 ]]; then name=studio_high_quality; fi
           cargo test --release --locked -p prism-sdk --features jpegxs --test studio_quality -- \
-            --include-ignored --color never --test-threads=1 --show-output | tee "$RUNNER_TEMP/quality.log"
-          python3 -I tools/require-tests.py < "$RUNNER_TEMP/quality.log" fidelity_metrics_match_constant_images studio_quality
+            --include-ignored --exact fidelity_metrics_match_constant_images "$name" \
+            --color never --test-threads=1 --show-output | tee "$RUNNER_TEMP/quality.log"
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/quality.log" fidelity_metrics_match_constant_images "$name"
       - name: Check hosted VideoToolbox output, feedback and software interoperability
         if: inputs.experiment == 'hosted-codecs'
         run: |
@@ -195,7 +200,7 @@ jobs:
             done
             cat "$results" >> "$GITHUB_STEP_SUMMARY"
           elif [[ "$EXPERIMENT" == burst-study ]]; then
-            [[ "$MODE" == studio || "$MODE" == studio225 ]] || exit 2
+            [[ "$MODE" == studio || "$MODE" == studio225 || "$MODE" == studio-high || "$MODE" == studio-high225 ]] || exit 2
             for schedule in ordinary spread spread ordinary; do
               args=()
               if [[ "$schedule" == spread ]]; then args=(--studio-interleaving); fi

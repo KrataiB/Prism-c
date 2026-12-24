@@ -31,6 +31,16 @@ fn fidelity_metrics_match_constant_images() {
 #[test]
 #[ignore = "Studio qualification uses the release build on Apple Silicon"]
 fn studio_quality() {
+    measure(prism_sdk::StudioProfile::Main);
+}
+
+#[test]
+#[ignore = "Studio High qualification uses the release build on Apple Silicon"]
+fn studio_high_quality() {
+    measure(prism_sdk::StudioProfile::High);
+}
+
+fn measure(profile: prism_sdk::StudioProfile) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let tx = KeyIdentity::generate().unwrap();
     let rx = KeyIdentity::generate().unwrap();
@@ -76,7 +86,12 @@ fn studio_quality() {
             } else {
                 (id + 4) * 1500
             };
-            assert_eq!(sender.send_studio(&picture, size).unwrap(), 1);
+            assert_eq!(
+                sender
+                    .send_studio_with_profile(&picture, size, profile)
+                    .unwrap(),
+                1
+            );
             wait.recv_timeout(Duration::from_secs(20)).unwrap();
         }
     }
