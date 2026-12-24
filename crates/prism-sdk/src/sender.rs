@@ -233,8 +233,65 @@ impl Drop for StudioWriter {
 }
 
 #[cfg(feature = "jpegxs")]
+pub(crate) struct EncoderPool {
+    workers: crate::workers::Workers,
+    codec: crate::JpegXsCodec,
+    inputs: [Arc<std::sync::Mutex<Option<oxideav_jpegxs::JpegXsImage>>>; STRIPS as usize],
+}
+
+#[cfg(feature = "jpegxs")]
+impl EncoderPool {
+    fn new(options: crate::JpegXsConfig) -> Result<Self> {
+        Ok(Self {
+            codec: crate::JpegXsCodec::new(options)?,
+            workers: crate::workers::Workers::new()?,
+            inputs: Default::default(),
+        })
+    }
+
+    // Each slot has fixed dimensions for the life of a rendition. Take
+    // exclusive ownership before copying or filtering, and return the
+    // allocation before waking the writer. Never borrow the camera buffer
+    // or hold a slot lock while a worker is encoding.
+    fn prepare(
+        &self,
+        id: u8,
+        strip: lossless::Strip<'_>,
+        target: Option<usize>,
+    ) -> Result<impl FnOnce() -> Result<Vec<u8>> + Send + 'static + use<>> {
+        let codec = self.codec;
+        let slot = Arc::clone(&self.inputs[usize::from(id)]);
+        let storage = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let mut image = if let Some(mut image) = storage {
+            for (plane, samples) in image.planes.iter_mut().zip([strip.y, strip.u, strip.v]) {
+                if plane.data.len() != samples.len() {
+                    return Err(SdkError::InvalidConfig("strip geometry changed"));
+                }
+                plane.data.copy_from_slice(samples);
+            }
+            image
+        } else {
+            crate::JpegXsCodec::prepare(strip)?
+        };
+        Ok(move || {
+            let result = match target {
+                Some(size) => crate::JpegXsCodec::live_strip(&mut image, size),
+                None => codec.compress(&image),
+            };
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(image);
+            result
+        })
+    }
+}
+
+#[cfg(feature = "jpegxs")]
 pub(crate) fn shared_studio(
-    pool: &crate::workers::Workers,
+    pool: &EncoderPool,
     frame: &VideoFrame,
     size: usize,
     begin: impl FnOnce(Arc<StudioPicture>) -> usize,
@@ -250,14 +307,12 @@ pub(crate) fn shared_studio(
         return Ok(0);
     }
     send_ready_strips(
-        pool,
+        &pool.workers,
         STRIPS,
         |id| {
-            let mut image = crate::JpegXsCodec::prepare(
-                frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1,
-            )?;
+            let strip = frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1;
             let budget = allocation[usize::from(id)];
-            Ok(move || crate::JpegXsCodec::live_strip(&mut image, budget))
+            pool.prepare(id, strip, Some(budget))
         },
         |id, bytes, _| writer.push(id, bytes),
     )?;
@@ -291,7 +346,7 @@ pub struct Sender {
     width: u16,
     height: u16,
     #[cfg(feature = "jpegxs")]
-    parallel: Option<(crate::workers::Workers, crate::JpegXsCodec)>,
+    parallel: Option<EncoderPool>,
     #[cfg(feature = "jpegxs")]
     studio_target: Option<usize>,
     #[cfg(feature = "jpegxs")]
@@ -616,10 +671,9 @@ impl Sender {
             height: cfg.height,
             #[cfg(feature = "jpegxs")]
             parallel: match cfg.codec {
-                crate::CodecKind::JpegXs(options) if options.parallel_strips => Some((
-                    crate::workers::Workers::new()?,
-                    crate::JpegXsCodec::new(options)?,
-                )),
+                crate::CodecKind::JpegXs(options) if options.parallel_strips => {
+                    Some(EncoderPool::new(options)?)
+                }
                 _ => None,
             },
             #[cfg(feature = "jpegxs")]
@@ -683,10 +737,11 @@ impl Sender {
     }
 
     #[cfg(feature = "jpegxs")]
-    pub(crate) fn share_studio_encoder(&mut self) -> Result<()> {
+    pub(crate) fn share_studio_encoder(&mut self) -> Result<EncoderPool> {
         self.enable_studio(225_000)?;
-        self.parallel = None;
-        Ok(())
+        self.parallel
+            .take()
+            .ok_or(SdkError::InvalidConfig("Studio requires parallel strips"))
     }
 
     #[cfg(feature = "jpegxs")]
@@ -1157,25 +1212,21 @@ impl Sender {
         #[cfg(not(feature = "jpegxs"))]
         let serial = true;
         #[cfg(feature = "jpegxs")]
-        let serial = if let Some((pool, codec)) = self.parallel.take() {
+        let serial = if let Some(pool) = self.parallel.take() {
             let target = self.studio_target;
             let result = send_ready_strips(
-                &pool,
+                &pool.workers,
                 strip_count,
                 |id| {
-                    let mut image = crate::JpegXsCodec::prepare(frame.planar_strip(geom_id, id)?)?;
                     let bytes = target.map(|total| studio_bytes(total, id)).transpose()?;
-                    Ok(move || match bytes {
-                        Some(size) => crate::JpegXsCodec::live_strip(&mut image, size),
-                        None => codec.compress(&image),
-                    })
+                    pool.prepare(id, frame.planar_strip(geom_id, id)?, bytes)
                 },
                 |id, data, last| {
                     coded_bytes += data.len();
                     self.emit_strip(fid, pts, id, &data, is_idr_flags[usize::from(id)], last)
                 },
             );
-            self.parallel = Some((pool, codec));
+            self.parallel = Some(pool);
             encode_ns = result?;
             false
         } else {
@@ -1618,6 +1669,34 @@ fn _status_anchor(_: Status) {}
 #[cfg(test)]
 mod tests {
     use super::negotiated_rate_mbps;
+
+    #[cfg(feature = "jpegxs")]
+    #[test]
+    fn studio_input_storage_is_reused_without_mutating_the_source() {
+        let pool = super::EncoderPool::new(crate::JpegXsConfig::default()).unwrap();
+        let mut frame = crate::VideoFrame::synthetic_1080p(2);
+        let strip = |picture: &crate::VideoFrame| {
+            let (_, view) = picture
+                .strip_view(crate::GeometryId::EvenRowBoundaries, 0)
+                .unwrap();
+            pool.prepare(0, view, Some(3333)).unwrap()().unwrap()
+        };
+        let original = frame.y[..1920 * 16].to_vec();
+        let first = strip(&frame);
+        assert_eq!(frame.y[..original.len()], original);
+        let storage = || {
+            pool.inputs[0].lock().unwrap().as_ref().unwrap().planes[0]
+                .data
+                .as_ptr()
+        };
+        let previous = storage();
+        frame.y[..original.len()].fill(128);
+        assert!(first != strip(&frame));
+        assert_eq!(previous, storage());
+        frame.y[..original.len()].copy_from_slice(&original);
+        assert!(first == strip(&frame));
+        assert_eq!(previous, storage());
+    }
 
     #[cfg(feature = "jpegxs")]
     #[test]

@@ -198,6 +198,10 @@ pub struct Receiver {
     codec: Arc<dyn VideoCodec>,
     #[cfg(feature = "jpegxs")]
     workers: Option<Workers>,
+    // At most one returned set of tight planes per strip. Ownership moves
+    // into the decoder job and back after copying the completed picture.
+    #[cfg(feature = "jpegxs")]
+    planes: [[Vec<u8>; 3]; geometry::STRIPS_1080P as usize],
     format: VideoFormat,
     mtu_width: u16,
     rx_batch: udp::ReceiveBatch,
@@ -480,6 +484,8 @@ impl Receiver {
             codec: Arc::from(codec),
             #[cfg(feature = "jpegxs")]
             workers: cfg.codec.parallel_strips().then(Workers::new).transpose()?,
+            #[cfg(feature = "jpegxs")]
+            planes: Default::default(),
             format,
             mtu_width: agreed_mtu,
             rx_batch: udp::ReceiveBatch::new(buf.len())?,
@@ -1018,13 +1024,14 @@ impl Receiver {
     }
 
     fn decode_raw_strip(
-        codec: &dyn VideoCodec,
+        layout: protocol::GeometryId,
         width: u16,
         raw: &RawStrip,
+        decode: impl FnOnce(geometry::StripGeom) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)>,
     ) -> Result<DecodedStrip> {
         let dec_t0 = Instant::now();
-        let g = geometry::strip_geom(codec.geometry_id(), raw.strip.strip_id)?;
-        let planes = codec.decode_strip(raw.strip.strip_id, g, width, raw.strip.data())?;
+        let g = geometry::strip_geom(layout, raw.strip.strip_id)?;
+        let planes = decode(g)?;
         let decode_ns = u64::try_from(dec_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(DecodedStrip {
             frame_id: raw.strip.frame_id,
@@ -1057,7 +1064,11 @@ impl Receiver {
         else {
             return Ok(None);
         };
-        let result = Self::decode_raw_strip(self.codec.as_ref(), self.format.width, &raw);
+        let width = self.format.width;
+        let result = Self::decode_raw_strip(self.codec.geometry_id(), width, &raw, |geom| {
+            self.codec
+                .decode_strip(raw.strip.strip_id, geom, width, raw.strip.data())
+        });
         if self.codec.is_inter_coded() {
             self.media_rx
                 .report_decode(raw.strip.frame_id, raw.strip.strip_id, result.is_ok())?;
@@ -1309,11 +1320,21 @@ impl Receiver {
                 }
                 #[cfg(feature = "jpegxs")]
                 if let Some(pool) = &self.workers {
-                    let codec = Arc::clone(&self.codec);
+                    // Only JPEG XS requests a parallel decoder pool.
+                    debug_assert_eq!(self.codec.profile(), CodecProfile::JpegXs422);
+                    let layout = self.codec.geometry_id();
+                    let planes = std::mem::take(&mut self.planes[usize::from(raw.strip.strip_id)]);
                     let width = self.format.width;
                     let (tx, rx) = mpsc::sync_channel(1);
                     pool.submit(move || {
-                        let decoded = Self::decode_raw_strip(codec.as_ref(), width, &raw);
+                        let decoded = Self::decode_raw_strip(layout, width, &raw, |geom| {
+                            crate::JpegXsCodec::decode_reusing(
+                                geom,
+                                width,
+                                raw.strip.data(),
+                                planes,
+                            )
+                        });
                         let _ = tx.send((raw, decoded));
                     })?;
                     frame.decoding.push(rx);
@@ -1445,6 +1466,7 @@ impl Receiver {
             dst.y.copy_from_slice(&strip.y);
             dst.u.copy_from_slice(&strip.u);
             dst.v.copy_from_slice(&strip.v);
+            self.planes[usize::from(strip.strip_id)] = [strip.y, strip.u, strip.v];
             completed_mask |= 1u64 << strip.strip_id;
             repaired_strips += u8::from(strip.repaired);
         }

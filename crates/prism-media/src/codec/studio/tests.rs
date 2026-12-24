@@ -99,6 +99,33 @@ fn encoded_sign_cost_matches_uniform_quantization() {
 }
 
 #[test]
+fn decode_reuses_allocations_and_replaces_every_plane() {
+    let mut encoder = Encoder::default();
+    let mut decoder = super::Decoder::default();
+    let mut planes = super::WIDTHS.map(|w| vec![13; w * 144]);
+    let addresses = planes.each_ref().map(Vec::as_ptr);
+    for rows in [144, 16, 128, 136, 144] {
+        let y = vec![128; 1920 * rows];
+        let c = vec![128; 960 * rows];
+        let data = encoder
+            .encode([&y, &c, &c], rows as u16, rows * 200)
+            .unwrap();
+        assert!(
+            decoder
+                .decode_reusing(&data, rows as u16, &mut planes)
+                .unwrap()
+        );
+        assert_eq!(addresses, planes.each_ref().map(Vec::as_ptr));
+        for (plane, width) in planes.iter_mut().zip(super::WIDTHS) {
+            assert_eq!(plane.len(), rows * width);
+            assert!(plane.iter().all(|&sample| sample == 128));
+            plane.fill(255);
+        }
+    }
+    assert!(!decoder.decode_reusing(&[], 144, &mut planes).unwrap());
+}
+
+#[test]
 fn centered_strip_decodes_and_never_accepts_short_entropy_data() {
     let y = vec![128; 1920 * 16];
     let c = vec![128; 960 * 16];

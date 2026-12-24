@@ -20,17 +20,38 @@ impl Decoder {
     /// Returns [`Status::Invalid`] for malformed Studio packet data. The
     /// extent of every plane is fixed by the caller's validated strip geometry.
     pub fn decode(&mut self, bytes: &[u8], height: u16) -> Result<Option<[Vec<u8>; 3]>, Status> {
+        let mut planes = [const { Vec::new() }; 3];
+        Ok(self
+            .decode_reusing(bytes, height, &mut planes)?
+            .then_some(planes))
+    }
+
+    /// Decode a Studio strip, reusing caller-owned tight Y, Cb and Cr storage.
+    /// Only use the output after `Ok(true)`. A different JPEG XS layout
+    /// returns `Ok(false)` so the caller can invoke its general decoder.
+    ///
+    /// # Errors
+    /// Returns [`Status::Invalid`] for malformed Studio data. A failed or
+    /// unsupported decode may have written a partial strip.
+    pub fn decode_reusing(
+        &mut self,
+        bytes: &[u8],
+        height: u16,
+        planes: &mut [Vec<u8>; 3],
+    ) -> Result<bool, Status> {
         if !matches!(height, 16 | 128 | 136 | 144)
             || bytes.len() > 250_000
             || bytes.get(..HEADER) != Some(&main_header(height, bytes.len())[..])
         {
-            return Ok(None);
+            return Ok(false);
         }
         let mut data = &bytes[HEADER..];
         if data.starts_with(&[0xff, 0x15]) {
-            return Ok(None);
+            return Ok(false);
         }
-        let mut planes = WIDTHS.map(|w| vec![0; w * usize::from(height)]);
+        for (plane, w) in planes.iter_mut().zip(WIDTHS) {
+            plane.resize(w * usize::from(height), 0);
+        }
         self.previous.resize(WIDTH * 4, 0);
         self.work.resize(WIDTH * 4, 0);
         let mut scratch = [0; WIDTH];
@@ -50,13 +71,13 @@ impl Decoder {
                 return Err(Status::Invalid);
             }
             if header[5..] != [0xaa; 6] {
-                return Ok(None);
+                return Ok(false);
             }
             let mut body = take(&mut data, size)?;
             self.work.fill(0);
             for (start, end) in PACKETS {
                 if body.first().is_some_and(|&v| v & 0x80 != 0) {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 decode_packet(&mut body, &mut self.work, start, end, q)?;
             }
@@ -77,7 +98,7 @@ impl Decoder {
         if data != EOC {
             return Err(Status::Invalid);
         }
-        Ok(Some(planes))
+        Ok(true)
     }
 }
 

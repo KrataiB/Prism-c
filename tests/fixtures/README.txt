@@ -34,8 +34,7 @@ The relay discards the confirmation and forwards only the first data
 packet. The receiver must deliver the original picture without repair.
 An independent datagram test uses a third loopback port, a datagram one
 byte past the Prism receive capacity and an empty datagram. A poll with
-zero timeout has a shared budget
-of 256 packets even across several completed strips.
+zero timeout has a shared budget of 256 packets across completed strips.
 
 Studio uses deterministic moving 1080p bars with diagonal luma detail,
 seeded low-amplitude noise and a high-contrast grid in
@@ -51,6 +50,9 @@ strip heights 16, 128, 144 and 136, covering the final partial slice.
 The Rust decoder tests also use a centered constant strip and high-entropy
 planes generated from 0x10203040 with a fixed linear congruential sequence.
 The general oxideav decoder supplies the expected bytes for those planes.
+Storage tests cycle centered gray through each Studio height over planes
+initially filled with 13 or 255. The encoder test replaces the top strip
+with gray and restores its original samples. Both check allocation reuse.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.

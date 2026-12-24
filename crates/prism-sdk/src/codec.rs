@@ -388,22 +388,35 @@ impl VideoCodec for JpegXsCodec {
         width: u16,
         data: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        Self::decode_reusing(geom, width, data, [const { Vec::new() }; 3])
+    }
+}
+
+#[cfg(feature = "jpegxs")]
+impl JpegXsCodec {
+    pub(crate) fn decode_reusing(
+        geom: StripGeom,
+        width: u16,
+        data: &[u8],
+        mut storage: [Vec<u8>; 3],
+    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         use oxideav_jpegxs::{DecodeOptions, JpegXsPixelFormat, decode_with};
         use std::cell::RefCell;
         thread_local! {
             static DECODER: RefCell<prism::codec::studio::Decoder> = RefCell::default();
         }
         if width == 1920
-            && let Some([y, u, v]) = DECODER
-                .with_borrow_mut(|decoder| decoder.decode(data, geom.height))
+            && DECODER
+                .with_borrow_mut(|decoder| decoder.decode_reusing(data, geom.height, &mut storage))
                 .map_err(|_| SdkError::Codec("invalid Studio precinct".into()))?
         {
+            let [y, u, v] = storage;
             return Ok((y, u, v));
         }
         let limits = DecodeOptions::default()
             .with_max_width(Some(u32::from(width)))
             .with_max_height(Some(u32::from(geom.height)))
-            .with_max_bytes(Some(u64::from(self.max_strip_size())));
+            .with_max_bytes(Some(geometry::SHORT_TAIL_PLANAR_MAX_STRIP_BYTES as u64));
         let img = decode_with(data, &limits).map_err(|e| SdkError::Codec(e.to_string()))?;
         let w = usize::from(width);
         let h = usize::from(geom.height);

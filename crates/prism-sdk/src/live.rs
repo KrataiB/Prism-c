@@ -230,7 +230,7 @@ pub struct Publisher {
     format: Option<Params>,
     index: u64,
     #[cfg(feature = "jpegxs")]
-    pool: Option<crate::workers::Workers>,
+    pool: Option<crate::sender::EncoderPool>,
 }
 impl Publisher {
     #[must_use]
@@ -293,10 +293,7 @@ impl Publisher {
         let max_bytes = tx.max_access_unit_bytes();
         #[cfg(feature = "jpegxs")]
         if studio {
-            tx.share_studio_encoder()?;
-            if self.pool.is_none() {
-                self.pool = Some(crate::workers::Workers::new()?);
-            }
+            self.pool.get_or_insert(tx.share_studio_encoder()?);
         }
         let (queue, rx) = mpsc::sync_channel(4);
         let stats = Arc::new(Mutex::new(ViewerStats {
@@ -340,6 +337,10 @@ impl Publisher {
         self.viewers.remove(index);
         if self.viewers.is_empty() {
             self.format = None;
+            #[cfg(feature = "jpegxs")]
+            {
+                self.pool = None;
+            }
         }
         true
     }
