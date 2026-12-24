@@ -112,7 +112,12 @@ jobs:
               tests::encoder_decoder_contract_never_panics \
               tests::decoder_preserves_distinct_pts_across_frames \
               windows::tests::h264_decoder_updates_dimensions_on_a_new_sequence \
+              windows::tests::live_media_types_carry_limited_bt709 \
               windows::tests::transform_selection_releases_all_activation_references
+          elif [[ "$RUNNER_OS" == Linux ]]; then
+            "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
+              linux::tests::capture_matches_the_copied_input_timestamp_across_wrap \
+              linux::tests::live_nv12_requires_limited_rec709_and_the_requested_codec_profile
           fi
           "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
             pairing_v1_matches_the_storage_fixture \
@@ -267,7 +272,7 @@ jobs:
           export PATH="$work:$PATH"
           cargo test --release --locked -p prism-hw --test live_interop -- --ignored \
             --skip live_hardware_bidirectional --skip live_idr_feedback --test-threads=1 --color never | tee "$work/results"
-          python3 -I tools/require-tests.py < "$work/results" x264_to_prism x265_to_prism
+          python3 -I tools/require-tests.py < "$work/results" x264_to_prism x264_preview_to_prism x265_to_prism
 
   sdk-interop:
     name: SDK interoperability with v0.2.0

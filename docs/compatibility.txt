@@ -51,7 +51,9 @@ accepts independently encoded access units. The application owns encoder
 selection, configuration and any third-party distribution requirements.
 Length-prefixed samples and container bytes must be converted to complete
 Annex B pictures before using the Live path. The Annex B inspector checks
-framing and IDR requirements. Independent decode checks the output.
+framing and IDR requirements. Independent decode checks profile, 4:2:0,
+limited-range BT.709 and pixel agreement after a decoder starts at each
+subsequent IDR. These tests cover the generated inputs and settings.
 
 The optional Efficient preset uses 4:2:2 HEVC with a distinct input
 contract. Do not substitute a Live Main NV12 device based on the shared
@@ -66,6 +68,7 @@ Compatibility evidence
   Mixed v0.2.0              Native push only, both directions, both layouts
   Noise reference           Synthetic handshake vectors
   x264_to_prism             FFmpeg AVC through Prism with independent decode
+  x264_preview_to_prism     640x360p30 AVC preview with independent decode
   x265_to_prism             FFmpeg HEVC through Prism with independent decode
   live_hardware_bidirectional
                             Reference and platform codecs in both directions

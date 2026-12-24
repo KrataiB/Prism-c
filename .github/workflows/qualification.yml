@@ -134,7 +134,7 @@ jobs:
           cargo test --release --locked -p prism-hw --test live_interop -- --ignored \
             --test-threads=1 --color never --show-output | tee "$work/results"
           python3 -I tools/require-tests.py < "$work/results" \
-            x264_to_prism x265_to_prism live_hardware_bidirectional live_idr_feedback
+            x264_to_prism x264_preview_to_prism x265_to_prism live_hardware_bidirectional live_idr_feedback
       - name: Fetch independent Studio decoder
         if: inputs.experiment == 'hosted-studio'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -212,7 +212,7 @@ jobs:
         run: |
           ffmpeg -version
           ffprobe -version
-          required=(x264_to_prism x265_to_prism)
+          required=(x264_to_prism x264_preview_to_prism x265_to_prism)
           args=()
           if [[ "$EXPERIMENT" == hardware ]]; then
             required+=(live_hardware_bidirectional live_idr_feedback)

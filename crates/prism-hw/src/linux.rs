@@ -83,6 +83,31 @@ struct V4l2PixFormatMplane {
     reserved: [u8; 7],
 }
 
+// videodev2.h values for an 8-bit limited-range Rec.709 YUV source.
+impl V4l2PixFormatMplane {
+    fn set_live_color(&mut self) {
+        self.colorspace = 3; // V4L2_COLORSPACE_REC709
+        self.ycbcr_enc = 2; // V4L2_YCBCR_ENC_709
+        self.quantization = 2; // V4L2_QUANTIZATION_LIM_RANGE
+        self.xfer_func = 1; // V4L2_XFER_FUNC_709
+    }
+    fn live_color(&self) -> bool {
+        self.colorspace == 3
+            && matches!(self.ycbcr_enc, 0 | 2)
+            && matches!(self.quantization, 0 | 2)
+            && matches!(self.xfer_func, 0 | 1)
+    }
+}
+
+// v4l2-controls.h profile control IDs and menu indices.
+fn live_profile(coded: u32) -> Result<(u32, i32), VtError> {
+    match coded {
+        V4L2_PIX_FMT_H264 => Ok((V4L2_CID_CODEC_BASE + 363, 4)), // High
+        V4L2_PIX_FMT_HEVC => Ok((V4L2_CID_CODEC_BASE + 615, 0)), // Main
+        _ => Err(VtError::Unsupported("V4L2 live profile")),
+    }
+}
+
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 union V4l2FormatUnion {
@@ -482,6 +507,8 @@ impl V4l2M2m {
         me.set_fmt(raw_type, V4L2_PIX_FMT_NV12, width, height)?;
         if let Some((bps, interval)) = encoder_bitrate {
             if let Some(interval) = interval {
+                let (control, profile) = live_profile(coded_fmt)?;
+                set_control(fd, control, profile)?;
                 // V4L2 MPEG video controls for B-frames, GOP size and CBR.
                 set_control(fd, V4L2_CID_CODEC_BASE + 202, 0)?;
                 set_control(
@@ -532,10 +559,22 @@ impl V4l2M2m {
         fmt.union.pix.pixelformat = pixelformat;
         fmt.union.pix.field = V4L2_FIELD_NONE;
         fmt.union.pix.num_planes = 1;
+        let live_input =
+            self.require_timestamp && type_ == self.output_type && pixelformat == V4L2_PIX_FMT_NV12;
+        if live_input {
+            // SAFETY: the union contains a zero-initialized multiplanar format
+            // populated above. The mutable borrow ends before S_FMT.
+            unsafe { fmt.union.pix.set_live_color() };
+        }
         ioctl_fmt(self.fd, VIDIOC_S_FMT, &mut fmt)
             .map_err(|e| VtError::Codec(format!("S_FMT: {e}")))?;
         // SAFETY: A successful multiplanar S_FMT initializes the pix field.
         let pix = unsafe { fmt.union.pix };
+        if live_input && !pix.live_color() {
+            return Err(VtError::Unsupported(
+                "V4L2 device substituted the Live color description",
+            ));
+        }
         if pix.pixelformat != pixelformat || pix.num_planes != 1 {
             return Err(VtError::Unsupported(
                 "V4L2 device substituted its configured format",
@@ -977,9 +1016,39 @@ use linux_raw_sys::ioctl::{
 };
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_nv12_requires_limited_rec709_and_the_requested_codec_profile() {
+        let mut raw = V4l2PixFormatMplane::default();
+        assert!(!raw.live_color());
+        raw.set_live_color();
+        assert_eq!(
+            (
+                raw.colorspace,
+                raw.ycbcr_enc,
+                raw.quantization,
+                raw.xfer_func
+            ),
+            (3, 2, 2, 1)
+        );
+        assert!(raw.live_color());
+        // All three defaults for YUV Rec.709 are equivalent.
+        (raw.ycbcr_enc, raw.quantization, raw.xfer_func) = (0, 0, 0);
+        assert!(raw.live_color());
+        raw.quantization = 1;
+        assert!(!raw.live_color());
+        raw.quantization = 2;
+        raw.ycbcr_enc = 1;
+        assert!(!raw.live_color());
+        raw.ycbcr_enc = 2;
+        raw.xfer_func = 2;
+        assert!(!raw.live_color());
+        assert_eq!(live_profile(V4L2_PIX_FMT_H264).unwrap(), (0x0099_0a6b, 4));
+        assert_eq!(live_profile(V4L2_PIX_FMT_HEVC).unwrap(), (0x0099_0b67, 0));
+        assert!(live_profile(V4L2_PIX_FMT_NV12).is_err());
+    }
 
     #[test]
     fn capture_matches_the_copied_input_timestamp_across_wrap() {
@@ -1012,24 +1081,11 @@ mod tests {
 
     #[test]
     fn missing_device_reports_unsupported() {
-        // An explicitly bogus device path must not panic. `set_var` is unsafe
-        // because other threads could read the environment concurrently; this
-        // test is serialized by the test harness running it in its own thread
-        // and restores the variable before returning.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("PRISM_V4L2_ENCODER", "/dev/does-not-exist");
-        }
-        let cfg = VtEncoderConfig::hevc_422_1080p(60, 1_000_000);
-        let result = VtEncoder::new(cfg);
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::remove_var("PRISM_V4L2_ENCODER");
-        }
-        match result {
-            Err(VtError::Unsupported(_) | VtError::Codec(_)) => {}
-            Err(e) => panic!("unexpected error: {e:?}"),
-            Ok(_) => panic!("bogus device must not open"),
-        }
+        // Exercise the open path directly without changing process-wide
+        // configuration while other codec tests run in parallel.
+        assert!(matches!(
+            open_device("/dev/null/no-encoder"),
+            Err(VtError::Unsupported(_))
+        ));
     }
 }

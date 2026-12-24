@@ -1,4 +1,4 @@
-//! External tools run only in the explicit Actions lab suite. No captures on disk.
+//! Independent software and platform codec checks in Actions. No captures on disk.
 use prism_hw::{LiveEncoder, LiveEncoderConfig as Mode, annexb};
 use prism_sdk::{FrameBuffer, KeyIdentity, Publisher, StreamConfig, Subscription};
 use std::io::Write;
@@ -87,6 +87,14 @@ fn reference(mode: Mode, source: &[u8]) -> Vec<u8> {
             "pipe:0",
             "-pix_fmt",
             "yuv420p",
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-c:v",
             codec,
             "-profile:v",
@@ -142,6 +150,16 @@ fn pictures(mode: Mode, stream: &[u8]) -> Vec<&[u8]> {
             .lines()
             .collect::<Vec<_>>(),
         [expected, &fmt.width.to_string(), &fmt.height.to_string()]
+    );
+    let color = probe(
+        mode,
+        stream,
+        "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries",
+    );
+    assert_eq!(
+        color.lines().collect::<Vec<_>>(),
+        ["yuv420p", "tv", "bt709", "bt709", "bt709"],
+        "{mode:?} color description"
     );
     let types = probe(mode, stream, "frame=pict_type");
     let types: Vec<_> = types.lines().filter(|s| s.len() == 1).collect();
@@ -219,7 +237,7 @@ fn transport(mode: Mode, units: &[&[u8]]) -> Vec<u8> {
     })
 }
 
-fn decoded(mode: Mode, stream: &[u8]) -> Vec<u8> {
+fn decoded(mode: Mode, stream: &[u8], count: usize) -> Vec<u8> {
     let out = tool(
         "ffmpeg",
         &[
@@ -236,21 +254,56 @@ fn decoded(mode: Mode, stream: &[u8]) -> Vec<u8> {
         ],
         stream,
     );
-    assert_eq!(out.len(), COUNT * mode.format().frame_bytes().unwrap());
+    assert_eq!(out.len(), count * mode.format().frame_bytes().unwrap());
     out
+}
+
+// Start a fresh process for every subsequent IDR. Compare output from
+// that GOP with continuous playback, including the last single-picture GOP.
+fn check_random_access(mode: Mode, units: &[&[u8]], expected: &[u8]) {
+    let size = mode.format().frame_bytes().unwrap();
+    let mut starts = units
+        .iter()
+        .enumerate()
+        .filter_map(|(i, unit)| {
+            annexb::inspect_live(unit, mode == Mode::Hevc)
+                .unwrap()
+                .then_some(i)
+        })
+        .collect::<Vec<_>>();
+    assert!(starts.starts_with(&[0]));
+    starts.push(units.len());
+    for boundary in starts.windows(2).skip(1) {
+        let (first, end) = (boundary[0], boundary[1]);
+        let fresh = decoded(mode, &units[first..end].concat(), end - first);
+        assert!(
+            fresh == expected[first * size..end * size],
+            "{mode:?} independent decode from picture {first}"
+        );
+    }
+    eprintln!(
+        "{mode:?} verified {} independent restarts",
+        starts.len() - 2
+    );
 }
 
 fn software(mode: Mode) {
     let reference = reference(mode, &input(mode));
-    let received = transport(mode, &pictures(mode, &reference));
+    let units = pictures(mode, &reference);
+    let received = transport(mode, &units);
     assert!(reference == received);
-    decoded(mode, &received);
+    check_random_access(mode, &units, &decoded(mode, &received, COUNT));
 }
 
 #[test]
 #[ignore = "requires FFmpeg with libx264"]
 fn x264_to_prism() {
     software(Mode::Avc);
+}
+#[test]
+#[ignore = "requires FFmpeg with libx264"]
+fn x264_preview_to_prism() {
+    software(Mode::Preview);
 }
 #[test]
 #[ignore = "requires FFmpeg with libx265"]
@@ -301,7 +354,7 @@ fn live_hardware_bidirectional() {
         let reference = reference(mode, &source);
         let step = 90_000 / u32::from(mode.format().fps_num);
         let mut decoder = mode.decoder().unwrap();
-        let expected = decoded(mode, &reference);
+        let expected = decoded(mode, &reference, COUNT);
         let size = mode.format().frame_bytes().unwrap();
         let width = usize::from(mode.format().width);
         let luma = width * usize::from(mode.format().height);
@@ -337,10 +390,14 @@ fn live_hardware_bidirectional() {
             .enumerate()
         {
             let input = FrameBuffer::new(mode.format(), id as u32 * step, bytes.to_vec()).unwrap();
-            stream.extend(encoder.encode(&input, id % 20 == 0).unwrap().data);
+            // Exercise the live preset itself without forcing the expected cadence.
+            stream.extend(encoder.encode(&input, false).unwrap().data);
         }
-        let received = transport(mode, &pictures(mode, &stream));
-        let score = similarity(mode, &source, &decoded(mode, &received));
+        let units = pictures(mode, &stream);
+        let received = transport(mode, &units);
+        let output = decoded(mode, &received, COUNT);
+        check_random_access(mode, &units, &output);
+        let score = similarity(mode, &source, &output);
         eprintln!("{mode:?} SSIM-Y hardware {score:.6} reference {baseline:.6}");
         assert!(score + 0.01 >= baseline);
     }

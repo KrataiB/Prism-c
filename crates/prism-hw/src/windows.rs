@@ -144,7 +144,11 @@ fn mf_error(context: &str, err: &windows::core::Error) -> VtError {
 }
 
 #[allow(unsafe_code)]
-fn encoder_media_type(subtype: GUID, cfg: &VtEncoderConfig) -> Result<IMFMediaType, VtError> {
+fn encoder_media_type(
+    subtype: GUID,
+    cfg: &VtEncoderConfig,
+    live: bool,
+) -> Result<IMFMediaType, VtError> {
     let frame_size = (u64::from(cfg.width) << 32) | u64::from(cfg.height);
     let frame_rate = (u64::from(cfg.fps_num) << 32) | u64::from(cfg.fps_den);
     // SAFETY: MF creates the media type and copies the supplied attribute values.
@@ -165,6 +169,23 @@ fn encoder_media_type(subtype: GUID, cfg: &VtEncoderConfig) -> Result<IMFMediaTy
         media_type
             .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|e| mf_error("interlace mode", &e))?;
+        if live {
+            use windows::Win32::Media::MediaFoundation::{
+                MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+                MF_MT_YUV_MATRIX, MFNominalRange_16_235, MFVideoPrimaries_BT709,
+                MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+            };
+            for (key, value) in [
+                (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0),
+                (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0),
+                (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
+                (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0),
+            ] {
+                media_type
+                    .SetUINT32(&raw const key, value as u32)
+                    .map_err(|e| mf_error("live color description", &e))?;
+            }
+        }
         Ok(media_type)
     }
 }
@@ -245,7 +266,7 @@ impl VtEncoder {
         )?;
         encoder.control(CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
         encoder.control(CODECAPI_AVEncMPVGOPSize, cfg.keyframe_interval)?;
-        encoder.configure()?;
+        encoder.configure(true)?;
         Ok(encoder)
     }
 
@@ -266,14 +287,14 @@ impl VtEncoder {
     }
 
     #[allow(unsafe_code)]
-    fn configure(&mut self) -> Result<(), VtError> {
+    fn configure(&mut self, live: bool) -> Result<(), VtError> {
         let (subtype, profile) = match self.cfg.profile {
             VtProfile::H264High => (MFVideoFormat_H264, eAVEncH264VProfile_High.0 as u32),
             VtProfile::HevcMain => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
             _ => return Err(VtError::Unsupported("unsupported profile")),
         };
-        let in_type = encoder_media_type(MFVideoFormat_NV12, &self.cfg)?;
-        let out_type = encoder_media_type(subtype, &self.cfg)?;
+        let in_type = encoder_media_type(MFVideoFormat_NV12, &self.cfg, live)?;
+        let out_type = encoder_media_type(subtype, &self.cfg, live)?;
         // SAFETY: both media types were created by MF and are valid for the
         // lifetime of these calls. Stream 0 is the selected transform's stream.
         unsafe {
@@ -335,7 +356,7 @@ impl VtEncoder {
             ));
         }
         if !self.configured {
-            self.configure()?;
+            self.configure(false)?;
         }
         let t0 = std::time::Instant::now();
         crate::nv12::from_i422(frame, &mut self.nv12)?;
@@ -724,6 +745,26 @@ fn set_decoder_output_type(mft: &IMFTransform, initial: bool) -> Result<(), VtEr
 mod tests {
     use super::*;
     use crate::annexb::split_annexb;
+
+    #[test]
+    fn live_media_types_carry_limited_bt709() {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+            MF_MT_YUV_MATRIX,
+        };
+        MfRuntime::acquire().unwrap();
+        let cfg = crate::LiveEncoderConfig::Avc.encoder();
+        for subtype in [MFVideoFormat_NV12, MFVideoFormat_H264, MFVideoFormat_HEVC] {
+            let media_type = encoder_media_type(subtype, &cfg, true).unwrap();
+            // SAFETY: MF created the live media type and the keys are static GUIDs.
+            unsafe {
+                assert_eq!(media_type.GetUINT32(&MF_MT_VIDEO_PRIMARIES).unwrap(), 2);
+                assert_eq!(media_type.GetUINT32(&MF_MT_YUV_MATRIX).unwrap(), 1);
+                assert_eq!(media_type.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap(), 2);
+                assert_eq!(media_type.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap(), 5);
+            }
+        }
+    }
 
     #[test]
     fn driver_time_keeps_the_epoch_and_decoded_pictures_use_wire_time() {

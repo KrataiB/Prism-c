@@ -483,10 +483,23 @@ impl VtEncoder {
         Self::create(cfg, false, true)
     }
 
+    #[allow(unsafe_code)]
     pub(crate) fn new_live(cfg: VtEncoderConfig) -> Result<Self, VtError> {
         // Some hardware encoders reject CBR in conferencing mode. Retry
         // with real-time, no reordering and the same strict hardware CBR.
-        Self::create(cfg, true, true).or_else(|_| Self::create(cfg, true, false))
+        let encoder = Self::create(cfg, true, true).or_else(|_| Self::create(cfg, true, false))?;
+        // SAFETY: the untyped VideoToolbox property API expects an immutable
+        // CFString. Both pointers are system constants with process lifetime.
+        unsafe {
+            encoder
+                .session
+                .set_property(
+                    videotoolbox::ffi::kVTCompressionPropertyKey_TransferFunction,
+                    raw::kCVImageBufferTransferFunction_ITU_R_709_2.cast(),
+                )
+                .map_err(|e| VtError::Codec(e.to_string()))?;
+        }
+        Ok(encoder)
     }
 
     fn create(cfg: VtEncoderConfig, constant: bool, conferencing: bool) -> Result<Self, VtError> {

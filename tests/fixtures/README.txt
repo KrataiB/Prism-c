@@ -89,7 +89,12 @@ zero samples and a three-byte opaque Opus packet. live_profiles.rs uses
 minimal NAL headers for parser boundaries only. live_interop.rs generates
 41 testsrc2 NV12 pictures with FFmpeg and sends each complete x264 or x265
 access unit through Prism. The independent decoder checks geometry, frame
-count, frame types and profile. Hardware comparison uses the same source
+count, frame types, profile, 4:2:0 format, limited range and all three
+BT.709 fields. Each subsequent IDR starts a fresh FFmpeg decode of its
+GOP. Every resulting NV12 byte must match uninterrupted playback. The
+same checks apply to the 640x360 preview. Platform tests inspect requested
+media attributes on Windows and V4L2 control IDs and color substitutions
+on Linux. Hardware comparison uses the same source
 and the same 8x8 SSIM-Y definition. It checks each platform decode against
 FFmpeg luma and interleaved chroma, including both replicated chroma rows.
 Refresh testing reports a failed second picture and measures the third
