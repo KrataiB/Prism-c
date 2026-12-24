@@ -150,6 +150,8 @@ workloads and lists failed gates across all five runs per profile.
   rate-study    Isolated Studio encoder comparison. Use the same scene
                 and metric at two motion offsets and both budgets. Compare
                 wavelet gain tables with and without luma smoothing.
+                Also compare unfiltered luma with per-row budgets and with
+                a 50/50 mix of per-row and detail-weighted budgets.
                 The qualification decision still requires quality over UDP.
   timing        Standard sleep, absolute deadline and busy wait, then the
                 same three in reverse order. Absolute and busy waits request

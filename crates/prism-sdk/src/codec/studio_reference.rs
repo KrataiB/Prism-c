@@ -166,6 +166,18 @@ fn compare_studio_gains() {
         ("annex", BASE, BASE),
         ("y1", BASE.map(|g| g + 1), BASE),
         ("y2", BASE.map(|g| g + 2), BASE),
+        ("mid1", [3, 3, 2, 2, 2, 1, 1, 1], BASE),
+        ("mid2", [3, 3, 2, 2, 3, 1, 1, 1], BASE),
+        ("mid3", [4, 3, 2, 2, 4, 1, 1, 1], BASE),
+        ("mid4", [3, 2, 1, 1, 2, 0, 0, 0], BASE),
+        ("mid5", [3, 2, 1, 1, 3, 0, 0, 0], BASE),
+        ("mid6", [3, 2, 1, 1, 4, 0, 0, 0], BASE),
+        ("coarse", [3, 1, 1, 1, 2, 1, 1, 0], BASE),
+        ("fine", [3, 2, 2, 2, 2, 2, 2, 1], BASE),
+        ("diagonal", [3, 2, 2, 2, 1, 1, 1, 2], BASE),
+        ("v", [3, 2, 2, 2, 1, 1, 2, 1], BASE),
+        ("v2", [4, 3, 2, 2, 1, 1, 3, 1], BASE),
+        ("midc", [4, 3, 2, 2, 3, 1, 1, 1], [3, 2, 1, 1, 0, 0, 0, 0]),
         ("dc", [4, 2, 1, 1, 0, 0, 0, 0], BASE),
         ("low", [4, 3, 2, 1, 1, 0, 0, 0], BASE),
         ("flat", [2, 1, 1, 1, 1, 1, 1, 0], BASE),
@@ -176,40 +188,81 @@ fn compare_studio_gains() {
     ];
     for source in [scene(0), scene(3)] {
         for size in [225_000, 250_000] {
-            let allocation = crate::sender::studio_allocation(&source, size).unwrap();
-            assert_eq!(allocation.iter().sum::<usize>(), size);
-            for (name, luma, chroma) in candidates {
-                let gains = std::array::from_fn(|i| {
-                    if i % 3 == 0 {
-                        luma[i / 3]
-                    } else {
-                        chroma[i / 3]
-                    }
-                });
-                for smooth_y in [true, false] {
-                    for (id, &bytes) in allocation.iter().enumerate() {
-                        let (geom, strip) = source.strip_view(GEOM, id as u8).unwrap();
-                        let mut image = JpegXsCodec::prepare(strip).unwrap();
-                        for plane in image.planes.iter_mut().skip(usize::from(!smooth_y)) {
-                            super::studio_filter(&mut plane.data, plane.stride);
+            let weighted = crate::sender::studio_allocation(&source, size).unwrap();
+            let uniform = std::array::from_fn(|id| {
+                let (geometry, _) = source.strip_view(GEOM, id as u8).unwrap();
+                size * usize::from(geometry.row_end) / 1080
+                    - size * usize::from(geometry.row_start) / 1080
+            });
+            let mut remainder = 0;
+            let blend = std::array::from_fn(|id| {
+                let sum = weighted[id] + uniform[id] + remainder;
+                remainder = sum % 2;
+                sum / 2
+            });
+            for (kind, allocation) in [("", weighted), ("-mixed", blend), ("-uniform", uniform)] {
+                eprintln!("strip allocation {kind} {allocation:?}");
+                assert_eq!(allocation.iter().sum::<usize>(), size);
+                for (name, luma, chroma) in candidates {
+                    let gains = std::array::from_fn(|i| {
+                        if i % 3 == 0 {
+                            luma[i / 3]
+                        } else {
+                            chroma[i / 3]
                         }
-                        let input = std::array::from_fn(|i| image.planes[i].data.as_slice());
-                        let coded = encoder
-                            .encode_with_gains(input, geom.height, bytes, &gains)
-                            .unwrap();
-                        assert_eq!(coded.len(), bytes);
-                        let [y, u, v] = decoder.decode(&coded, geom.height).unwrap().unwrap();
-                        let (_, dst) = output.strip_view_mut(GEOM, id as u8).unwrap();
-                        dst.y.copy_from_slice(&y);
-                        dst.u.copy_from_slice(&u);
-                        dst.v.copy_from_slice(&v);
+                    });
+                    for smooth_y in [true, false] {
+                        if !kind.is_empty() && smooth_y {
+                            continue;
+                        }
+                        for (id, &bytes) in allocation.iter().enumerate() {
+                            let (geom, strip) = source.strip_view(GEOM, id as u8).unwrap();
+                            let mut image = JpegXsCodec::prepare(strip).unwrap();
+                            for plane in image.planes.iter_mut().skip(usize::from(!smooth_y)) {
+                                super::studio_filter(&mut plane.data, plane.stride);
+                            }
+                            let input = std::array::from_fn(|i| image.planes[i].data.as_slice());
+                            let coded = encoder
+                                .encode_with_gains(input, geom.height, bytes, &gains)
+                                .unwrap();
+                            assert_eq!(coded.len(), bytes);
+                            if !smooth_y && matches!(name, "y1" | "mid2") && source.pts_90khz == 0 {
+                                // Record the slice head and the first predictive precinct.
+                                let first = 104;
+                                let second = first
+                                    + 11
+                                    + u32::from_be_bytes([
+                                        0,
+                                        coded[first],
+                                        coded[first + 1],
+                                        coded[first + 2],
+                                    ]) as usize;
+                                let head = |at: usize| {
+                                    (
+                                        coded[at + 3],
+                                        coded[at + 4],
+                                        u16::from_be_bytes([coded[at + 1], coded[at + 2]]),
+                                    )
+                                };
+                                eprintln!(
+                                    "ranks {name}{kind} {size} {id} {bytes} {:?} {:?}",
+                                    head(first),
+                                    head(second)
+                                );
+                            }
+                            let [y, u, v] = decoder.decode(&coded, geom.height).unwrap().unwrap();
+                            let (_, dst) = output.strip_view_mut(GEOM, id as u8).unwrap();
+                            dst.y.copy_from_slice(&y);
+                            dst.u.copy_from_slice(&u);
+                            dst.v.copy_from_slice(&v);
+                        }
+                        let (y, u, v, _) = output.quality_against(&source);
+                        let score = ssim(&source.y, &output.y);
+                        eprintln!(
+                            "trial {} {size} {name}{kind} {smooth_y} {y:.5} {u:.5} {v:.5} {score:.7}",
+                            source.pts_90khz
+                        );
                     }
-                    let (y, u, v, _) = output.quality_against(&source);
-                    let score = ssim(&source.y, &output.y);
-                    eprintln!(
-                        "trial {} {size} {name} {smooth_y} {y:.5} {u:.5} {v:.5} {score:.7}",
-                        source.pts_90khz
-                    );
                 }
             }
         }
