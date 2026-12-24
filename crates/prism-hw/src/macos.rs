@@ -1106,6 +1106,9 @@ fn build_format_description(
 }
 
 #[cfg(test)]
+mod rate_study;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

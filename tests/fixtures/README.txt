@@ -88,6 +88,9 @@ is 592.8 Mbps and their counters must remain separate.
 The paired comparison test uses eight alternating pairs with p50 lower
 by 1 ms, p95 unchanged and p99 higher by 1 ms. It also changes one
 workload field at a time and rejects missing or swapped runs.
+The macOS VideoToolbox hint study reuses the first two synthetic luma
+planes clamped to 16..235 with constant 128 chroma and consecutive PTS
+multiples of 1500. It submits 220 frames in each trial at 60 fps.
 One late sender start adds 16 ms to scheduled latency. Two half-millisecond
 codec stages are subtracted only for serial access units.
 

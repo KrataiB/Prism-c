@@ -191,6 +191,16 @@ workloads and lists failed gates across all five runs per profile.
                 highest SSIM-Y without the PSNR constraint. Zero means no
                 tested table passed. The curve ignores pacing and other
                 strips. Qualification still requires quality over UDP.
+  vt-study      macOS 15+ AVC or HEVC only. Compare the current settings,
+                maximum real-time rate, one reference, power efficiency
+                disabled and (AVC) each entropy mode, then reverse the order.
+                Each trial submits two alternating limited-range luma
+                surfaces with neutral chroma and forces an IDR every 20
+                frames. After 40 warmup frames, record 180 frames of coded
+                bytes and p50/p95/p99 microseconds for encode, decode and
+                both together. Rejected hints are reported. A successful
+                set alone cannot establish driver behavior or quality.
+                This test excludes packet I/O, CPU upload and readback.
   timing        Standard sleep, absolute deadline and busy wait, then the
                 same three in reverse order. Absolute and busy waits request
                 user-initiated scheduling on macOS. Busy waiting is a
