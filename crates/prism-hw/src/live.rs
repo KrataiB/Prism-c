@@ -45,7 +45,7 @@ impl LiveEncoderConfig {
         }
     }
 
-    /// Apply the dimensions and rate from [Self::format] to both stream configs.
+    /// Apply the dimensions and rate from [`Self::format`] to both stream configs.
     #[must_use]
     pub const fn codec(self) -> CodecKind {
         CodecKind::External {
@@ -89,10 +89,10 @@ impl LiveEncoderConfig {
             sample.set_pts_90khz(pts);
             sample.luma_mut()[0] = id as u8 + 16;
             let unit = encoder.encode(&sample, id == 3)?;
-            let decoded = decoder
+            let picture = decoder
                 .decode_annexb(&unit.data, pts)?
                 .ok_or(VtError::Unsupported("buffered decode"))?;
-            if (decoded.width, decoded.height, decoded.pts_90khz) != (fmt.width, fmt.height, pts) {
+            if (picture.width, picture.height, picture.pts_90khz) != (fmt.width, fmt.height, pts) {
                 return Err(VtError::Unsupported("unexpected decoder geometry or PTS"));
             }
         }
@@ -162,8 +162,10 @@ pub fn preview_nv12(src: &FrameBuffer, dst: &mut FrameBuffer) -> Result<(), VtEr
     let (out_y, out_uv) = dst.planes_mut();
     for (src_plane, dst_plane, step) in [(y, out_y, 1usize), (uv, out_uv, 2)] {
         for (rows, row) in src_plane
-            .chunks_exact(5760)
-            .zip(dst_plane.chunks_exact_mut(640))
+            .as_chunks::<5760>()
+            .0
+            .iter()
+            .zip(dst_plane.as_chunks_mut::<640>().0)
         {
             for (x, value) in row.iter_mut().enumerate() {
                 let start = (x / step) * step * 3 + x % step;

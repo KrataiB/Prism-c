@@ -370,11 +370,11 @@ fn live_idr_feedback() {
             if id == 1 {
                 start = Some(Instant::now());
             } else {
-                let decoded = decoder
+                let picture = decoder
                     .decode_annexb(&got.payload, got.pts_90khz)
                     .unwrap()
                     .unwrap();
-                assert_eq!(decoded.pts_90khz, id * 1500);
+                assert_eq!(picture.pts_90khz, id * 1500);
                 if id == 2 {
                     let elapsed = start.unwrap().elapsed();
                     eprintln!("{mode:?} feedback to decoded IDR {elapsed:?}");

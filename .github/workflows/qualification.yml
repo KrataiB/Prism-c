@@ -58,7 +58,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo "$GITHUB_SHA $RUNNER_OS $RUNNER_ARCH"
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           rustc -vV
           if [[ "$RUNNER_OS" == macOS ]]; then
             test "$(uname -m)" = arm64

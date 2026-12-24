@@ -534,7 +534,7 @@ impl Receiver {
             .map(|(frame, _)| frame)
     }
 
-    /// Like [Self::pop_audio_for], also returning the local instant at which
+    /// Like [`Self::pop_audio_for`], also returning the local instant at which
     /// the last audio fragment was assembled. This excludes device playout.
     pub fn pop_timed_audio_for(
         &mut self,
@@ -870,15 +870,15 @@ impl Receiver {
 
             // A new authenticated data packet can confirm a lost handshake ACK.
             let saved;
-            let packet = if packet[4..8] != self.media_rx.cfg().session_id.to_be_bytes() {
+            let packet = if packet[4..8] == self.media_rx.cfg().session_id.to_be_bytes() {
+                packet
+            } else {
                 if control::on_media(&mut self.session, packet, now_ns).is_err() {
                     continue;
                 }
                 saved = packet.to_vec();
                 self.sync_media_session()?;
                 saved.as_slice()
-            } else {
-                packet
             };
             let ks = self.session.media()?;
             if msg_type == MsgType::AUDIO.0 {

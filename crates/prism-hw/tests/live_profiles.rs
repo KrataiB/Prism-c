@@ -38,7 +38,7 @@ fn preview_preserves_chroma_order_and_pts() {
     assert_eq!(preview.pts_90khz(), u32::MAX);
     let (y, uv) = preview.planes();
     assert_eq!(y, &vec![32; 640 * 360]);
-    assert!(uv.chunks_exact(2).all(|pair| pair == [67, 201]));
+    assert!(uv.as_chunks::<2>().0.iter().all(|pair| *pair == [67, 201]));
 }
 
 #[test]

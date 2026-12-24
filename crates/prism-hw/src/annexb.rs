@@ -180,7 +180,7 @@ fn unsigned_code(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
 /// # Errors
 /// Rejects invalid framing, missing parameter sets and mixed pictures.
 pub fn inspect_live(mut data: &[u8], hevc: bool) -> Result<bool, crate::VtError> {
-    let mut sets = if hevc { 0 } else { 1 };
+    let mut sets = u8::from(!hevc);
     let mut picture = None;
     loop {
         let bytes = data
@@ -198,7 +198,7 @@ pub fn inspect_live(mut data: &[u8], hevc: bool) -> Result<bool, crate::VtError>
             return Err(INVALID);
         }
         let slice = if hevc {
-            if nal[1] & 7 == 0 {
+            if nal[1].trailing_zeros() >= 3 {
                 return Err(INVALID);
             }
             match (nal[0] >> 1) & 63 {

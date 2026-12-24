@@ -209,7 +209,7 @@ jobs:
       - name: Exercise complete x264 and x265 sequences through the SDK
         shell: bash
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
           work=$(mktemp -d "$RUNNER_TEMP/prism-codecs.XXXXXXXX")
           trap 'rm -rf -- "$work"' EXIT
           python3 -m pip download --only-binary=:all: --require-hashes --no-deps \

@@ -248,7 +248,7 @@ pub fn on_control(
 /// The callback receives the type, sequence and body for this call only.
 ///
 /// # Errors
-/// Same errors as [on_control].
+/// Same errors as [`on_control`].
 pub fn on_control_event(
     s: &mut Session,
     pkt: &[u8],

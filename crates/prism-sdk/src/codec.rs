@@ -461,46 +461,55 @@ impl JpegXsCodec {
         .map_err(|e| SdkError::Codec(e.to_string()))
     }
 
-    // Try the previous strip quantizer once. Overshoots and unpaddable
-    // residues go through the original rate allocator. Never truncate a stream.
+    // Reuse the last successful quantizer. The generic encoder accepts
+    // Annex H distortion weights, unlike the profile-shaped rate picker.
+    // Ask the library to verify each declaration before releasing a strip.
     pub(crate) fn live_strip(
         self,
         img: &oxideav_jpegxs::JpegXsImage,
         target: usize,
         hint: &std::sync::atomic::AtomicU8,
     ) -> Result<Vec<u8>> {
-        use oxideav_jpegxs::{EncodeOptions, Profile, Quantizer, signalling};
+        use oxideav_jpegxs::{EncodeOptions, Profile, Quantizer, Weights, signalling};
         use std::sync::atomic::Ordering;
-        let q = hint.load(Ordering::Relaxed).clamp(1, 4);
         let profile = Profile::Main422_10;
+        let previous = hint.load(Ordering::Relaxed);
+        let start = if previous == 0 { 3 } else { previous };
+        // A Main 422 slice covers 16 rows, or 8 precinct rows at NLy=1.
         let options = EncodeOptions::default()
-            .with_profile(Some(profile))
             .with_levels(Some(5), Some(1))
-            .with_quantization(q)
+            .with_slice_height(Some(8))
+            .with_weights(Weights::AnnexH)
             .with_quantizer(Quantizer::Uniform);
-        if let Ok(mut data) = oxideav_jpegxs::encode(img, &options) {
-            let next =
-                if data.len() > target || (1..=5).contains(&target.saturating_sub(data.len())) {
-                    (q + 1).min(4)
-                } else if data.len() * 4 < target * 3 {
-                    q.saturating_sub(1).max(1)
-                } else {
-                    q
-                };
-            hint.store(next, Ordering::Relaxed);
-            if data.len() <= target
-                && target <= self.max_strip_size() as usize
-                && signalling::pad_to_size(&mut data, target).is_ok()
-            {
-                let level = signalling::pick_level(img.width(), img.height());
-                let sub = signalling::pick_sublevel(target, level, profile);
-                if signalling::declare_level_sublevel(&mut data, level, sub).is_ok()
-                    && signalling::declare_cbr(&mut data).is_ok()
-                    && data.len() == target
-                {
-                    return Ok(data);
-                }
+        for q in start..=6 {
+            let Ok(mut data) = oxideav_jpegxs::encode(img, &options.clone().with_quantization(q))
+            else {
+                break;
+            };
+            let used = data.len();
+            if used > target || (1..=5).contains(&(target - used)) {
+                continue;
             }
+            let level = signalling::pick_level(img.width(), img.height());
+            let sub = signalling::pick_sublevel(target, level, profile);
+            if target <= self.max_strip_size() as usize
+                && signalling::pad_to_size(&mut data, target).is_ok()
+                && signalling::declare_profile(&mut data, profile).is_ok()
+                && signalling::declare_level_sublevel(&mut data, level, sub).is_ok()
+                && signalling::declare_cbr(&mut data).is_ok()
+                && data.len() == target
+            {
+                hint.store(
+                    if 4 * used < 3 * target {
+                        q.saturating_sub(1).max(1)
+                    } else {
+                        q
+                    },
+                    Ordering::Relaxed,
+                );
+                return Ok(data);
+            }
+            break;
         }
         self.compress(img, Some(target))
     }

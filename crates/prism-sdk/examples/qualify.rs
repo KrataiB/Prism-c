@@ -40,7 +40,13 @@ fn source(id: u32, nv12: bool) -> FrameBuffer {
     let bytes = if nv12 {
         let mut bytes = f.y;
         bytes.reserve_exact(1920 * 540);
-        for (u, v) in f.u.chunks_exact(960).zip(f.v.chunks_exact(960)).step_by(2) {
+        for (u, v) in
+            f.u.as_chunks::<960>()
+                .0
+                .iter()
+                .zip(f.v.as_chunks::<960>().0)
+                .step_by(2)
+        {
             for (&a, &b) in u.iter().zip(v) {
                 bytes.extend_from_slice(&[a, b]);
             }

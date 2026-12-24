@@ -100,7 +100,7 @@ impl Trial {
                 let step = if mode == Mode::Preview { 3 } else { 1 };
                 for (out, &sample) in y
                     .chunks_exact_mut(usize::from(mode.format().width))
-                    .zip(frame.y.chunks_exact(1920).step_by(step))
+                    .zip(frame.y.as_chunks::<1920>().0.iter().step_by(step))
                     .flat_map(|(dest, src)| dest.iter_mut().zip(src.iter().step_by(step)))
                 {
                     *out = sample.clamp(16, 235);
@@ -222,7 +222,7 @@ impl Trial {
     }
 
     fn receive(self, root: &Path, trace: &mut impl Write) -> Result<()> {
-        let mut decoder = self.mode.map(Mode::decoder).transpose()?;
+        let mut backend = self.mode.map(Mode::decoder).transpose()?;
         let mut sub = Subscription::connect(self.config(root, false, 0)?, true)?;
         sub.set_tally(Tally {
             program: true,
@@ -236,7 +236,7 @@ impl Trial {
         let mut waiting_idr = false;
         loop {
             let rx = sub.receiver();
-            let (id, pts, decode, repaired) = if let Some(dec) = &mut decoder {
+            let (id, pts, decode, repaired) = if let Some(dec) = &mut backend {
                 let unit = match rx.recv_access_unit(2000) {
                     Ok(Some(unit)) => unit,
                     Ok(None) => continue,
@@ -250,7 +250,7 @@ impl Trial {
                 } else {
                     dec.decode_annexb(&unit.payload, pts)
                 };
-                let decode = t0.elapsed().as_nanos();
+                let elapsed_ns = t0.elapsed().as_nanos();
                 let repaired = u64::from(unit.repaired);
                 let fmt = self.mode.unwrap().format();
                 let good = matches!(output,Ok(Some(ref f)) if (f.width,f.height,f.pts_90khz)==(fmt.width,fmt.height,pts));
@@ -262,7 +262,7 @@ impl Trial {
                     }
                     continue;
                 }
-                (id, pts, decode, repaired)
+                (id, pts, elapsed_ns, repaired)
             } else {
                 let picture = match rx.recv_frame_buffer(2000) {
                     Ok(Some(picture)) => picture,

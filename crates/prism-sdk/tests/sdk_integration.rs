@@ -1204,9 +1204,9 @@ fn negotiated_audio_follows_video_timestamp_wrap() {
     cfg.peer_addr = Some(loopback(bound.local_port().unwrap()));
     let handle = thread::spawn(move || {
         let mut receiver = bound.accept().unwrap();
-        let received = receiver.recv_frame(5000).unwrap().unwrap();
+        let picture = receiver.recv_frame(5000).unwrap().unwrap();
         assert!(receiver.pop_audio_for(u32::MAX - 1000, 90).is_none());
-        let sound = receiver.pop_audio_for(received.pts_90khz, 90).unwrap();
+        let sound = receiver.pop_audio_for(picture.pts_90khz, 90).unwrap();
         assert_eq!(sound.pts_90khz, 20);
         assert_eq!(sound.data, vec![0; 1920]);
         assert!(receiver.pop_audio_for(20, 90).is_none());

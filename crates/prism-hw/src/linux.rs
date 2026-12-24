@@ -463,7 +463,12 @@ impl V4l2M2m {
             if let Some(interval) = interval {
                 // V4L2 MPEG video controls for B-frames, GOP size and CBR.
                 set_control(fd, V4L2_CID_CODEC_BASE + 202, 0)?;
-                set_control(fd, V4L2_CID_CODEC_BASE + 203, interval as i32)?;
+                set_control(
+                    fd,
+                    V4L2_CID_CODEC_BASE + 203,
+                    i32::try_from(interval)
+                        .map_err(|_| VtError::InvalidConfig("invalid GOP size"))?,
+                )?;
                 set_control(fd, V4L2_CID_CODEC_BASE + 206, 1)?;
                 set_control(fd, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1)?;
             } else {

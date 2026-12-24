@@ -293,17 +293,17 @@ impl Publisher {
             needs_idr: external,
             ..ViewerStats::default()
         }));
-        let state = Arc::clone(&stats);
+        let worker_view = Arc::clone(&stats);
         let worker = thread::Builder::new()
             .name("prism-viewer".into())
             .spawn(move || {
-                let outcome = serve(&mut tx, &rx, &state);
-                let mut status = state
+                let outcome = serve(&mut tx, &rx, &worker_view);
+                let mut snapshot = worker_view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                status.stopped = true;
-                status.failed = !matches!(outcome, Ok(()) | Err(SdkError::Closed));
-                status.tally = Tally::default();
+                snapshot.stopped = true;
+                snapshot.failed = !matches!(outcome, Ok(()) | Err(SdkError::Closed));
+                snapshot.tally = Tally::default();
             })
             .map_err(|_| SdkError::Closed)?;
         let id = self.viewers.len();
