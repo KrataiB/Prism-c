@@ -918,6 +918,14 @@ impl Sender {
         Ok(self.sock.local_port()?)
     }
 
+    /// Maximum media payload bytes per fragment agreed by the two peers.
+    /// This excludes Prism, authentication, UDP and IP headers. Negotiation
+    /// cannot establish whether the physical path supports the requested MTU.
+    #[must_use]
+    pub const fn negotiated_mtu_width(&self) -> u16 {
+        self.tx_cfg.mtu_width
+    }
+
     /// Negotiated P2.1 session ID.
     ///
     /// # Errors

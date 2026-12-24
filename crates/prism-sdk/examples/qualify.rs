@@ -116,6 +116,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peer = parse_public_key_hex(&wait_file(&root.join(if tx { "rx" } else { "tx" })))?;
     let bind = if tx { "0.0.0.0:0".parse()? } else { addr };
     let mut cfg = StreamConfig::default_1080p60(bind, local, peer, codec);
+    if let Ok(bytes) = env::var("PRISM_FRAGMENT_BYTES") {
+        cfg.mtu_width = bytes.parse()?;
+    }
+    let width = cfg.mtu_width;
     if let Ok(rate) = env::var("PRISM_PACING_MBPS") {
         cfg.pacing_mbps = Some(rate.parse()?);
     }
@@ -136,6 +140,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?);
         }
         let mut sender = Sender::connect_with_pixel_format(cfg, fmt)?;
+        assert_eq!(
+            sender.negotiated_mtu_width(),
+            width,
+            "sender fragment width"
+        );
         #[cfg(feature = "jpegxs")]
         if mode.starts_with("studio") {
             sender.enable_studio(if mode == "studio225" {
@@ -197,6 +206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SocketAddr::new(addr.ip(), bound.local_port()?).to_string(),
         );
         let mut rx = bound.accept()?;
+        assert_eq!(rx.negotiated_mtu_width(), width, "receiver fragment width");
         rx.set_live_deadline(Duration::from_nanos(1_000_000_000 / 60))?;
         start_cpu = cpu_time_us();
         loop {

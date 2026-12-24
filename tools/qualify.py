@@ -22,10 +22,12 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
+FRAGMENT_WIDTHS = (1200, 1390, 1432, 4028, 8932)
 LINKS = ("default", "1000", "2500", "5000", "10000")
 
 
 def validate_frame_path(options, platform):
+    require(options.fragment_bytes in FRAGMENT_WIDTHS, "unsupported fragment width")
     require(not options.studio_interleaving or options.mode in ("studio", "studio225"),
             "cross-strip interleaving requires a Studio endpoint")
     require(options.frame_path == "packed" or (
@@ -157,7 +159,7 @@ def summarize(folder, options):
     metrics = dict(revision=getattr(options, "revision", os.environ["GITHUB_SHA"]), mode=options.mode,
                    profile=options.profile, streams=options.streams, viewers=options.viewers,
                    scene=options.scene, frame_path=options.frame_path, studio_interleaving=options.studio_interleaving,
-                   link_mbps=link, pacing_mbps=pacing, loss=options.loss,
+                   fragment_bytes=options.fragment_bytes, link_mbps=link, pacing_mbps=pacing, loss=options.loss,
                    impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
                    path="loopback" if options.role == "both" else "lan",
                    clock_error_us=options.skew_us, stream=folder.name,
@@ -304,6 +306,7 @@ def run(args, base, temp):
     env["PRISM_PACING_MBPS"] = str(budget(args)[1])
     env["PRISM_SCENE"] = args.scene
     env["PRISM_FRAME_PATH"] = args.frame_path
+    env["PRISM_FRAGMENT_BYTES"] = str(args.fragment_bytes)
     env["PRISM_INTERLEAVE"] = "1" if args.studio_interleaving else "0"
     relay = Impairment(args.impairment) if args.impairment else None
     if relay:
@@ -366,6 +369,8 @@ if __name__ == "__main__":
     parser.add_argument("mode",choices=(*WIRE_LIMIT,"i422","nv12"))
     parser.add_argument("--profile", default="release")
     parser.add_argument("--built-from", type=Path, help="checkout used to build a paired loopback endpoint")
+    parser.add_argument("--fragment-bytes", type=int, choices=FRAGMENT_WIDTHS,
+                        default=os.environ.get("PRISM_FRAGMENT_BYTES", "1390"))
     parser.add_argument("--link", choices=LINKS, default=os.environ.get("PRISM_LINK_MBPS", "default"))
     parser.add_argument("--frame-path", choices=("packed", "surface"),
                         default=os.environ.get("PRISM_FRAME_PATH", "packed"))
@@ -381,6 +386,7 @@ if __name__ == "__main__":
     args=parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS")=="true","Actions only")
     if args.built_from is not None:
+        require(args.fragment_bytes == 1390, "paired baseline requires the default fragment width")
         require(args.role == "both" and not args.gate, "paired comparison requires diagnostic loopback")
         args.revision = subprocess.check_output(
             ["git", "-C", str(args.built_from), "rev-parse", "HEAD"], text=True
@@ -410,7 +416,7 @@ if __name__ == "__main__":
             root=share/("run-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
             root.mkdir(exist_ok=True)
             identity=json.dumps([os.environ["GITHUB_SHA"],args.mode,args.frames,args.streams,args.viewers,
-                                 args.profile,str(args.ip),args.skew_us,args.loss,args.scene,budget(args),args.frame_path,args.studio_interleaving])
+                                 args.profile,str(args.ip),args.skew_us,args.loss,args.scene,budget(args),args.frame_path,args.studio_interleaving,args.fragment_bytes])
             pending=root/(args.role+".tmp")
             pending.write_text(identity)
             pending.rename(root/(args.role+".json"))

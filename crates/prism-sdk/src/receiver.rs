@@ -743,6 +743,14 @@ impl Receiver {
         Ok(self.sock.local_port()?)
     }
 
+    /// Maximum media payload bytes per fragment agreed by the two peers.
+    /// This excludes Prism, authentication, UDP and IP headers. Negotiation
+    /// cannot establish whether the physical path supports the requested MTU.
+    #[must_use]
+    pub const fn negotiated_mtu_width(&self) -> u16 {
+        self.mtu_width
+    }
+
     /// Cumulative receiver statistics snapshot.
     #[must_use]
     pub fn stats(&self) -> ReceiverStats {

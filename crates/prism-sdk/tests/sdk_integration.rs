@@ -531,6 +531,7 @@ fn external_session_survives_idle_then_times_out_and_can_reconnect() {
     let expected = [0x42; 1100];
     let receiver = thread::spawn(move || {
         let mut rx = bound.accept().unwrap();
+        assert_eq!(rx.negotiated_mtu_width(), 512);
         let limit = Instant::now() + Duration::from_secs(8);
         let unit = loop {
             assert!(Instant::now() < limit, "receiver timed out during idle");
@@ -556,6 +557,7 @@ fn external_session_survives_idle_then_times_out_and_can_reconnect() {
         sender.poll_feedback().unwrap();
         thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(sender.negotiated_mtu_width(), 512);
     assert_eq!(max_unit as usize, sender.max_access_unit_bytes());
     let too_large = vec![0; max_unit as usize + 1];
     assert!(matches!(

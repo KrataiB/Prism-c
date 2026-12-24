@@ -728,7 +728,7 @@ mod tests {
             spec,
             &mut Scratch::default()
         ));
-        for (i, row) in pixels.chunks_exact(64).enumerate() {
+        for (i, row) in pixels.as_chunks::<64>().0.iter().enumerate() {
             assert_eq!(row, &[i as u8 + 1; 64]);
         }
     }

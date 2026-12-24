@@ -48,6 +48,10 @@ For an existing push deployment
    older peer can negotiate the selected features before changing either
    side of a production route. See compatibility.txt for test coverage.
 
+Sender::negotiated_mtu_width and Receiver::negotiated_mtu_width expose the
+smaller offered media payload width after the handshake. Existing clients
+retain 1,390 bytes by default. Retest the complete link before raising it.
+
 Opt into viewer selection
 -------------------------
 

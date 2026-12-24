@@ -133,6 +133,7 @@ jobs:
             media::sender::burst::tests::reject_invalid_windows_before_emission_and_abort_on_first_error \
             four_subscribers_share_video_with_independent_tally \
             unrelated_datagrams_do_not_interrupt_paired_video_or_feedback \
+            external_session_survives_idle_then_times_out_and_can_reconnect \
             late_audio_can_follow_video_without_consuming_the_next_picture \
             receiver::tests::nonblocking_budget_is_shared_across_strips \
             subscription_rekeys_and_requires_a_fresh_picture \

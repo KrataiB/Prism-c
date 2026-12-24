@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, paired, quality, rate-study, high-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, paired, quality, rate-study, high-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, mtu-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -42,6 +42,11 @@ on:
         type: choice
         default: default
         options: [default, '1000', '2500', '5000', '10000']
+      fragment_bytes:
+        description: Payload bytes per fragment (jumbo requires verified path MTU)
+        type: choice
+        default: '1390'
+        options: ['1200', '1390', '1432', '4028', '8932']
       hosted_os:
         description: Apple Silicon image for hosted experiments
         type: choice
@@ -61,6 +66,7 @@ env:
   PRISM_LINK_MBPS: ${{ inputs.link_mbps }}
   PRISM_SCENE: ${{ inputs.scene }}
   PRISM_FRAME_PATH: ${{ inputs.frame_path }}
+  PRISM_FRAGMENT_BYTES: ${{ inputs.fragment_bytes }}
 
 defaults:
   run:
@@ -68,7 +74,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","paired","quality","rate-study","high-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","paired","quality","rate-study","high-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study","mtu-study"]'), inputs.experiment)
     runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
@@ -179,6 +185,13 @@ jobs:
               if [[ "$timer" == coarse ]]; then export PRISM_COARSE_TIMING=1; fi
               if [[ "$timer" == spin ]]; then export PRISM_SPIN_TIMING=1; fi
               trial performance 0
+            done
+            cat "$results" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$EXPERIMENT" == mtu-study ]]; then
+            [[ "$MODE" == nv12 || "$MODE" == i422 ]] || exit 2
+            for size in 1390 1432 4028 8932 8932 4028 1432 1390; do
+              python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
+                --frames "$FRAMES" --fragment-bytes "$size" | tee -a "$results"
             done
             cat "$results" >> "$GITHUB_STEP_SUMMARY"
           elif [[ "$EXPERIMENT" == burst-study ]]; then

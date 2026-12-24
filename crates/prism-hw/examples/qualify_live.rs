@@ -72,6 +72,9 @@ impl Trial {
             "0.0.0.0:0".parse()?
         };
         let mut cfg = StreamConfig::default_1080p60(addr, local, peer, self.codec);
+        if let Ok(bytes) = env::var("PRISM_FRAGMENT_BYTES") {
+            cfg.mtu_width = bytes.parse()?;
+        }
         if let Some(mode) = self.mode {
             cfg.width = mode.format().width;
             cfg.height = mode.format().height;
@@ -162,10 +165,12 @@ impl Trial {
                 self.address.port() + viewer as u16
             };
             let cfg = self.config(&folder, true, port)?;
+            let width = cfg.mtu_width;
             let bound = Publisher::bind(cfg, true)?;
             let addr = SocketAddr::new(self.address.ip(), bound.local_port()?);
             publish(&folder, "ready", &addr.to_string())?;
             let tx = bound.accept()?;
+            assert_eq!(tx.negotiated_mtu_width(), width, "sender fragment width");
             #[cfg(feature = "studio")]
             let tx = {
                 let mut tx = tx;
@@ -287,7 +292,14 @@ impl Trial {
 
     fn receive(self, root: &Path, trace: &mut impl Write) -> Result<()> {
         let mut backend = self.mode.map(Mode::decoder).transpose()?;
-        let mut sub = Subscription::connect(self.config(root, false, 0)?, true)?;
+        let cfg = self.config(root, false, 0)?;
+        let width = cfg.mtu_width;
+        let mut sub = Subscription::connect(cfg, true)?;
+        assert_eq!(
+            sub.receiver().negotiated_mtu_width(),
+            width,
+            "receiver fragment width"
+        );
         sub.set_tally(Tally {
             program: true,
             preview: false,

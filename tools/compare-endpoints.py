@@ -6,7 +6,7 @@ import sys
 
 
 WORKLOAD = (
-    "mode", "loss", "frames", "path", "streams", "viewers", "scene", "frame_path", "studio_interleaving",
+    "mode", "loss", "frames", "path", "streams", "viewers", "scene", "frame_path", "studio_interleaving", "fragment_bytes",
     "link_mbps", "pacing_mbps", "impairment", "timer", "clock_error_us", "stream",
 )
 
@@ -26,7 +26,7 @@ def compare(records):
     print(f"### {mode} on `{revision}`")
     sample = groups["release"][0]
     print(f"{sample['scene']}, {sample['frame_path']}, {sample['path']}, {sample['pacing_mbps']} Mbps pacing per path, "
-          f"{sample['streams']} streams, {sample['viewers']} viewers, {sample['timer']} timer.")
+          f"{sample['fragment_bytes']} B per fragment, {sample['streams']} streams, {sample['viewers']} viewers, {sample['timer']} timer.")
     print("Median of five trials with p99 range across trials. Negative size deltas mean smaller files.\n")
     print("| Profile | Bytes | vs release | SDK p50 / p95 / p99 (ms) | p99 range (ms) | CPU cores | Peak MiB | FPS | Misses / frames | Failed gates |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")

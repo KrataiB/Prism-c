@@ -128,6 +128,16 @@ ramp and grid used for fidelity. Live uses limited-range chroma sampled
 from 4:2:2 into NV12. Preview samples every third pixel and row. These
 two-frame inputs test repeatable costs. Rehearse full-motion footage too.
 
+fragment_bytes sets the media payload excluding the 24-byte Prism
+header, 16-byte tag, UDP and IP headers. Each timing process checks
+its negotiated width before measuring. In the IPv4 harness, 1,432 fits
+a 1,500-byte IP packet without IP options. The largest choices require
+a 4,096 or 9,000-byte IP path. Use jumbo settings on a physical LAN only
+after checking both hosts, all hops, tunnels and switch configuration.
+Recalculate repair overhead before using larger fragments with Studio
+or Live. The default and the paired baseline use 1,390 bytes. A loopback
+success says nothing about the path MTU of a production switch.
+
 The default link budget is 1000 Mbps for Studio and Live. Native retains
 its historical 2500 Mbps pacing cap per path with no assumed link rate.
 Explicit 1000, 2500, 5000 and 10000 Mbps choices divide 80% equally across
@@ -182,6 +192,10 @@ workloads and lists failed gates across all five runs per profile.
   hosted-fanout One publisher and four loopback viewers of the same mode.
                 Requires Studio, Live or preview.
   hosted-streams Four independent loopback streams on the same runner.
+  mtu-study     Native only. Sweep 1,390, 1,432, 4,028 and 8,932 bytes
+                per fragment in both orders on one loopback runner. Check
+                exact decoded samples, rate and tail latency at each size.
+                This sweep overrides fragment_bytes.
   burst-study   Studio only. One sender and receiver on the same runner.
                 Alternate ordinary, interleaved, interleaved and ordinary
                 scheduling. Each round tests a clean path then a relay
