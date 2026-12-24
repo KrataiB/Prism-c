@@ -342,13 +342,13 @@ impl Publisher {
             .name("prism-viewer".into())
             .spawn(move || {
                 let outcome = serve(&mut tx, &rx, &worker_view, &worker_progress);
-                let mut state = worker_view
+                let mut viewer = worker_view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.snapshot.stopped = true;
-                state.snapshot.failed = !matches!(outcome, Ok(()) | Err(SdkError::Closed));
-                state.snapshot.tally = Tally::default();
-                drop(state);
+                viewer.snapshot.stopped = true;
+                viewer.snapshot.failed = !matches!(outcome, Ok(()) | Err(SdkError::Closed));
+                viewer.snapshot.tally = Tally::default();
+                drop(viewer);
                 worker_progress.notify_all();
             })
             .map_err(|_| SdkError::Closed)?;
