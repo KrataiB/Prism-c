@@ -296,7 +296,8 @@ jobs:
           export PATH="$work:$PATH"
           cargo test --release --locked -p prism-hw --test live_interop -- --ignored \
             --skip live_hardware_bidirectional --skip live_idr_feedback --test-threads=1 --color never | tee "$work/results"
-          python3 -I tools/require-tests.py < "$work/results" x264_to_prism x264_preview_to_prism x265_to_prism
+          python3 -I tools/require-tests.py < "$work/results" x264_to_prism x264_preview_to_prism x265_to_prism \
+            switcher::discovered_program_and_preview_survive_a_live_viewer_change
 
   sdk-interop:
     name: SDK interoperability with v0.2.0

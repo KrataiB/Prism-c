@@ -52,7 +52,9 @@ Keep the identity, optional PSK and pairing data out of discovery and logs.
 
 For subscriptions, call discovery::advertise_source after binding. Give
 each port a distinct instance, public fingerprint and rendition. Hold the
-Registration while that port is available. Use discover_sources for one
+Registration while that port is available. To select a single network,
+pass the actual listening IPv4 address and port as a SocketAddrV4 to
+advertise_source_on_interface. Use discover_sources for one
 snapshot. For a switcher, keep a discovery::SourceBrowser on a discovery
 thread. Call SourceBrowser::new or pass the local IPv4 address to
 SourceBrowser::on_interface. Call poll regularly, with Duration::ZERO if

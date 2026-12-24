@@ -142,3 +142,13 @@ confirmation after rekey. Polling must refresh the first loss. On rekey,
 the first authenticated Tally must both confirm the new session and set
 both bus flags before the next picture. An independent control test also
 checks that metadata cannot carry over from an earlier session.
+
+The Ubuntu switcher test derives a 640x360p30 preview from even frames
+of the 41-picture 1080p60 input. It publishes x265 program and x264 preview
+on separate loopback listeners and resolves each with mDNS. A backup
+monitor subscribes at program frame 20, takes program at frame 30 and
+continues after the first subscriber closes. The test checks both Tally
+buses, per-session numbering, the shared 90 kHz timeline, 48 kHz stereo
+silence, metadata, each encoded access unit and the independent FFmpeg
+decode of the remaining program and preview. It uses acknowledgements
+between pictures and cannot establish sustained frame rate.

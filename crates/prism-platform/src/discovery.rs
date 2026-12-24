@@ -72,7 +72,7 @@ impl Registration {
     }
 
     fn only_interface(self, address: Ipv4Addr) -> Result<Self, String> {
-        if address.is_unspecified() || address.is_multicast() || address.is_broadcast() {
+        if !unicast(address) {
             return Err("expected a local IPv4 unicast address".into());
         }
         self.0
@@ -101,7 +101,7 @@ pub fn advertise(
     bind: std::net::SocketAddr,
     fingerprint: &str,
 ) -> Result<Registration, String> {
-    register(name, bind, fingerprint, None)
+    register(name, bind, fingerprint, None, None)
 }
 
 /// Advertise one main or preview port. Use a unique instance name per listener.
@@ -116,8 +116,32 @@ pub fn advertise_source(
     if !known(rendition) || bind.port() == 0 {
         return Err("invalid source advertisement".to_owned());
     }
-    register(name, bind, fingerprint, Some(rendition))
+    register(name, bind, fingerprint, Some(rendition), None)
 }
+
+/// Announce a source only on the interface matching the listener's IPv4
+/// address. Use a concrete local address, including for loopback previews.
+///
+/// # Errors
+/// Rejects unspecified, broadcast or multicast addresses, unknown renditions,
+/// a zero port and errors starting or configuring mDNS.
+pub fn advertise_source_on_interface(
+    name: &str,
+    bind: std::net::SocketAddrV4,
+    fingerprint: &str,
+    rendition: &str,
+) -> Result<Registration, String> {
+    let ip = *bind.ip();
+    if !unicast(ip) || !known(rendition) || bind.port() == 0 {
+        return Err("invalid scoped source advertisement".to_owned());
+    }
+    register(name, bind.into(), fingerprint, Some(rendition), Some(ip))
+}
+
+fn unicast(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+}
+
 fn known(value: &str) -> bool {
     matches!(value, "avc" | "hevc" | "studio" | "preview" | "efficient")
 }
@@ -127,6 +151,7 @@ fn register(
     bind: std::net::SocketAddr,
     fingerprint: &str,
     rendition: Option<&str>,
+    interface: Option<Ipv4Addr>,
 ) -> Result<Registration, String> {
     let std::net::IpAddr::V4(bind_ip) = bind.ip() else {
         return Err("discovery supports IPv4 bind addresses only".to_owned());
@@ -164,7 +189,10 @@ fn register(
     } else {
         info
     };
-    let registration = Registration::new()?;
+    let registration = match interface {
+        Some(ip) => Registration::new()?.only_interface(ip)?,
+        None => Registration::new()?,
+    };
     registration
         .0
         .register(info)
@@ -380,6 +408,18 @@ mod tests {
             ]),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn scoped_announcements_need_a_concrete_local_address() {
+        for ip in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 251),
+        ] {
+            let addr = std::net::SocketAddrV4::new(ip, 5291);
+            assert!(advertise_source_on_interface("camera", addr, "demo", "preview").is_err());
+        }
     }
 
     #[test]

@@ -46,6 +46,10 @@ H.264 High at 48 Mbps, H.265 Main at 38 Mbps and preview H.264 High at
 2 Mbps. No B pictures, a closed GOP and at most 20 pictures between IDRs
 are the target. Check the actual bitstream and delay on each device.
 
+The Ubuntu switcher test in ../crates/prism-hw/tests/live_interop/switcher.rs
+exercises source discovery, a mid-stream subscriber, transfer of program
+Tally and removal of the original viewer while preview remains available.
+
 x264 and x265 are reference encoders used through FFmpeg. The Rust SDK
 accepts independently encoded access units. The application owns encoder
 selection, configuration and any third-party distribution requirements.

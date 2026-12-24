@@ -13,7 +13,7 @@ name = "prism_hw"
 studio = ["prism-sdk/jpegxs"]
 
 [dev-dependencies]
-prism-platform.workspace = true
+prism-platform = { workspace = true, features = ["discovery"] }
 
 [dependencies]
 prism-sdk.workspace = true

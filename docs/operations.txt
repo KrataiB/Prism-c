@@ -18,7 +18,8 @@ Before connecting
   the parent directory and backups. If a key changes, stop that pairing
   and verify it again before resuming. Keep discovery labels free of secrets.
 * Use explicit LAN addresses when multicast discovery is unavailable.
-  Use SourceBrowser::on_interface on the intended IPv4 interface and
+  Use advertise_source_on_interface and SourceBrowser::on_interface
+  with the intended local IPv4 address on each host and
   verify the selected peer even if the name and fingerprint match.
   Treat a withdrawal as a change to the list of available listeners.
   An occupied listener can withdraw while the active feed stays healthy.

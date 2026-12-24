@@ -7,6 +7,10 @@ use std::thread;
 
 const COUNT: usize = 41;
 
+#[cfg(target_os = "linux")]
+#[path = "live_interop/switcher.rs"]
+mod switcher;
+
 fn tool(program: &str, args: &[&str], input: &[u8]) -> Vec<u8> {
     let mut child = Command::new(program)
         .args(["-v", "error"])
@@ -143,6 +147,10 @@ fn probe(mode: Mode, stream: &[u8], entries: &str) -> String {
 }
 
 fn pictures(mode: Mode, stream: &[u8]) -> Vec<&[u8]> {
+    split_pictures(mode, stream, COUNT)
+}
+
+fn split_pictures(mode: Mode, stream: &[u8], count: usize) -> Vec<&[u8]> {
     let fmt = mode.format();
     let expected = if mode == Mode::Hevc { "Main" } else { "High" };
     assert_eq!(
@@ -163,7 +171,7 @@ fn pictures(mode: Mode, stream: &[u8]) -> Vec<&[u8]> {
     );
     let types = probe(mode, stream, "frame=pict_type");
     let types: Vec<_> = types.lines().filter(|s| s.len() == 1).collect();
-    assert_eq!(types.len(), COUNT);
+    assert_eq!(types.len(), count);
     let mut rest = stream;
     let mut units = Vec::new();
     for (id, size) in probe(mode, stream, "packet=size").lines().enumerate() {
@@ -177,7 +185,7 @@ fn pictures(mode: Mode, stream: &[u8]) -> Vec<&[u8]> {
         assert_eq!(idr, types[id] == "I");
         units.push(unit);
     }
-    assert_eq!(units.len(), COUNT);
+    assert_eq!(units.len(), count);
     assert_eq!(rest.len(), 0);
     units
 }
