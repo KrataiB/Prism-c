@@ -152,3 +152,10 @@ buses, per-session numbering, the shared 90 kHz timeline, 48 kHz stereo
 silence, metadata, each encoded access unit and the independent FFmpeg
 decode of the remaining program and preview. It uses acknowledgements
 between pictures and cannot establish sustained frame rate.
+
+The repair schedule test uses 3,704, 29,630 and 33,333 bytes, a 1,390-byte
+fragment and interleaved G8 parity. It compares all 56 authenticated
+datagrams against the ordinary sender after sorting. Removing each of
+the 52 possible five-packet runs in turn must leave all three original
+strips exactly recoverable. The schedule also covers G4, G16 and G32
+with unequal final groups, short payloads and error propagation.

@@ -14,6 +14,9 @@ use super::keys::MediaContext;
 use super::wire::{self, MAX_MTU_WIDTH, MAX_PACKET};
 use crate::util::xor_into;
 
+mod burst;
+pub use burst::BurstWindow;
+
 /// One encoded strip to transmit. `est_decode_us` is the prior-picture
 /// decode time used as the LPT key.
 #[derive(Clone, Copy)]
@@ -33,8 +36,9 @@ pub enum FecMode {
     /// Multi-group block/interleaved XOR parity (`MsgType::BURST_PARITY`).
     ///
     /// With `interleaved: true` and `num_groups = ceil(N / group_size)`, any
-    /// contiguous burst drop of up to `num_groups` datagrams hits each group
-    /// at most once and is recovered without retransmission.
+    /// contiguous drop of up to `num_groups` data fragments hits each group
+    /// at most once. A burst crossing into the parity packets can also lose
+    /// a needed repair. [`BurstWindow`] can spread data and repairs together.
     BurstXor {
         group_size: protocol::BurstGroupSize,
         interleaved: bool,
@@ -476,7 +480,7 @@ mod tests {
     use crate::media::keys::MediaContext;
     use prism_crypto::AeadAlg;
 
-    fn init_test_keys(sid: u32) -> MediaContext {
+    pub(super) fn init_test_keys(sid: u32) -> MediaContext {
         let mut master = [0u8; 32];
         let mut salt = [0u8; 32];
         for i in 0..32 {

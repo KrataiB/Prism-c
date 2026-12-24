@@ -141,6 +141,13 @@ A data fragment i belongs to group i modulo G when interleaved, or
 floor(i / group size) otherwise. One missing original in a group can
 be repaired with that group's parity and all other originals.
 
+BurstWindow can interleave independent groups from several strips.
+Each group sends its original fragments in order and then its repair.
+Arrival order across groups can vary. The receiver uses strip ID, fragment
+or group index and frame ID. The LAST_STRIP bit belongs to the final
+logical strip. Reordering does not change that bit, the number of repair
+packets or the membership of any group.
+
 Video formats
 -------------
 

@@ -1585,6 +1585,100 @@ mod tests {
     }
 
     #[test]
+    fn spread_window_recovers_every_five_packet_burst_with_unchanged_datagrams() {
+        use crate::media::sender::{self, BurstWindow, FecMode, Strip};
+        let profile = CodecProfile::JpegXs422 as u8;
+        let mut rx_cfg = cfg(profile, 3, 33_333);
+        rx_cfg.enable_burst_fec = true;
+        let tx_cfg = sender::Config {
+            session_id: SID,
+            profile,
+            strip_count: 3,
+            mtu_width: 1390,
+            flags: protocol::flags::AUTH | protocol::flags::ENCRYPTED,
+            use_lpt: false,
+        };
+        let payloads = [3704, 29_630, 33_333]
+            .map(|len| (0..len).map(|i| (i * 31 + len) as u8).collect::<Vec<_>>());
+        let strips: [_; 3] = std::array::from_fn(|id| Strip {
+            strip_id: id as u8,
+            data: &payloads[id],
+            is_idr: true,
+            est_decode_us: 0,
+        });
+        let mut ordinary = Vec::new();
+        let mut spread = Vec::new();
+        let size = protocol::BurstGroupSize::G8;
+        let mut normal_keys = test_keys(SID);
+        for strip in &strips {
+            sender::send_strip_with_fec(
+                &tx_cfg,
+                Some(&mut normal_keys),
+                1,
+                1500,
+                strip,
+                strip.strip_id == 2,
+                FecMode::BurstXor {
+                    group_size: size,
+                    interleaved: true,
+                },
+                &mut |p| {
+                    ordinary.push(p.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        BurstWindow::default()
+            .send(
+                &tx_cfg,
+                &mut test_keys(SID),
+                1,
+                1500,
+                &strips,
+                true,
+                size,
+                &mut |p| {
+                    spread.push(p.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        // 3 + 22 + 24 originals and 1 + 3 + 3 repair packets.
+        assert_eq!(spread.len(), 56);
+        assert!(ordinary != spread);
+        ordinary.sort_unstable();
+        let mut all = spread.clone();
+        all.sort_unstable();
+        assert!(ordinary == all);
+        let keys = test_keys(SID);
+        for missing in 0..=spread.len() - 5 {
+            let mut rx = Receiver::new(&rx_cfg).unwrap();
+            let mut completed = 0;
+            for (index, packet) in spread.iter().enumerate() {
+                if (missing..missing + 5).contains(&index) {
+                    continue;
+                }
+                let result = rx.ingest(
+                    packet,
+                    Some(&keys),
+                    index as u64,
+                    Some(&mut |strip| {
+                        assert_eq!((strip.frame_id, strip.pts_90khz), (1, 1500));
+                        assert!(strip.data == payloads[usize::from(strip.strip_id)]);
+                        completed += 1;
+                    }),
+                );
+                if result != Err(Status::P2Dup.into()) {
+                    result.unwrap();
+                }
+            }
+            assert_eq!(completed, 3, "burst starting at {missing}");
+            assert_eq!(rx.feedback(1).completed_mask, 0b111);
+        }
+    }
+
+    #[test]
     fn burst_parity_recovers_contiguous_burst_loss_and_out_of_order_parity() {
         use crate::media::sender::{self, FecMode, Strip};
         let mut tx_ks = test_keys(SID);
