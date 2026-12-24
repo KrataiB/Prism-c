@@ -117,6 +117,8 @@ jobs:
               windows::tests::transform_selection_releases_all_activation_references
           elif [[ "$RUNNER_OS" == Linux ]]; then
             "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/workspace.log" \
+              linux::layout::tests::padded_nv12_copies_visible_rows_and_bounds_the_mapping \
+              linux::layout::tests::frame_period_matches_the_requested_rational_rate \
               linux::tests::capture_matches_the_copied_input_timestamp_across_wrap \
               linux::tests::live_nv12_requires_limited_rec709_and_the_requested_codec_profile
           fi

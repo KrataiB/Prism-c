@@ -24,6 +24,10 @@ Before connecting
   Keep program and preview on the same timebase. Confirm monitor range,
   matrix and chroma layout against a reference image. Verify live Tally
   independently for the preview and program buses.
+* On Linux, select the intended V4L2 M2M nodes with PRISM_V4L2_ENCODER
+  and PRISM_V4L2_DECODER. Check visible dimensions, stride, supported
+  profiles, copied timestamps and the negotiated frame interval on those
+  nodes. Probe both before opening the viewer session.
 * Establish the path MTU. The default 1,390-byte fragment with an
   authenticated P2 header occupies 1,458 IPv4 bytes or 1,478 IPv6 bytes.
   Rebudget after adding a tunnel or changing the fragment width. Record

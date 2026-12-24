@@ -440,8 +440,8 @@ fn check_live_surfaces(mode: Mode) {
             (pixels.width(), pixels.height()),
             (surface.width(), surface.height())
         );
-        let decoded = prism_hw::preview_pixel_buffer(&pixels, pts, 128).unwrap();
-        for (plane, level) in [(&decoded.y, 77), (&decoded.u, 96), (&decoded.v, 148)] {
+        let preview = prism_hw::preview_pixel_buffer(&pixels, pts, 128).unwrap();
+        for (plane, level) in [(&preview.y, 77), (&preview.u, 96), (&preview.v, 148)] {
             assert!(plane[plane.len() / 2].abs_diff(level) <= 4);
         }
     }

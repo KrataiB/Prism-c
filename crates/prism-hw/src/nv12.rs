@@ -43,7 +43,7 @@ pub(super) fn from_i422(frame: &VideoFrame, output: &mut Vec<u8>) -> Result<(), 
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "windows", test))]
 pub(super) fn to_i422(data: &[u8], width: u16, height: u16, pts: u32) -> Option<VideoFrame> {
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return None;

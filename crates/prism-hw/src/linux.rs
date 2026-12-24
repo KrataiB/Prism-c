@@ -13,6 +13,7 @@
 //! The structs passed to `ioctl` must match the kernel's `videodev2.h` layout
 //! on 64-bit Linux. Mapped buffers must remain valid while queued.
 
+mod layout;
 use std::ffi::CString;
 
 use prism_sdk::VideoFrame;
@@ -383,6 +384,12 @@ fn mmap_buffer(fd: i32, offset: u32, length: u32) -> std::io::Result<(*mut u8, u
     if ptr == libc::MAP_FAILED {
         return Err(std::io::Error::last_os_error());
     }
+    if ptr.is_null() {
+        // SAFETY: mmap succeeded at address zero. Release that mapping
+        // immediately because Rust slices require a non-null pointer.
+        unsafe { libc::munmap(ptr, length as usize) };
+        return Err(std::io::Error::other("V4L2 returned a null mapping"));
+    }
     Ok((ptr.cast(), length as usize))
 }
 
@@ -453,6 +460,8 @@ fn discover(env: &str, want_capture_type: u32) -> Option<i32> {
 struct V4l2M2m {
     timeline: crate::timeline::Timeline,
     require_timestamp: bool,
+    encoding: bool,
+    nv12: Option<layout::Layout>,
     fd: i32,
     output_type: u32,
     capture_type: u32,
@@ -482,18 +491,20 @@ impl V4l2M2m {
         width: u32,
         height: u32,
         coded_fmt: u32,
-        encoder_bitrate: Option<(u32, Option<u32>)>,
+        encoder: Option<(VtEncoderConfig, bool)>,
     ) -> Result<Self, VtError> {
         let output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
         let capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        let (coded_type, raw_type) = if encoder_bitrate.is_some() {
+        let (coded_type, raw_type) = if encoder.is_some() {
             (capture_type, output_type)
         } else {
             (output_type, capture_type)
         };
         let mut me = Self {
             timeline: crate::timeline::Timeline::default(),
-            require_timestamp: encoder_bitrate.is_some_and(|(_, interval)| interval.is_some()),
+            require_timestamp: encoder.is_some_and(|(_, live)| live),
+            encoding: encoder.is_some(),
+            nv12: None,
             fd,
             output_type,
             capture_type,
@@ -505,8 +516,11 @@ impl V4l2M2m {
         };
         me.set_fmt(coded_type, coded_fmt, width, height)?;
         me.set_fmt(raw_type, V4L2_PIX_FMT_NV12, width, height)?;
-        if let Some((bps, interval)) = encoder_bitrate {
-            if let Some(interval) = interval {
+        if let Some((cfg, live)) = encoder {
+            let bps = cfg.bitrate_bps;
+            if live {
+                layout::set_rate(fd, cfg.fps_num, cfg.fps_den)?;
+                let interval = cfg.keyframe_interval;
                 let (control, profile) = live_profile(coded_fmt)?;
                 set_control(fd, control, profile)?;
                 // V4L2 MPEG video controls for B-frames, GOP size and CBR.
@@ -580,14 +594,18 @@ impl V4l2M2m {
                 "V4L2 device substituted its configured format",
             ));
         }
-        if pixelformat == V4L2_PIX_FMT_NV12
-            && (pix.width != width
-                || pix.height != height
-                || pix.plane_fmt[0].bytesperline != width)
-        {
-            return Err(VtError::Unsupported(
-                "V4L2 NV12 geometry is not tightly packed",
-            ));
+        if pixelformat == V4L2_PIX_FMT_NV12 {
+            if pix.width != width || pix.height != height {
+                return Err(VtError::Unsupported(
+                    "V4L2 changed the visible NV12 dimensions",
+                ));
+            }
+            self.nv12 = Some(layout::Layout::new(
+                width,
+                height,
+                pix.plane_fmt[0].bytesperline,
+                pix.plane_fmt[0].sizeimage,
+            )?);
         }
         Ok(())
     }
@@ -642,6 +660,20 @@ impl V4l2M2m {
                 // SAFETY: for single-plane MMAP buffers the kernel populates `m.offset`.
                 (buf.length, unsafe { buf.m.offset })
             };
+            let raw_queue = if self.encoding {
+                self.output_type
+            } else {
+                self.capture_type
+            };
+            if type_ == raw_queue
+                && self
+                    .nv12
+                    .is_none_or(|layout| layout.bytes > length as usize)
+            {
+                return Err(VtError::Unsupported(
+                    "V4L2 mapping is shorter than the NV12 layout",
+                ));
+            }
             let (ptr, len) = mmap_buffer(self.fd, offset, length)
                 .map_err(|e| VtError::Codec(format!("mmap: {e}")))?;
             if type_ == self.output_type {
@@ -737,7 +769,15 @@ impl V4l2M2m {
     }
 
     #[allow(unsafe_code)]
-    fn process(&mut self, input: &[u8], pts: u32) -> Result<Vec<u8>, VtError> {
+    fn process<T>(
+        &mut self,
+        input: &[u8],
+        pts: u32,
+        consume: impl FnOnce(&[u8], layout::Layout) -> Result<T, VtError>,
+    ) -> Result<T, VtError> {
+        let layout = self
+            .nv12
+            .ok_or(VtError::Unsupported("missing V4L2 NV12 layout"))?;
         let ticks = self.timeline.preview(pts)?;
         let submitted = V4l2Timeval::from_ticks(ticks);
         let out_index = self.next_out_index()?;
@@ -745,15 +785,29 @@ impl V4l2M2m {
             .out_bufs
             .get(out_index as usize)
             .ok_or_else(|| VtError::Codec("V4L2 returned an invalid output index".to_owned()))?;
-        if input.len() > capacity {
+        let used = if self.encoding {
+            layout.bytes
+        } else {
+            input.len()
+        };
+        if used > capacity {
             self.free_out.push(out_index);
             return Err(VtError::InvalidConfig(
                 "input does not fit the V4L2 mapping",
             ));
         }
-        // SAFETY: the free output mapping is writable for capacity bytes.
-        unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), dst, input.len()) };
-        if let Err(error) = self.queue(self.output_type, out_index, input.len() as u32, submitted) {
+        // SAFETY: this non-queued MMAP buffer belongs exclusively to the
+        // application until QBUF. Its mapped length bounds the writable slice.
+        let output = unsafe { std::slice::from_raw_parts_mut(dst, used) };
+        if self.encoding {
+            if let Err(error) = layout.upload(input, output) {
+                self.free_out.push(out_index);
+                return Err(error);
+            }
+        } else {
+            output.copy_from_slice(input);
+        }
+        if let Err(error) = self.queue(self.output_type, out_index, used as u32, submitted) {
             self.free_out.push(out_index);
             return Err(error);
         }
@@ -780,10 +834,13 @@ impl V4l2M2m {
                 "V4L2 returned invalid capture data".to_owned(),
             ));
         }
-        // SAFETY: the dequeued capture mapping contains the validated range.
-        let result = unsafe { std::slice::from_raw_parts(src.add(start), end - start).to_vec() };
+        // SAFETY: DQBUF transferred this mapping to us and the range
+        // is inside its initialized bytes. The consumer returns owned data
+        // before QBUF can transfer the storage back to the driver.
+        let capture = unsafe { std::slice::from_raw_parts(src.add(start), end - start) };
+        let result = consume(capture, layout);
         self.queue(self.capture_type, cap_index, 0, V4l2Timeval::default())?;
-        Ok(result)
+        result
     }
 }
 
@@ -802,12 +859,12 @@ impl VtEncoder {
     /// [`VtError::InvalidConfig`] for invalid geometry or frame rate,
     /// [`VtError::Unsupported`] when no capable device exists.
     pub fn new(cfg: VtEncoderConfig) -> Result<Self, VtError> {
-        Self::create(cfg, None)
+        Self::create(cfg, false)
     }
     pub(crate) fn new_live(cfg: VtEncoderConfig) -> Result<Self, VtError> {
-        Self::create(cfg, Some(cfg.keyframe_interval))
+        Self::create(cfg, true)
     }
-    fn create(cfg: VtEncoderConfig, interval: Option<u32>) -> Result<Self, VtError> {
+    fn create(cfg: VtEncoderConfig, live: bool) -> Result<Self, VtError> {
         crate::validate_encoder_config(&cfg)?;
         let coded = match cfg.profile {
             VtProfile::H264High => V4L2_PIX_FMT_H264,
@@ -823,13 +880,7 @@ impl VtEncoder {
         };
         let fd = discover("PRISM_V4L2_ENCODER", V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
             .ok_or(VtError::Unsupported("no V4L2 M2M codec device found"))?;
-        let engine = V4l2M2m::open(
-            fd,
-            cfg.width,
-            cfg.height,
-            coded,
-            Some((cfg.bitrate_bps, interval)),
-        )?;
+        let engine = V4l2M2m::open(fd, cfg.width, cfg.height, coded, Some((cfg, live)))?;
         Ok(Self {
             engine,
             nv12: Vec::new(),
@@ -905,7 +956,7 @@ impl VtEncoder {
         if force_keyframe {
             set_control(engine.fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)?;
         }
-        let data = engine.process(bytes, pts_90khz)?;
+        let data = engine.process(bytes, pts_90khz, |capture, _| Ok(capture.to_vec()))?;
         let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let is_idr = crate::annexb::contains_refresh(&data, profile.is_hevc());
         Ok(EncodedUnit {
@@ -997,14 +1048,9 @@ impl VtDecoder {
             return Ok(None);
         };
         engine.require_timestamp = self.require_timestamp;
-        let raw = engine.process(annexb, pts_90khz)?;
-        let (w, h) = (
-            u16::try_from(engine.width)
-                .map_err(|_| VtError::InvalidConfig("decoder width overflow"))?,
-            u16::try_from(engine.height)
-                .map_err(|_| VtError::InvalidConfig("decoder height overflow"))?,
-        );
-        Ok(crate::nv12::to_i422(&raw, w, h, pts_90khz))
+        engine.process(annexb, pts_90khz, |capture, layout| {
+            layout.decode(capture, pts_90khz).map(Some)
+        })
     }
 }
 

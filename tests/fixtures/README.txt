@@ -94,7 +94,11 @@ BT.709 fields. Each subsequent IDR starts a fresh FFmpeg decode of its
 GOP. Every resulting NV12 byte must match uninterrupted playback. The
 same checks apply to the 640x360 preview. Platform tests inspect requested
 media attributes on Windows and V4L2 control IDs and color substitutions
-on Linux. A Windows event queue supplies two input requests, a marker and
+on Linux. The V4L2 layout test puts two bytes of padding after each
+four-byte row of a 4x2 NV12 picture. Guard values verify the mapping
+boundary and a short row fails before any write. Rational periods cover
+60/1, 30/1 and 60000/1001 including equivalent unreduced fractions.
+A Windows event queue supplies two input requests, a marker and
 one output notification. The test checks that an early input request is
 retained exactly once and errors and a timeout terminate the wait.
 Hardware comparison uses the same source
