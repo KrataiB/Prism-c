@@ -118,7 +118,7 @@ impl Trial {
                     // Downsample 4:2:2 chroma vertically to limited-range NV12.
                     let width = usize::from(mode.format().width);
                     for (row, line) in uv.chunks_exact_mut(width).enumerate() {
-                        for (col, pair) in line.chunks_exact_mut(2).enumerate() {
+                        for (col, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                             let pos = (row * 2 * 960 + col) * step;
                             pair[0] = frame.u[pos].clamp(16, 240);
                             pair[1] = frame.v[pos].clamp(16, 240);
