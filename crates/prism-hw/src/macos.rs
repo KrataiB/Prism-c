@@ -20,7 +20,7 @@ use videotoolbox::compression::{
 use videotoolbox::decompression::DecompressionSession;
 use videotoolbox::session::Codec;
 
-use crate::annexb::{annexb_to_length_prefixed, length_prefixed_to_annexb};
+use crate::annexb::{annexb_to_length_prefixed, try_to_annexb};
 use crate::{EncodedUnit, VtEncoderConfig, VtError, VtProfile};
 
 const FOURCC_X422: u32 = u32::from_be_bytes(*b"x422"); // 10-bit 4:2:2 bi-planar video range
@@ -457,6 +457,7 @@ pub struct VtEncoder {
     surface: IOSurface,
     cfg: VtEncoderConfig,
     color_matrix: Option<ColorMatrix>,
+    nal_width: std::cell::Cell<usize>,
 }
 
 impl VtEncoder {
@@ -465,6 +466,14 @@ impl VtEncoder {
     /// # Errors
     /// Returns [`VtError`] on invalid dimensions/fps or if the hardware profile is unavailable.
     pub fn new(cfg: VtEncoderConfig) -> Result<Self, VtError> {
+        Self::create(cfg, false)
+    }
+
+    pub(crate) fn new_live(cfg: VtEncoderConfig) -> Result<Self, VtError> {
+        Self::create(cfg, true)
+    }
+
+    fn create(cfg: VtEncoderConfig, constant: bool) -> Result<Self, VtError> {
         crate::validate_encoder_config(&cfg)?;
         let width_i32 =
             i32::try_from(cfg.width).map_err(|_| VtError::InvalidConfig("width exceeds i32"))?;
@@ -497,7 +506,7 @@ impl VtEncoder {
             if !matches!(cfg.profile, VtProfile::HevcMain42210) {
                 builder = builder.with_low_latency_rate_control(true);
             }
-            if cfg.bitrate_bps > 0 {
+            if cfg.bitrate_bps > 0 && !constant {
                 let br = i32::try_from(cfg.bitrate_bps)
                     .map_err(|_| VtError::InvalidConfig("bitrate_bps exceeds i32"))?;
                 builder = builder.with_average_bit_rate(br);
@@ -515,12 +524,17 @@ impl VtEncoder {
             cfg.profile,
             ColorRange::Limited,
         )?;
-        Ok(Self {
+        let mut encoder = Self {
             session,
             surface,
             cfg,
             color_matrix: None,
-        })
+            nal_width: std::cell::Cell::new(4),
+        };
+        if constant {
+            encoder.set_rate(cfg.bitrate_bps, true)?;
+        }
+        Ok(encoder)
     }
 
     /// Changes the encoder's target average bitrate between pictures.
@@ -529,6 +543,10 @@ impl VtEncoder {
     /// Reports invalid rates, unsupported profiles, or a driver rejection.
     #[allow(unsafe_code)]
     pub fn set_bitrate_bps(&mut self, bps: u32) -> Result<(), VtError> {
+        self.set_rate(bps, false)
+    }
+    #[allow(unsafe_code)]
+    fn set_rate(&mut self, bps: u32, constant: bool) -> Result<(), VtError> {
         use videotoolbox::ffi;
         if matches!(self.cfg.profile, VtProfile::ProRes422) {
             return Err(VtError::Unsupported(
@@ -542,7 +560,7 @@ impl VtEncoder {
                 .ok_or(VtError::InvalidConfig(
                     "average bitrate must fit a positive i32",
                 ))?;
-        if self.cfg.bitrate_bps == bps {
+        if !constant && self.cfg.bitrate_bps == bps {
             return Ok(());
         }
         // SAFETY: the SDK exposes this property only through the raw setter.
@@ -558,9 +576,14 @@ impl VtEncoder {
                     "failed allocating average bitrate property".to_owned(),
                 ));
             }
-            let result = self
-                .session
-                .set_property(ffi::kVTCompressionPropertyKey_AverageBitRate, number.cast());
+            let result = self.session.set_property(
+                if constant {
+                    ffi::kVTCompressionPropertyKey_ConstantBitRate
+                } else {
+                    ffi::kVTCompressionPropertyKey_AverageBitRate
+                },
+                number.cast(),
+            );
             ffi::CFRelease(number.cast());
             result.map_err(|e| VtError::Codec(e.to_string()))?;
         }
@@ -751,12 +774,15 @@ impl VtEncoder {
                 .map_err(|code| VtError::Codec(format!("video_parameter_sets failed: {code}")))?;
             (
                 vps.parameter_sets,
-                usize::try_from(vps.nal_unit_header_length).unwrap_or(4),
+                usize::try_from(vps.nal_unit_header_length)
+                    .map_err(|_| VtError::InvalidConfig("invalid NAL width"))?,
             )
         } else {
-            (Vec::new(), 4)
+            (Vec::new(), self.nal_width.get())
         };
-        let data = length_prefixed_to_annexb(&param_sets, &encoded.data, nal_len_size);
+        let data = try_to_annexb(&param_sets, &encoded.data, nal_len_size)?;
+        self.nal_width.set(nal_len_size);
+        let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(EncodedUnit {
             data,
             pts_90khz,

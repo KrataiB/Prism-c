@@ -117,10 +117,10 @@ impl KeyIdentity {
             .to_owned()
     }
 
-    /// Consumes the identity and yields the inner [`KeyPair`].
+    /// Copies the identity into a session-owned, zeroizing [`KeyPair`].
     #[must_use]
-    pub(crate) fn into_keypair(self) -> KeyPair {
-        self.keypair
+    pub(crate) fn session_keypair(&self) -> KeyPair {
+        self.keypair.clone()
     }
 }
 

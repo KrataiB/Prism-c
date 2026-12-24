@@ -403,6 +403,30 @@ impl Receiver {
         })
     }
 
+    /// Switch the receive window after authenticated session confirmation
+    /// with unchanged media parameters. Supply the matching new media
+    /// context on subsequent ingest calls. Keep allocations and counters.
+    pub fn confirm_rekey(&mut self, session_id: u32) {
+        if self.cfg.session_id == session_id {
+            return;
+        }
+        for i in 0..RING_FRAMES {
+            self.expire_slot_strips(i);
+            self.slots[i].reset();
+        }
+        self.cfg.session_id = session_id;
+        self.track.fill(StripTrack::default());
+        self.has_highest = false;
+        self.highest_frame = 0;
+        self.has_watermark = false;
+        self.expired_watermark = 0;
+        self.loss_ewma_permille = 0;
+        self.last_jitter_sample = None;
+        self.jitter_ns = 0;
+        self.rx_jitter_us = 0;
+        self.burst_interleaved_seen = false;
+    }
+
     #[must_use]
     pub const fn cfg(&self) -> &Config {
         &self.cfg
@@ -1030,6 +1054,39 @@ mod tests {
         let mut dg = [0u8; 256];
         let len = wire::seal_packet(&hdr, Some(ks), 0, data, &mut dg).unwrap();
         dg[..len].to_vec()
+    }
+
+    #[test]
+    fn confirmed_rekey_reuses_storage_and_forgets_the_old_window() {
+        let profile = CodecProfile::Lossless as u8;
+        let mut rx = Receiver::new(&cfg(profile, 1, 32)).unwrap();
+        let mut old = test_keys(SID);
+        let flags = protocol::flags::AUTH | protocol::flags::ENCRYPTED;
+        let packet = seal_data(&mut old, profile, 4, 0, flags, b"old");
+        let IngestOutcome::Accepted {
+            strip: Some(strip), ..
+        } = rx.ingest_owned(&packet, Some(&old), NS_PER_S).unwrap()
+        else {
+            panic!("expected strip")
+        };
+        let ptr = strip.data().as_ptr();
+        rx.recycle_strip(strip);
+        rx.expire(5);
+        rx.confirm_rekey(SID + 1);
+        assert!(rx.ingest_owned(&packet, Some(&old), NS_PER_S + 1).is_err());
+        let mut current = test_keys(SID + 1);
+        let packet = seal_data(&mut current, profile, 0, 0, flags, b"new");
+        let IngestOutcome::Accepted {
+            strip: Some(strip), ..
+        } = rx
+            .ingest_owned(&packet, Some(&current), NS_PER_S + 2)
+            .unwrap()
+        else {
+            panic!("expected new strip")
+        };
+        assert_eq!(ptr, strip.data().as_ptr());
+        assert_eq!(strip.data(), b"new");
+        assert_eq!(rx.stats().total_completed, 2);
     }
 
     #[test]

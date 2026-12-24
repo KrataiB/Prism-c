@@ -241,6 +241,21 @@ pub fn on_control(
     now_ns: u64,
     out_reply: Option<&mut [u8]>,
 ) -> Result<usize, Error> {
+    on_control_event(s, pkt, now_ns, out_reply, |_, _, _| {})
+}
+
+/// Process a control once, lending authenticated live control bodies to the callback.
+/// The callback receives the type, sequence and body for this call only.
+///
+/// # Errors
+/// Same errors as [on_control].
+pub fn on_control_event(
+    s: &mut Session,
+    pkt: &[u8],
+    now_ns: u64,
+    out_reply: Option<&mut [u8]>,
+    event: impl FnOnce(protocol::CtrlType, u32, &[u8]),
+) -> Result<usize, Error> {
     if s.closed || !s.has_media_keys {
         return Err(Status::State.into());
     }
@@ -252,7 +267,7 @@ pub fn on_control(
     // Allow full MTU-sized control bodies (e.g. padded MTU_PROBE per spec 8.9).
     let mut body = [0u8; protocol::P2_MAX_MTU_WIDTH as usize];
 
-    let (used_pending, ctype, body_len, first_byte) = if s.has_pending_keys
+    let (used_pending, ctype, seq, body_len, first_byte) = if s.has_pending_keys
         && let Ok(ctrl) = media::decode_control(
             pkt,
             Some(&s.pending_keys),
@@ -264,6 +279,7 @@ pub fn on_control(
         (
             true,
             ctrl.control_type,
+            ctrl.control_seq,
             ctrl.body.len(),
             ctrl.body.first().copied().unwrap_or(0),
         )
@@ -279,6 +295,7 @@ pub fn on_control(
         (
             false,
             ctrl.control_type,
+            ctrl.control_seq,
             ctrl.body.len(),
             ctrl.body.first().copied().unwrap_or(0),
         )
@@ -302,12 +319,13 @@ pub fn on_control(
     let dir = tx_dir(s);
 
     match protocol::CtrlType::from_u8(ctype) {
-        Some(
-            protocol::CtrlType::Keepalive
-            | protocol::CtrlType::Metadata
-            | protocol::CtrlType::Tally,
-        )
-        | None => Ok(0),
+        Some(t @ (protocol::CtrlType::Metadata | protocol::CtrlType::Tally)) => {
+            if s.agreed.capabilities & protocol::capability::LIVE_V1 != 0 {
+                event(t, seq, &body[..body_len]);
+            }
+            Ok(0)
+        }
+        Some(protocol::CtrlType::Keepalive) | None => Ok(0),
         Some(protocol::CtrlType::MtuProbe) => {
             if let Some(buf) = out_reply {
                 // Body: `u16 width | u16 probe_id | padding`. Legacy probes

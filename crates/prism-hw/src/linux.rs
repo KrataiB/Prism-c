@@ -438,7 +438,7 @@ impl V4l2M2m {
         width: u32,
         height: u32,
         coded_fmt: u32,
-        encoder_bitrate: Option<u32>,
+        encoder_bitrate: Option<(u32, Option<u32>)>,
     ) -> Result<Self, VtError> {
         let output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
         let capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -459,11 +459,19 @@ impl V4l2M2m {
         };
         me.set_fmt(coded_type, coded_fmt, width, height)?;
         me.set_fmt(raw_type, V4L2_PIX_FMT_NV12, width, height)?;
-        if let Some(bps) = encoder_bitrate {
+        if let Some((bps, interval)) = encoder_bitrate {
+            if let Some(interval) = interval {
+                // V4L2 MPEG video controls for B-frames, GOP size and CBR.
+                set_control(fd, V4L2_CID_CODEC_BASE + 202, 0)?;
+                set_control(fd, V4L2_CID_CODEC_BASE + 203, interval as i32)?;
+                set_control(fd, V4L2_CID_CODEC_BASE + 206, 1)?;
+                set_control(fd, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1)?;
+            } else {
+                let _ = set_control(fd, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1);
+            }
             if bps > 0 {
                 set_control(fd, V4L2_CID_MPEG_VIDEO_BITRATE, bitrate_control_value(bps)?)?;
             }
-            let _ = set_control(fd, V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, 1);
         }
         let out_count = me.request_buffers(output_type, 4)?;
         let cap_count = me.request_buffers(capture_type, 4)?;
@@ -708,6 +716,12 @@ impl VtEncoder {
     /// [`VtError::InvalidConfig`] for invalid geometry or frame rate,
     /// [`VtError::Unsupported`] when no capable device exists.
     pub fn new(cfg: VtEncoderConfig) -> Result<Self, VtError> {
+        Self::create(cfg, None)
+    }
+    pub(crate) fn new_live(cfg: VtEncoderConfig) -> Result<Self, VtError> {
+        Self::create(cfg, Some(cfg.keyframe_interval))
+    }
+    fn create(cfg: VtEncoderConfig, interval: Option<u32>) -> Result<Self, VtError> {
         crate::validate_encoder_config(&cfg)?;
         let coded = match cfg.profile {
             VtProfile::H264High => V4L2_PIX_FMT_H264,
@@ -723,7 +737,13 @@ impl VtEncoder {
         };
         let fd = discover("PRISM_V4L2_ENCODER", V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
             .ok_or(VtError::Unsupported("no V4L2 M2M codec device found"))?;
-        let engine = V4l2M2m::open(fd, cfg.width, cfg.height, coded, Some(cfg.bitrate_bps))?;
+        let engine = V4l2M2m::open(
+            fd,
+            cfg.width,
+            cfg.height,
+            coded,
+            Some((cfg.bitrate_bps, interval)),
+        )?;
         Ok(Self {
             engine,
             nv12: Vec::new(),
@@ -765,15 +785,46 @@ impl VtEncoder {
         }
         let t0 = std::time::Instant::now();
         crate::nv12::from_i422(frame, &mut self.nv12)?;
+        Self::encode_nv12(
+            &mut self.engine,
+            self.profile,
+            &self.nv12,
+            frame.pts_90khz,
+            force_keyframe,
+            t0,
+        )
+    }
+    pub(crate) fn encode_buffer(
+        &mut self,
+        frame: &prism_sdk::FrameBuffer,
+        force: bool,
+    ) -> Result<EncodedUnit, VtError> {
+        Self::encode_nv12(
+            &mut self.engine,
+            self.profile,
+            frame.as_bytes(),
+            frame.pts_90khz(),
+            force,
+            std::time::Instant::now(),
+        )
+    }
+    fn encode_nv12(
+        engine: &mut V4l2M2m,
+        profile: VtProfile,
+        bytes: &[u8],
+        pts_90khz: u32,
+        force_keyframe: bool,
+        t0: std::time::Instant,
+    ) -> Result<EncodedUnit, VtError> {
         if force_keyframe {
-            set_control(self.engine.fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)?;
+            set_control(engine.fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)?;
         }
-        let data = self.engine.process(&self.nv12)?;
+        let data = engine.process(bytes)?;
         let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let is_idr = crate::annexb::contains_refresh(&data, self.profile.is_hevc());
+        let is_idr = crate::annexb::contains_refresh(&data, profile.is_hevc());
         Ok(EncodedUnit {
             data,
-            pts_90khz: frame.pts_90khz,
+            pts_90khz,
             is_idr,
             encode_ns,
         })

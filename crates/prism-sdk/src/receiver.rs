@@ -1,13 +1,16 @@
 //! High-level Prism media receiver with P3 handshake, burst FEC recovery, and feedback.
 
+#[cfg(feature = "jpegxs")]
+use crate::workers::Workers;
+#[cfg(feature = "jpegxs")]
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use prism::codec::{geometry, lossless};
-use prism::media::receiver as media_rx;
 use prism::media::sender::{FecMode, max_strip_bytes};
 use prism::media::wire as media_wire;
+use prism::media::{audio, receiver as media_rx};
 use prism::protocol::{self, CodecProfile, MsgType, PixelFormat};
 use prism::types::{Status, frame_diff};
 use prism::{admission, control, session};
@@ -34,6 +37,14 @@ pub struct ReceivedAccessUnit {
     pub received_at: Instant,
 }
 
+/// Encoded audio synchronized to the same 90 kHz timeline as video.
+#[derive(Debug)]
+pub struct AudioFrame {
+    pub pts_90khz: u32,
+    pub codec: protocol::AudioCodec,
+    pub data: Vec<u8>,
+}
+
 struct RawStrip {
     strip: media_rx::OwnedStrip,
     received_at: Instant,
@@ -56,7 +67,12 @@ pub enum FramePolicy {
 /// within it is still assembled, but one that stalls expires.
 const MAX_DISPLAY_BUDGET: Duration = Duration::from_secs(2);
 
+#[cfg(feature = "jpegxs")]
+type Decoding = mpsc::Receiver<(RawStrip, Result<DecodedStrip>)>;
+
 struct PendingRawFrame {
+    #[cfg(feature = "jpegxs")]
+    decoding: Vec<Decoding>,
     frame_id: u32,
     pts_90khz: u32,
     strips: Vec<RawStrip>,
@@ -65,11 +81,15 @@ struct PendingRawFrame {
     first_strip_at: Option<Instant>,
     /// Display budget that applied when the frame was first seen.
     budget: Duration,
+    fixed: bool,
 }
 
 impl PendingRawFrame {
     fn strip_count(&self) -> usize {
-        self.decoded.as_ref().map_or(self.strips.len(), |decoded| {
+        let pending = self.strips.len();
+        #[cfg(feature = "jpegxs")]
+        let pending = pending + self.decoding.len();
+        self.decoded.as_ref().map_or(pending, |decoded| {
             decoded.completed_mask.count_ones() as usize
         })
     }
@@ -86,7 +106,61 @@ struct DecodedPicture {
 #[derive(Clone)]
 enum Picture {
     Planar(VideoFrame),
-    Nv12(FrameBuffer),
+    Packed(FrameBuffer),
+}
+
+/// Receiver counters since accept, including across in-session rekeys.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveStats {
+    pub expired_frames: u64,
+    pub evicted_frames: u64,
+    pub pool_hits: u64,
+    pub rekeys: u64,
+    pub audio_drops: u64,
+}
+
+impl Picture {
+    fn i422_mut(
+        &mut self,
+        geometry: protocol::GeometryId,
+        id: u8,
+    ) -> Result<(geometry::StripGeom, lossless::StripMut<'_>)> {
+        match self {
+            Self::Planar(f) => f.strip_view_mut(geometry, id),
+            Self::Packed(f) => {
+                let g = geometry::strip_geom(geometry, id)?;
+                let width = f.format().width;
+                let w = usize::from(width);
+                let (y, c) = f.planes_mut();
+                let (u, v) = c.split_at_mut(c.len() / 2);
+                let start = usize::from(g.row_start) * w;
+                let end = usize::from(g.row_end) * w;
+                Ok((
+                    g,
+                    lossless::StripMut {
+                        width,
+                        height: g.height,
+                        y: &mut y[start..end],
+                        u: &mut u[start / 2..end / 2],
+                        v: &mut v[start / 2..end / 2],
+                        y_stride: w,
+                        u_stride: w / 2,
+                        v_stride: w / 2,
+                    },
+                ))
+            }
+        }
+    }
+    fn i422_planes(&self) -> (&[u8], &[u8], &[u8]) {
+        match self {
+            Self::Planar(f) => (&f.y, &f.u, &f.v),
+            Self::Packed(f) => {
+                let (y, c) = f.planes();
+                let (u, v) = c.split_at(c.len() / 2);
+                (y, u, v)
+            }
+        }
+    }
 }
 
 /// Single-thread owned Prism video receiver over UDP.
@@ -94,9 +168,15 @@ pub struct Receiver {
     sock: udp::Socket,
     peer_addr: udp::Address,
     session: session::Session,
+    admission: Option<crate::live::Admission>,
+    live_control: crate::live::Control,
+    negotiated: prism::negotiation::Params,
     media_rx: media_rx::Receiver,
+    audio_rx: Option<audio::AudioReceiver>,
+    sounds: std::collections::VecDeque<(AudioFrame, Instant)>,
     codec: Arc<dyn VideoCodec>,
-    parallel_strips: bool,
+    #[cfg(feature = "jpegxs")]
+    workers: Option<Workers>,
     format: VideoFormat,
     mtu_width: u16,
     rx_batch: udp::ReceiveBatch,
@@ -108,6 +188,10 @@ pub struct Receiver {
     watermark: Option<u32>,
     highest_frame: Option<u32>,
     display_budget: Duration,
+    fixed_deadline: bool,
+    packed_output: bool,
+    spare: Option<FrameBuffer>,
+    live: LiveStats,
     frame_policy: FramePolicy,
     previous_frame: Option<Picture>,
     codec_scratch: lossless::Scratch,
@@ -121,6 +205,7 @@ pub struct BoundReceiver {
     sock: udp::Socket,
     cfg: StreamConfig,
     codec: Box<dyn VideoCodec>,
+    audio: bool,
 }
 
 impl BoundReceiver {
@@ -154,16 +239,36 @@ impl BoundReceiver {
     }
 
     fn accept_inner(self, cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<Receiver> {
+        Receiver::from_connection(self.establish(cancelled, protocol::Role::Sink)?)
+    }
+
+    pub(crate) fn establish(
+        self,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        role: protocol::Role,
+    ) -> Result<crate::live::Connection> {
         crate::error::check_handshake_cancelled(cancelled)?;
-        let Self { sock, cfg, codec } = self;
-        let local_params = cfg.negotiation_params(codec.as_ref(), protocol::Role::Sink);
+        let Self {
+            sock,
+            cfg,
+            codec,
+            audio,
+        } = self;
+        let mut local_params = cfg.negotiation_params(codec.as_ref(), role);
+        if role == protocol::Role::Source {
+            local_params.capabilities |= protocol::capability::LIVE_V1;
+        }
+        if audio {
+            local_params.flags |= protocol::neg_flag::AUDIO;
+            local_params.capabilities |= protocol::capability::AUDIO;
+        }
         let psk = cfg.psk.as_deref().copied();
 
         let mut rng = OsRandom;
         let mut resp_s = session::Session::new(&session::Config {
             is_initiator: false,
             suite: cfg.suite,
-            local_static: cfg.local_identity.into_keypair(),
+            local_static: cfg.local_identity.session_keypair(),
             peer_static: cfg.peer_public_key,
             psk,
             local_params,
@@ -250,9 +355,47 @@ impl BoundReceiver {
 
         let peer_addr = peer_addr.ok_or(SdkError::Handshake("missing peer address"))?;
         let handshake_duration = hs_t0.elapsed();
+
+        Ok(crate::live::Connection {
+            cfg,
+            codec,
+            sock,
+            peer_addr,
+            session: resp_s,
+            admission: Some(adm),
+            audio,
+            handshake_duration,
+            buf,
+            reply,
+        })
+    }
+}
+
+impl Receiver {
+    pub(crate) fn from_connection(connection: crate::live::Connection) -> Result<Self> {
+        let crate::live::Connection {
+            cfg,
+            codec,
+            sock,
+            peer_addr,
+            session: mut resp_s,
+            admission: adm,
+            audio,
+            handshake_duration,
+            buf,
+            reply,
+        } = connection;
         let sid = resp_s.media()?.session_id();
-        let agreed_mtu = resp_s.agreed().map_or(cfg.mtu_width, |p| p.mtu_width);
-        let agreed_caps = resp_s.agreed().map_or(0, |p| p.capabilities);
+        let negotiated = resp_s.agreed()?;
+        if adm.is_none()
+            && (negotiated.capabilities & protocol::capability::LIVE_V1 == 0
+                || negotiated.role != protocol::Role::Source)
+        {
+            return Err(SdkError::Handshake("subscription not negotiated"));
+        }
+        let agreed_mtu = negotiated.mtu_width;
+        let agreed_caps = negotiated.capabilities;
+        let agreed_audio = negotiated.flags & protocol::neg_flag::AUDIO != 0;
         let enable_burst_fec = matches!(
             effective_fec(cfg.fec, agreed_caps),
             FecMode::BurstXor { .. }
@@ -283,10 +426,20 @@ impl BoundReceiver {
         Ok(Receiver {
             sock,
             peer_addr,
+            negotiated,
             session: resp_s,
+            admission: adm,
+            live_control: crate::live::Control::default(),
             media_rx: p2rx,
+            audio_rx: if audio && agreed_caps & protocol::capability::AUDIO != 0 && agreed_audio {
+                Some(audio::AudioReceiver::new(sid, true, 65_536)?)
+            } else {
+                None
+            },
+            sounds: std::collections::VecDeque::new(),
             codec: Arc::from(codec),
-            parallel_strips: cfg.codec.parallel_strips(),
+            #[cfg(feature = "jpegxs")]
+            workers: cfg.codec.parallel_strips().then(Workers::new).transpose()?,
             format,
             mtu_width: agreed_mtu,
             rx_batch: udp::ReceiveBatch::new(buf.len())?,
@@ -298,6 +451,10 @@ impl BoundReceiver {
             watermark: None,
             highest_frame: None,
             display_budget: Duration::from_millis(100),
+            fixed_deadline: false,
+            packed_output: false,
+            spare: None,
+            live: LiveStats::default(),
             frame_policy: FramePolicy::default(),
             previous_frame: None,
             codec_scratch: lossless::Scratch::default(),
@@ -312,6 +469,33 @@ impl BoundReceiver {
 }
 
 impl Receiver {
+    pub(crate) fn tally(&mut self, tally: crate::Tally) -> Result<()> {
+        if self.closed {
+            return Err(SdkError::Closed);
+        }
+        let n = control::emit_control(
+            &mut self.session,
+            protocol::CtrlType::Tally as u8,
+            &[tally.bits()],
+            clock::monotonic_ns(),
+            &mut self.reply_buf,
+        )?;
+        self.sock.send(self.peer_addr, &self.reply_buf[..n])?;
+        Ok(())
+    }
+
+    pub(crate) fn metadata(&mut self) -> Option<Vec<u8>> {
+        self.live_control.metadata.take()
+    }
+
+    pub(crate) fn initiate_rekey(&mut self) -> Result<()> {
+        let n =
+            self.session
+                .start_rekey(&mut OsRandom, clock::monotonic_ns(), &mut self.reply_buf)?;
+        self.sock.send(self.peer_addr, &self.reply_buf[..n])?;
+        Ok(())
+    }
+
     /// Binds a UDP socket without blocking for the handshake so callers can
     /// read [`BoundReceiver::local_port`] before starting the peer.
     ///
@@ -333,6 +517,47 @@ impl Receiver {
         Self::bind_inner(cfg, Some(pixel_format))
     }
 
+    /// Offers audio reception on the video socket.
+    ///
+    /// # Errors
+    /// Same failures as [`Self::bind`].
+    pub fn bind_with_audio(cfg: StreamConfig) -> Result<BoundReceiver> {
+        let mut bound = Self::bind(cfg)?;
+        bound.audio = true;
+        Ok(bound)
+    }
+
+    /// Poll after receiving video. Hold early audio, discard late audio,
+    /// and return the oldest frame within the given 90 kHz tolerance.
+    pub fn pop_audio_for(&mut self, video_pts: u32, tolerance: u16) -> Option<AudioFrame> {
+        self.pop_timed_audio_for(video_pts, tolerance)
+            .map(|(frame, _)| frame)
+    }
+
+    /// Like [Self::pop_audio_for], also returning the local instant at which
+    /// the last audio fragment was assembled. This excludes device playout.
+    pub fn pop_timed_audio_for(
+        &mut self,
+        video_pts: u32,
+        tolerance: u16,
+    ) -> Option<(AudioFrame, Instant)> {
+        while let Some((sound, _)) = self.sounds.front() {
+            match audio::lip_sync_decide(
+                frame_diff(sound.pts_90khz, video_pts),
+                0,
+                i32::from(tolerance),
+            ) {
+                audio::LipSyncAction::Hold => return None,
+                audio::LipSyncAction::Drop => {
+                    self.sounds.pop_front();
+                    self.live.audio_drops += 1;
+                }
+                audio::LipSyncAction::Play => return self.sounds.pop_front(),
+            }
+        }
+        None
+    }
+
     fn bind_inner(cfg: StreamConfig, pixel_format: Option<PixelFormat>) -> Result<BoundReceiver> {
         cfg.validate()?;
         let codec = build_codec_for_format(cfg.codec, pixel_format)?;
@@ -344,7 +569,12 @@ impl Receiver {
             is_ipv6,
             cfg.rcvbuf_bytes,
         )?;
-        Ok(BoundReceiver { sock, cfg, codec })
+        Ok(BoundReceiver {
+            sock,
+            cfg,
+            codec,
+            audio: false,
+        })
     }
 
     /// Binds a UDP socket and accepts one P3 Noise handshake immediately.
@@ -449,6 +679,8 @@ impl Receiver {
                 break;
             }
             let id = frame.frame_id;
+            self.pending_raw[id as usize % WINDOW] = None;
+            self.live.expired_frames += 1;
             self.expire_before(id.wrapping_add(1));
             self.send_feedback(id)?;
             expired = true;
@@ -473,6 +705,34 @@ impl Receiver {
             }
             Err(error) => return Err(error.into()),
         }
+        Ok(())
+    }
+
+    // Authenticated confirmation changes both the session and the packet
+    // assembler. Never mix pending strips across the boundary.
+    fn sync_media_session(&mut self) -> Result<()> {
+        let sid = self.session.media()?.session_id();
+        if sid == self.media_rx.cfg().session_id {
+            return Ok(());
+        }
+        let agreed = self.session.agreed()?;
+        if agreed != self.negotiated {
+            self.closed = true;
+            return Err(SdkError::Protocol(Status::P3Negotiation));
+        }
+        self.live_control = crate::live::Control::default();
+        self.media_rx.confirm_rekey(sid);
+        self.live.rekeys += 1;
+        if self.audio_rx.is_some() {
+            self.audio_rx = Some(audio::AudioReceiver::new(sid, true, 65_536)?);
+        }
+        self.sounds.clear();
+        self.fb_seq = 0;
+        self.last_stale_fb = None;
+        self.pending_raw = std::array::from_fn(|_| None);
+        self.highest_frame = None;
+        self.watermark = None;
+        self.previous_frame = None;
         Ok(())
     }
 
@@ -521,8 +781,14 @@ impl Receiver {
                 return Ok(None);
             }
             let packet = match self.rx_batch.pop() {
-                Some((udp::RecvOutcome::Datagram { .. }, packet)) => packet,
-                Some((udp::RecvOutcome::Empty { .. }, _)) => continue,
+                Some((udp::RecvOutcome::Datagram { from, .. }, packet))
+                    if from == self.peer_addr =>
+                {
+                    packet
+                }
+                Some((udp::RecvOutcome::Datagram { .. } | udp::RecvOutcome::Empty { .. }, _)) => {
+                    continue;
+                }
                 Some((udp::RecvOutcome::Truncated { full_len, .. }, _)) => {
                     return Err(SdkError::TruncatedDatagram { full_len });
                 }
@@ -541,13 +807,46 @@ impl Receiver {
             let msg_type = (packet[2] >> 4) & 0x0F;
             let now_ns = clock::monotonic_ns();
 
+            if msg_type == MsgType::HELLO.0 {
+                let Some(admission) = &self.admission else {
+                    if self.session.state() == session::State::Rekeying {
+                        let n = match packet.get(4).copied() {
+                            Some(t) if t == protocol::HsType::HelloRetry as u8 => self
+                                .session
+                                .on_hello_retry(packet, now_ns, &mut self.reply_buf)?,
+                            Some(t) if t == protocol::HsType::HelloResp as u8 => self
+                                .session
+                                .on_hello_resp(packet, now_ns, &mut self.reply_buf)?,
+                            _ => continue,
+                        };
+                        self.sock.send(self.peer_addr, &self.reply_buf[..n])?;
+                        self.sync_media_session()?;
+                    }
+                    continue;
+                };
+                match self.session.on_hello_init(
+                    &mut OsRandom,
+                    packet,
+                    &self.peer_addr.peer(),
+                    admission,
+                    now_ns,
+                    &mut self.reply_buf,
+                ) {
+                    Ok(
+                        session::HelloInitOutcome::Retry(n) | session::HelloInitOutcome::Resp(n),
+                    ) => self.sock.send(self.peer_addr, &self.reply_buf[..n])?,
+                    Err(_) => self.stats.control_rejected += 1,
+                }
+                continue;
+            }
             if msg_type == MsgType::CONTROL.0 {
                 self.stats.control_received += 1;
-                match control::on_control(
+                match control::on_control_event(
                     &mut self.session,
                     packet,
                     now_ns,
                     Some(&mut self.reply_buf),
+                    |kind, seq, body| self.live_control.accept(kind, seq, body),
                 ) {
                     Ok(rlen) => {
                         if rlen > 0 {
@@ -560,6 +859,7 @@ impl Receiver {
                             self.closed = true;
                             return Err(SdkError::Closed);
                         }
+                        self.sync_media_session()?;
                     }
                     Err(_) => {
                         self.stats.control_rejected += 1;
@@ -568,7 +868,39 @@ impl Receiver {
                 continue;
             }
 
+            // A new authenticated data packet can confirm a lost handshake ACK.
+            let saved;
+            let packet = if packet[4..8] != self.media_rx.cfg().session_id.to_be_bytes() {
+                if control::on_media(&mut self.session, packet, now_ns).is_err() {
+                    continue;
+                }
+                saved = packet.to_vec();
+                self.sync_media_session()?;
+                saved.as_slice()
+            } else {
+                packet
+            };
             let ks = self.session.media()?;
+            if msg_type == MsgType::AUDIO.0 {
+                if let Some(audio) = &mut self.audio_rx
+                    && let Some(frame) = audio.ingest(packet, Some(ks), now_ns)?
+                {
+                    if self.sounds.len() >= 16 {
+                        self.sounds.pop_front();
+                        self.live.audio_drops += 1;
+                    }
+                    self.sounds.push_back((
+                        AudioFrame {
+                            pts_90khz: frame.pts,
+                            codec: protocol::AudioCodec::try_from(frame.codec)?,
+                            data: frame.data.to_vec(),
+                        },
+                        Instant::now(),
+                    ));
+                    self.session.note_activity(now_ns, true)?;
+                }
+                continue;
+            }
             let ready = match self.media_rx.ingest_owned(packet, Some(ks), now_ns) {
                 Ok(media_rx::IngestOutcome::Accepted { header, strip }) => {
                     let ready = strip.map(|strip| RawStrip {
@@ -668,10 +1000,43 @@ impl Receiver {
         result.map(Some)
     }
 
+    /// Bounds assembly time from the first authenticated packet of each new
+    /// picture. Incomplete pictures are dropped. Decode time is separate.
+    ///
+    /// # Errors
+    /// Rejects zero and budgets over two seconds.
+    pub fn set_live_deadline(&mut self, budget: Duration) -> Result<()> {
+        if budget.is_zero() || budget > MAX_DISPLAY_BUDGET {
+            return Err(SdkError::InvalidConfig("invalid live deadline"));
+        }
+        self.set_frame_policy(FramePolicy::DropIncomplete, budget);
+        self.fixed_deadline = true;
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn live_stats(&self) -> LiveStats {
+        self.live
+    }
+
+    /// Supplies one owned buffer for the next new packed picture. A later
+    /// submission replaces the spare. Already pending pictures keep their storage.
+    ///
+    /// # Errors
+    /// Rejects a format mismatch or an externally encoded stream.
+    pub fn recycle_frame_buffer(&mut self, buffer: FrameBuffer) -> Result<()> {
+        if self.codec.strip_count() == 1 || buffer.format() != self.format {
+            return Err(SdkError::InvalidConfig("receiver buffer format mismatch"));
+        }
+        self.spare = Some(buffer);
+        Ok(())
+    }
+
     /// Sets the display budget from first authenticated packet arrival for
     /// both access units and pictures, and the policy for missing picture regions.
     /// The default budget is 100 ms. Existing deadlines retain their budget.
     pub fn set_frame_policy(&mut self, policy: FramePolicy, display_budget: Duration) {
+        self.fixed_deadline = false;
         self.frame_policy = policy;
         self.display_budget = display_budget;
         if policy == FramePolicy::DropIncomplete {
@@ -696,6 +1061,7 @@ impl Receiver {
                 .is_some_and(|frame| frame_diff(frame.frame_id, min_wanted_frame) < 0)
             {
                 let frame = self.pending_raw[index].take().unwrap();
+                self.live.evicted_frames += 1;
                 for raw in frame.strips {
                     self.media_rx.recycle_strip(raw.strip);
                 }
@@ -720,12 +1086,15 @@ impl Receiver {
                 frame_id,
                 pts_90khz,
                 strips: Vec::new(),
+                #[cfg(feature = "jpegxs")]
+                decoding: Vec::new(),
                 decoded: None,
                 deadline: now
                     .checked_add(self.display_budget)
                     .unwrap_or_else(|| now + Duration::from_secs(u64::from(u32::MAX))),
                 first_strip_at: None,
                 budget: self.display_budget,
+                fixed: self.fixed_deadline,
             });
         }
     }
@@ -752,11 +1121,17 @@ impl Receiver {
                 "use Receiver::recv_frame_buffer for NV12",
             ));
         }
+        self.packed_output = false;
         self.recv_picture(timeout_ms)?
             .map(|received| {
                 received.map_buffer(|picture| match picture {
                     Picture::Planar(frame) => Ok(frame),
-                    Picture::Nv12(_) => unreachable!("planar format checked before receiving"),
+                    Picture::Packed(f) => VideoFrame::from_tight_i422(
+                        self.format.width,
+                        self.format.height,
+                        f.as_bytes(),
+                        f.pts_90khz(),
+                    ),
                 })
             })
             .transpose()
@@ -770,10 +1145,11 @@ impl Receiver {
     /// Propagates socket, protocol, or codec errors. External access-unit
     /// sessions must use [`Self::recv_access_unit`].
     pub fn recv_frame_buffer(&mut self, timeout_ms: u32) -> Result<Option<ReceivedFrameBuffer>> {
+        self.packed_output = true;
         self.recv_picture(timeout_ms)?
             .map(|received| {
                 received.map_buffer(|picture| match picture {
-                    Picture::Nv12(frame) => Ok(frame),
+                    Picture::Packed(frame) => Ok(frame),
                     Picture::Planar(frame) => {
                         FrameBuffer::new(self.format, frame.pts_90khz, frame.to_tight_i422())
                     }
@@ -798,6 +1174,9 @@ impl Receiver {
                 if complete || Instant::now() >= frame.deadline {
                     let id = frame.frame_id;
                     let frame = self.pending_raw[id as usize % WINDOW].take().unwrap();
+                    if !complete {
+                        self.live.expired_frames += 1;
+                    }
                     let displayed = if complete
                         || self.frame_policy == FramePolicy::HoldPrevious
                             && self.previous_frame.is_some()
@@ -842,18 +1221,37 @@ impl Receiver {
                 // sender burst cannot expire it mid-assembly. The budget grows
                 // (bounded) with each strip so a loaded CPU cannot outrun a fixed
                 // deadline, while a stalled picture still expires on schedule.
-                let span = raw
-                    .received_at
-                    .saturating_duration_since(frame.first_strip_at.unwrap_or(raw.received_at));
-                frame.budget = frame
-                    .budget
-                    .max(frame.budget.saturating_add(span / 2))
-                    .min(MAX_DISPLAY_BUDGET);
-                frame.deadline = raw
-                    .received_at
-                    .checked_add(frame.budget)
-                    .unwrap_or_else(|| raw.received_at + Duration::from_secs(u64::from(u32::MAX)));
-                if self.codec.profile() == CodecProfile::Lossless {
+                if !frame.fixed {
+                    let span = raw
+                        .received_at
+                        .saturating_duration_since(frame.first_strip_at.unwrap_or(raw.received_at));
+                    frame.budget = frame
+                        .budget
+                        .max(frame.budget.saturating_add(span / 2))
+                        .min(MAX_DISPLAY_BUDGET);
+                    frame.deadline =
+                        raw.received_at
+                            .checked_add(frame.budget)
+                            .unwrap_or_else(|| {
+                                raw.received_at + Duration::from_secs(u64::from(u32::MAX))
+                            });
+                }
+                #[cfg(feature = "jpegxs")]
+                if let Some(pool) = &self.workers {
+                    let codec = Arc::clone(&self.codec);
+                    let width = self.format.width;
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    pool.submit(move || {
+                        let decoded = Self::decode_raw_strip(codec.as_ref(), width, &raw);
+                        let _ = tx.send((raw, decoded));
+                    })?;
+                    frame.decoding.push(rx);
+                    continue;
+                }
+                if matches!(
+                    self.codec.profile(),
+                    CodecProfile::Lossless | CodecProfile::JpegXs422
+                ) {
                     let decoded = frame.decoded.take();
                     let pts = frame.pts_90khz;
                     let decoded = self.decode_arriving_strip(decoded, raw.strip, pts)?;
@@ -902,9 +1300,14 @@ impl Receiver {
         Ok(decoded)
     }
 
-    fn blank_picture(&self, pts: u32) -> Result<Picture> {
-        if self.format.pixel_format == PixelFormat::Nv12 {
-            FrameBuffer::blank(self.format, pts).map(Picture::Nv12)
+    fn blank_picture(&mut self, pts: u32) -> Result<Picture> {
+        if self.format.pixel_format == PixelFormat::Nv12 || self.packed_output {
+            if let Some(mut buffer) = self.spare.take() {
+                buffer.set_pts_90khz(pts);
+                self.live.pool_hits += 1;
+                return Ok(Picture::Packed(buffer));
+            }
+            FrameBuffer::blank(self.format, pts).map(Picture::Packed)
         } else {
             VideoFrame::blank(self.format.width, self.format.height, pts).map(Picture::Planar)
         }
@@ -915,30 +1318,29 @@ impl Receiver {
         strip: &media_rx::OwnedStrip,
         picture: &mut Picture,
     ) -> Result<()> {
-        match picture {
-            Picture::Planar(frame) => {
-                let (geom, output) =
-                    frame.strip_view_mut(self.codec.geometry_id(), strip.strip_id)?;
-                self.codec.decode_into(
-                    strip.strip_id,
-                    geom,
-                    strip.data(),
-                    output,
-                    &mut self.codec_scratch,
-                )
-            }
-            Picture::Nv12(frame) => {
-                let (y_rows, uv_rows) = nv12_strip_ranges(strip.strip_id)?;
-                let (y, uv) = frame.planes_mut();
-                lossless::decode_lossless_nv12(
-                    strip.strip_id,
-                    strip.data(),
-                    &mut y[y_rows],
-                    &mut uv[uv_rows],
-                    &mut self.nv12_scratch,
-                )
-                .map_err(SdkError::from)
-            }
+        if self.format.pixel_format == PixelFormat::I422 {
+            let (geom, output) = picture.i422_mut(self.codec.geometry_id(), strip.strip_id)?;
+            self.codec.decode_into(
+                strip.strip_id,
+                geom,
+                strip.data(),
+                output,
+                &mut self.codec_scratch,
+            )
+        } else {
+            let Picture::Packed(frame) = picture else {
+                return Err(SdkError::InvalidConfig("invalid NV12 output"));
+            };
+            let (y_rows, uv_rows) = nv12_strip_ranges(strip.strip_id)?;
+            let (y, uv) = frame.planes_mut();
+            lossless::decode_lossless_nv12(
+                strip.strip_id,
+                strip.data(),
+                &mut y[y_rows],
+                &mut uv[uv_rows],
+                &mut self.nv12_scratch,
+            )
+            .map_err(SdkError::from)
         }
     }
 
@@ -946,53 +1348,37 @@ impl Receiver {
         if let Some(decoded) = p.decoded.take() {
             return self.finish_decoded_picture(&p, decoded);
         }
-        let codec = Arc::clone(&self.codec);
-        let geom_id = codec.geometry_id();
-        let expected_strips = codec.strip_count();
+        let expected_strips = self.codec.strip_count();
         let mut frame = match &self.previous_frame {
-            Some(previous) if p.strips.len() != usize::from(expected_strips) => previous.clone(),
+            Some(previous) if p.strip_count() != usize::from(expected_strips) => previous.clone(),
             _ => self.blank_picture(p.pts_90khz)?,
         };
         match &mut frame {
             Picture::Planar(frame) => frame.pts_90khz = p.pts_90khz,
-            Picture::Nv12(frame) => frame.set_pts_90khz(p.pts_90khz),
+            Picture::Packed(frame) => frame.set_pts_90khz(p.pts_90khz),
         }
 
         let mut completed_mask = 0u64;
         let mut repaired_strips = 0;
-        let dec_t0 = Instant::now();
-        if self.parallel_strips
-            && p.strips.len() > 1
-            && let Picture::Planar(frame) = &mut frame
-        {
-            let decoded: Result<Vec<_>> = thread::scope(|scope| {
-                let handles: Vec<_> = p
-                    .strips
-                    .iter()
-                    .map(|raw| {
-                        let codec = codec.as_ref();
-                        let width = self.format.width;
-                        scope.spawn(move || Self::decode_raw_strip(codec, width, raw))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .map_err(|_| SdkError::Codec("decoder thread panicked".to_owned()))?
-                    })
-                    .collect()
-            });
-            for raw in p.strips.drain(..) {
-                self.media_rx.recycle_strip(raw.strip);
-            }
-            for strip in decoded? {
-                frame.write_strip(geom_id, strip.strip_id, &strip)?;
-                completed_mask |= 1u64 << strip.strip_id;
-                repaired_strips += u8::from(strip.repaired);
-            }
-        } else {
+        let mut decode_ns = 0;
+        #[cfg(feature = "jpegxs")]
+        for task in p.decoding {
+            let geom_id = self.codec.geometry_id();
+            let (raw, result) = task
+                .recv()
+                .map_err(|_| SdkError::Codec("decoder worker stopped".into()))?;
+            self.media_rx.recycle_strip(raw.strip);
+            let strip = result?;
+            decode_ns += strip.decode_ns;
+            let (_, dst) = frame.i422_mut(geom_id, strip.strip_id)?;
+            dst.y.copy_from_slice(&strip.y);
+            dst.u.copy_from_slice(&strip.u);
+            dst.v.copy_from_slice(&strip.v);
+            completed_mask |= 1u64 << strip.strip_id;
+            repaired_strips += u8::from(strip.repaired);
+        }
+        if !p.strips.is_empty() {
+            let dec_t0 = Instant::now();
             let mut failure = None;
             for raw in p.strips.drain(..) {
                 let decoded = self.decode_into_picture(&raw.strip, &mut frame);
@@ -1007,8 +1393,8 @@ impl Receiver {
             if let Some(error) = failure {
                 return Err(error);
             }
+            decode_ns = u64::try_from(dec_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         }
-        let wall_decode_ns = u64::try_from(dec_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let completed_strips = completed_mask.count_ones() as u8;
         if self.frame_policy == FramePolicy::HoldPrevious {
             self.previous_frame = Some(frame.clone());
@@ -1021,7 +1407,7 @@ impl Receiver {
             repaired_strips,
             completed_strips,
             expected_strips,
-            total_decode_ns: wall_decode_ns,
+            total_decode_ns: decode_ns,
             first_strip_at: p.first_strip_at,
         })
     }
@@ -1051,23 +1437,22 @@ impl Receiver {
                     if completed_mask & (1 << id) != 0 {
                         continue;
                     }
-                    match (&mut picture, previous) {
-                        (Picture::Planar(frame), Picture::Planar(previous)) => {
-                            let geo = self.codec.geometry_id();
-                            let (_, dst) = frame.strip_view_mut(geo, id)?;
-                            let (_, src) = previous.strip_view(geo, id)?;
-                            dst.y.copy_from_slice(src.y);
-                            dst.u.copy_from_slice(src.u);
-                            dst.v.copy_from_slice(src.v);
-                        }
-                        (Picture::Nv12(frame), Picture::Nv12(previous)) => {
-                            let (y_rows, uv_rows) = nv12_strip_ranges(id)?;
-                            let (y, uv) = frame.planes_mut();
-                            let (old_y, old_uv) = previous.planes();
-                            y[y_rows.clone()].copy_from_slice(&old_y[y_rows]);
-                            uv[uv_rows.clone()].copy_from_slice(&old_uv[uv_rows]);
-                        }
-                        _ => unreachable!("the negotiated picture layout is fixed"),
+                    if self.format.pixel_format == PixelFormat::I422 {
+                        let (g, dst) = picture.i422_mut(self.codec.geometry_id(), id)?;
+                        let (y, u, v) = previous.i422_planes();
+                        let start = usize::from(g.row_start) * usize::from(self.format.width);
+                        let end = usize::from(g.row_end) * usize::from(self.format.width);
+                        dst.y.copy_from_slice(&y[start..end]);
+                        dst.u.copy_from_slice(&u[start / 2..end / 2]);
+                        dst.v.copy_from_slice(&v[start / 2..end / 2]);
+                    } else if let (Picture::Packed(frame), Picture::Packed(old)) =
+                        (&mut picture, previous)
+                    {
+                        let (yr, uvr) = nv12_strip_ranges(id)?;
+                        let (y, uv) = frame.planes_mut();
+                        let (oy, ouv) = old.planes();
+                        y[yr.clone()].copy_from_slice(&oy[yr]);
+                        uv[uvr.clone()].copy_from_slice(&ouv[uvr]);
                     }
                 }
             }

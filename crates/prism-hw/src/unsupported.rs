@@ -15,6 +15,17 @@ pub struct VtEncoder {
 }
 
 impl VtEncoder {
+    pub(crate) fn new_live(cfg: VtEncoderConfig) -> Result<Self, VtError> {
+        Self::new(cfg)
+    }
+    pub(crate) fn encode_buffer(
+        &mut self,
+        _frame: &prism_sdk::FrameBuffer,
+        _force: bool,
+    ) -> Result<EncodedUnit, VtError> {
+        Err(VtError::Unsupported(UNSUPPORTED))
+    }
+
     /// Reports that live bitrate updates are unavailable on this backend.
     ///
     /// # Errors

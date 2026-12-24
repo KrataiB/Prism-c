@@ -112,6 +112,16 @@ fn videotoolbox_8k_prism_loopback() {
 #[test]
 #[ignore = "runs a hardware soak test for PRISM_SOAK_SECONDS (180 by default)"]
 fn videotoolbox_sustained_prism_loopback() {
+    sustained(1920, 1080, 25);
+}
+
+#[test]
+#[ignore = "requires sustained hardware HEVC 4:2:2 at 4K60"]
+fn videotoolbox_sustained_4k60() {
+    sustained(3840, 2160, 50);
+}
+
+fn sustained(width: u16, height: u16, mbps: u32) {
     use std::sync::mpsc;
     use std::time::Instant;
 
@@ -124,7 +134,41 @@ fn videotoolbox_sustained_prism_loopback() {
     assert!((1..=86_400).contains(&seconds));
     let frame_count = seconds * 60;
     let profile = HwProfile::HevcMain42210;
-    let mut encoder = HwEncoder::new(HwEncoderConfig::hevc_422_1080p(60, 25_000_000)).unwrap();
+    let config = HwEncoderConfig {
+        width: u32::from(width),
+        height: u32::from(height),
+        ..HwEncoderConfig::efficient_1080p60(mbps).unwrap()
+    };
+    let mut frames = [0, 1].map(|id| {
+        if width == 1920 {
+            return VideoFrame::synthetic_1080p(id);
+        }
+        let mut frame = VideoFrame::blank(width, height, id * 1500).unwrap();
+        for (i, y) in frame.y.iter_mut().enumerate() {
+            *y = 16 + (((i % usize::from(width) + id as usize * 32) / 480) % 8) as u8 * 28;
+        }
+        frame.u.fill(100);
+        frame.v.fill(128);
+        frame
+    });
+    // Prepare retained 4K sources before the handshake. The timed UHD
+    // path takes the same borrowed IOSurfaces as a capture application.
+    let surfaces = if width == 3840 {
+        let mut seed = HwEncoder::new(config).unwrap();
+        let mut decoder = HwDecoder::new(profile);
+        Some(frames.each_ref().map(|frame| {
+            let unit = seed.encode_frame(frame, true).unwrap();
+            let pixels = decoder
+                .decode_pixel_buffer(&unit.data, unit.pts_90khz)
+                .unwrap()
+                .unwrap();
+            let surface = pixels.io_surface().expect("native IOSurface required");
+            (pixels, surface)
+        }))
+    } else {
+        None
+    };
+    let mut encoder = HwEncoder::new(config).unwrap();
     let tx_id = KeyIdentity::generate().unwrap();
     let rx_id = KeyIdentity::generate().unwrap();
     let (tx_pub, rx_pub) = (tx_id.public_key(), rx_id.public_key());
@@ -135,8 +179,13 @@ fn videotoolbox_sustained_prism_loopback() {
         pixel_format: profile.prism_pixel_format(),
         max_unit_bytes: 2_835_600,
     };
-    let bound = Receiver::bind(StreamConfig::default_1080p60(addr, rx_id, tx_pub, codec)).unwrap();
+    let mut rx_cfg = StreamConfig::default_1080p60(addr, rx_id, tx_pub, codec);
+    rx_cfg.width = width;
+    rx_cfg.height = height;
+    let bound = Receiver::bind(rx_cfg).unwrap();
     let mut tx_cfg = StreamConfig::default_1080p60(addr, tx_id, rx_pub, codec);
+    tx_cfg.width = width;
+    tx_cfg.height = height;
     tx_cfg.peer_addr = Some(SocketAddr::from((
         Ipv4Addr::LOCALHOST,
         bound.local_port().unwrap(),
@@ -154,7 +203,9 @@ fn videotoolbox_sustained_prism_loopback() {
                 Ok(Some(unit)) => {
                     let origin = *start.get_or_insert_with(|| start_rx.recv().unwrap());
                     let native = decoder.decode_pixel_buffer(&unit.payload, unit.pts_90khz);
-                    let ok = matches!(native, Ok(Some(_)));
+                    let ok = matches!(native,Ok(Some(ref image)) if image.width()==usize::from(width)
+                            && image.height()==usize::from(height) && image.pixel_format()==u32::from_be_bytes(*b"x422"));
+                    assert_eq!(unit.pts_90khz, unit.frame_id.wrapping_mul(1500));
                     let frame_id = unit.frame_id;
                     rx.finish_access_unit(unit, ok).unwrap();
                     if ok {
@@ -184,17 +235,11 @@ fn videotoolbox_sustained_prism_loopback() {
     let mut tx = Sender::connect(tx_cfg).unwrap();
     tx.enable_rate_control(RateControlConfig {
         min_mbps: 6,
-        target_mbps: 25,
-        max_mbps: 25,
+        target_mbps: mbps,
+        max_mbps: mbps,
         latency_budget: Duration::from_nanos(1_000_000_000 / 60),
     })
     .unwrap();
-    let mut frames = [
-        VideoFrame::synthetic_1080p(0),
-        VideoFrame::synthetic_1080p(1),
-        VideoFrame::synthetic_1080p(2),
-        VideoFrame::synthetic_1080p(3),
-    ];
     let start = Instant::now();
     start_tx.send(start).unwrap();
     for id in 0..frame_count {
@@ -207,9 +252,17 @@ fn videotoolbox_sustained_prism_loopback() {
         encoder
             .set_bitrate_bps(rate.bitrate_mbps * 1_000_000)
             .unwrap();
-        let frame = &mut frames[id as usize % 4];
-        frame.pts_90khz = id.wrapping_mul(1500);
-        let unit = encoder.encode_frame(frame, force).unwrap();
+        let index = id as usize % 2;
+        let pts = id.wrapping_mul(1500);
+        let unit = if let Some(inputs) = &surfaces {
+            encoder
+                .encode_surface(&inputs[index].1, pts, force || id == 0)
+                .unwrap()
+        } else {
+            let frame = &mut frames[index];
+            frame.pts_90khz = pts;
+            encoder.encode_frame(frame, force || id == 0).unwrap()
+        };
         tx.send_access_unit(&unit.data, unit.pts_90khz, unit.is_idr)
             .unwrap();
     }
@@ -223,4 +276,7 @@ fn videotoolbox_sustained_prism_loopback() {
         "{decoded}/{frame_count} decoded in {elapsed:?}, scheduled latency p95 bucket {p95} (0.1 ms), {misses} send deadline misses"
     );
     assert_eq!(u64::from(frame_count), decoded);
+    assert!(elapsed <= Duration::from_secs(u64::from(seconds)).mul_f64(1.001));
+    assert!(p95 < 120, "scheduled p95 must be below 12 ms");
+    assert!(misses * 1000 < decoded);
 }

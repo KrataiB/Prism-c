@@ -75,7 +75,7 @@ impl CodecKind {
         }
     }
 
-    /// Whether multi-core `std::thread::scope` strip coding is requested.
+    /// Whether a persistent pool for strip coding is requested.
     #[must_use]
     pub const fn parallel_strips(self) -> bool {
         match self {
@@ -98,7 +98,7 @@ pub struct JpegXsConfig {
     pub levels_x: u8,
     /// Vertical DWT decomposition levels (`0..=2`, default `2`).
     pub levels_y: u8,
-    /// Encode/decode the nine independent strips concurrently via `std::thread::scope`.
+    /// Encode/decode the nine independent strips concurrently on a bounded worker pool.
     pub parallel_strips: bool,
 }
 

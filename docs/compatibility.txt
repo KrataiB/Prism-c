@@ -58,3 +58,21 @@ For the current library checks, see ../CONTRIBUTING.md.
   https://github.com/KrataiB/Prism-c/actions/runs/51311832372
   https://github.com/KrataiB/Prism-c/blob/v0.2.0/docs/interop-compatibility.md#streaming-rewrite-results
   https://github.com/KrataiB/Prism-c/blob/v0.2.0/prism-specification.md
+
+Subscription extension
+----------------------
+
+P3 LIVE_V1 occupies capability bit 6 (0x40). Only the new subscription
+entry points offer it. Sink initiates and Source responds. Media and
+feedback keep their existing directions. CONTROL uses the P3 initiator
+direction. Both peers must agree on LIVE_V1. Tally (0x08) carries one
+byte with program in bit 0 and preview in bit 1. Metadata (0x07) carries
+0 to 252 opaque bytes. Both use existing authenticated control sequencing.
+Audio also requires the existing AUDIO flag and capability. Discovery
+uses _prism-src._udp.local. with name, fp and rendition TXT fields.
+The older _prism-udp._udp.local. remains a receiver service.
+
+AVC and HEVC retain their existing profile IDs with NV12 in VIDEO_FORMAT.
+No NDI transport, discovery, trademark certification or codec license is
+implied. The application supplies third-party encoders and Opus packets.
+PXV v1 and pairing record layouts are unchanged.

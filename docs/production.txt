@@ -1,0 +1,175 @@
+Prism video qualification
+=========================
+
+Decision record for the first production candidate
+-------------------------------------------------
+
+Keep the Rust SDK and the existing Prism wire profiles. The session, media
+and recording layers already have cross-revision fixtures. Keep hardware
+adapters in prism-hw and external encoders outside the SDK. The publisher
+shares one coded rendition across bounded, independent session queues.
+Use a separate subscription for preview so a monitor can avoid main-feed
+bandwidth. Pairing remains per viewer. This costs a listener per viewer
+and a separate unicast copy, pacing budget and packet authentication per
+destination. A single slow viewer can lose frames without blocking capture.
+
+NDI is a performance reference. Prism peers use Prism UDP. The following are
+design targets and procedures. A workflow definition gives no evidence of a
+successful run or of hardware support.
+
+Profiles
+--------
+
+Native uses CodecKind::Lossless for sample-exact i422 or NV12. Check every
+byte in loopback. Rate depends on content. The Studio network limit applies
+only to Studio.
+
+Studio uses the optional jpegxs feature, CodecKind::JpegXs with default
+parallel settings on both ends and Sender::enable_studio after connect.
+The encoder splits an 8-bit 4:2:2 picture into nine independently budgeted
+codestreams. It uses the Main 422.10 profile with five horizontal and one
+vertical decomposition levels. It overrides the fixed quantizer settings.
+The multi-pass encoder may miss real-time deadlines. Measure before deployment.
+
+  Mode        Coded bytes    Data + parity    IPv4 bytes    Mbps at 60 fps
+  studio225       225,000        168 + 25         272,874         130.97952
+  studio          250,000        184 + 25         298,962         143.50176
+
+These are calculated media budgets for 1,390-byte fragments, interleaved G8
+parity and 68 bytes of Prism, authentication and UDP/IPv4 overhead per packet.
+Exclude Ethernet, feedback, audio and control. Recalculate for other MTUs.
+A 150 Mbps media ceiling includes repairs. The pacer separately limits bursts
+to the allocated link rate. On a 1 Gbps link the harness allocates 800 Mbps
+to one stream or 200 Mbps per stream for four streams. The actual mean
+throughput also depends on the achieved frame rate.
+
+Live presets request limited-range BT.709 NV12, constant bitrate, no B
+pictures and at most 20 pictures between IDRs. Repeat parameter sets on
+each IDR. A closed GOP and actual rate require independent measurement.
+
+  Rendition     Size and rate      Coded Mbps   Maximum video IP Mbps
+  AVC High      1920x1080p60            48                 62
+  HEVC Main     1920x1080p60            38                 50
+  AVC preview    640x360p30              2                  3
+
+Preview uses the original clock at 3000 ticks per picture. Measure encoder
+feedback to decoded IDR under 80 ms, and mean SSIM-Y no more than 0.01
+below the matched x264 or x265 veryfast, zerolatency reference. Check more
+than the synthetic scenes on the intended cameras before deployment.
+The Studio publisher tries a per-strip quantizer hint and valid codestream
+padding before falling back to full rate allocation. Its quality job uses
+this path at both budgets.
+
+Efficient uses prism-hw HwEncoderConfig::efficient_1080p60(25..50 Mbps),
+HEVC 4:2:2 and CodecKind::External. The argument is an integer encoder target.
+Probe the real devices first. Apply recommendations before encoding each
+picture, honor requested keyframes and report each decode with
+finish_access_unit. The hardware job also exercises 3840x2160 at 60 fps
+using a separate 50 Mbps target. The UHD timing loop alternates two retained
+IOSurfaces prepared before connecting. The 1080p loop includes frame upload.
+Both decode to native pixel buffers. Qualify the actual camera separately.
+
+Actions experiments
+-------------------
+
+Dispatch Prism LAN qualification from the reviewed main revision. Save
+the run URL, exact SHA, Apple model, OS, Rust version and network settings
+with each decision. Run CI and the separate Miri workflow at that SHA.
+A missing job or failed gate leaves the affected capability unqualified.
+
+  compare       One macOS runner, five rotating rounds of release,
+                performance (fat LTO) and compact (size optimization and
+                thin LTO). Choose each mode separately. Use 600 measured
+                pictures for exploration, then 10,800 for comparisons.
+  quality       Eight Studio loopback pictures across both budgets. Require
+                each Y, U and V PSNR >= 40 dB and luma SSIM >= 0.98 per
+                picture. SSIM uses 8x8 blocks and population covariance.
+  loss          Single-stream synthetic media drops at 0, 0.1, 0.5, 1, 3
+                and 5 percent. Compare deliveries, repairs, jitter and
+                deadlines. Additional loopback trials use a diagnostic relay
+                for bursts of 5 per 500, delaying every twentieth video
+                packet 1 ms, or varying delay from 0 to 2 ms in groups of
+                32 packets. Relay time is included and its CPU is excluded.
+                Repeat on a physical lab link before qualification.
+  interop       Prepared prism-hardware runner with FFmpeg, ffprobe,
+                libx264 and libx265. Both software directions are required.
+  hardware      Same runner. Require real AVC, HEVC and preview output,
+                independent decode, SSIM and forced IDR recovery. On macOS
+                Require the 4K format probe and sustained 1080p60 and 4K60
+                VideoToolbox tests for 180 seconds each.
+  lan           10,800 pictures on the selected source and viewer OS pair.
+  fanout        One source, four subscribers for Studio or Live. Each row
+                charges the entire shared sender and one receiver. The
+                driver waits for all four sends to collect counters. Wire
+                bytes come from the first identical clean unicast path.
+  four-streams  Four independent sources and four independent receivers.
+  soak-26h      One session, 5,616,000 pictures after warmup.
+  soak-72h      One session, 15,552,000 pictures after warmup.
+
+The combined tx/rx executable links the SDK and synthetic driver. Compare
+its arm64 file length after strip -x and ad hoc signing, keeping Cargo output
+separate. Native builds omit jpegxs. Compare medians of the five runs within
+one mode. The lab uses strip --strip-debug on Linux and excludes separate
+PDB files on Windows. Check linked dependencies in each build log. Count
+any non-system libraries separately before comparing distribution sizes.
+Report dispersion and failures alongside any delta. A previous
+release's CLI, an archive and an app bundle have different contents.
+
+Measurement
+-----------
+
+Each endpoint is a separate process. The first 120 pictures warm up the
+codec and pools. A monotonic clock schedules 60 fps (30 for preview). Match frame IDs and
+check the 90 kHz PTS including wrap. SDK time starts just before sending
+and ends when the receiver returns the decoded frame. Add scheduling lag
+for the display deadline. Include absent pictures as misses. Percentiles
+use nearest ranks of delivered pictures in microseconds rounded up and
+saturate at one second. Parallel decode time sums individual strip times.
+The elapsed SDK percentile remains the latency measure. Live queue
+counters cover the entire session including warmup.
+
+CPU cores are summed process user and system time divided by the measured
+send interval. Both traces, packet processing and lossless sample comparisons
+contribute. Peak RSS sums the two lifetime process peaks, which can occur at
+different times. Growth compares this sum with the high-water marks at
+warmup. Monitor actual resident memory separately to investigate leaks.
+
+On a clean LAN each stream must deliver every measured frame, sustain at
+least 59.94 fps (29.97 preview), miss fewer than 0.1 percent of scheduled deadlines, and
+meet SDK p50/p95/p99 of 8/12/16.667 ms. Require <= 150 Mbps of nominal
+media for Studio or the lower Live ceiling above, <= 1.5 CPU cores and <= 80 MiB peak RSS per pair with <= 5 percent
+growth. Live and Studio also require matching LPCM16 for each delivered
+frame and p99 <= 20 ms from audio assembly to video availability. The
+driver measures readiness, excluding device buffering. Long runs require a completed rekey. These gates exclude camera,
+display and audio-device latency. Before release measure glass-to-glass
+under 100 ms with a calibrated external instrument, verify A/V drift,
+recovery after disconnection and realistic motion on the intended LAN.
+Record untested devices and failures explicitly.
+
+Lab operation
+-------------
+
+Limit lab runners to reviewed workflows on main through runner access policy.
+Use different hosts labelled prism-rx and prism-tx, a private wired network,
+UDP ports 5290 through 5293, Python >= 3.10 and Rust 1.100.1. Use an isolated
+private share accessible only to this pair. Configure the same runner settings
+on both hosts.
+
+  PRISM_LAB_ROOT         Absolute path of the trusted temporary share
+  PRISM_TX_IP            Source LAN IPv4 address for Studio and Live
+  PRISM_RX_IP            Receiver LAN IPv4 address for Native
+  PRISM_CLOCK_ERROR_US   Measured upper bound on relative clock error, 1..500
+
+Synchronize the two clocks and monitor the bound throughout the trial. The
+harness adds that bound to one-way times. Discard runs with clock steps or
+unstable synchronization. The harness exchanges ephemeral public keys and
+port information through the share. This rendezvous assumes trusted storage.
+Use independently verified persistent identities in deployed applications.
+Only aggregate results go to the job summary. The receiver removes the shared
+run directory on completion. Remove abandoned run directories after forced
+cancellations. Reserve several GiB of scratch storage for long traces.
+
+The lab job uses a continuous background process and short wait steps.
+GitHub documents job and step limits in
+https://docs.github.com/en/actions/reference/limits and
+https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax .

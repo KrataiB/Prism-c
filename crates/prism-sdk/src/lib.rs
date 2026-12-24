@@ -34,14 +34,21 @@
 //! ```
 
 pub mod codec;
+#[cfg(feature = "discovery")]
+pub use prism_platform::discovery;
 pub mod config;
 pub mod error;
 mod format;
 pub mod frame;
+mod live;
+pub use live::{BoundSource, Publisher, Subscription, Tally, ViewerStats};
 pub mod pxv;
 mod rate;
 pub mod receiver;
+pub mod recovery;
 pub mod sender;
+#[cfg(any(feature = "jpegxs", test))]
+mod workers;
 
 #[cfg(feature = "jpegxs")]
 pub use codec::JpegXsCodec;
@@ -57,13 +64,17 @@ pub use format::{ColorMatrix, ColorRange, FrameBuffer, StreamCapabilities, Video
 pub use frame::{DecodedStrip, ReceivedFrame, ReceivedFrameBuffer, VideoFrame};
 pub use prism::crypto::Zeroizing;
 pub use prism::media::sender::FecMode;
-pub use prism::protocol::{BurstGroupSize, CipherSuite, CodecProfile, GeometryId, PixelFormat};
+pub use prism::protocol::{
+    AudioCodec, BurstGroupSize, CipherSuite, CodecProfile, GeometryId, PixelFormat,
+};
 pub use pxv::{
     PXV_FRAME_PREFIX_SIZE, PXV_HEADER_SIZE, PXV_MAGIC, PXV_VERSION, PxvHeader, PxvReader,
     PxvWriter, is_pxv_file,
 };
 pub use rate::{NetworkStats, RateControlConfig, RateRecommendation};
-pub use receiver::{BoundReceiver, FramePolicy, ReceivedAccessUnit, Receiver};
+pub use receiver::{
+    AudioFrame, BoundReceiver, FramePolicy, LiveStats, ReceivedAccessUnit, Receiver,
+};
 pub use sender::{SendFrameReport, Sender};
 
 #[cfg(test)]

@@ -13,6 +13,8 @@
 //! [`VtError::Unsupported`], so the crate always compiles.
 
 pub mod annexb;
+mod live;
+pub use live::{LiveEncoder, LiveEncoderConfig, preview_nv12};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -112,6 +114,18 @@ pub struct VtEncoderConfig {
 }
 
 impl VtEncoderConfig {
+    /// Efficient 1080p60 HEVC 4:2:2 preset. Probe the actual encoder and
+    /// decoder before offering this profile. The rate excludes transport overhead.
+    ///
+    /// # Errors
+    /// Rejects targets outside 25 to 50 decimal Mbps.
+    pub const fn efficient_1080p60(target_mbps: u32) -> Result<Self, VtError> {
+        if target_mbps < 25 || target_mbps > 50 {
+            return Err(VtError::InvalidConfig("Efficient requires 25 to 50 Mbps"));
+        }
+        Ok(Self::hevc_422_1080p(60, target_mbps * 1_000_000))
+    }
+
     /// Creates a low-latency 1080p `HEVC Main 4:2:2 10-bit` config matching Prism `0x2 HEVC_422`.
     #[must_use]
     pub const fn hevc_422_1080p(fps_num: u16, bitrate_bps: u32) -> Self {
@@ -308,6 +322,23 @@ mod tests {
             assert_eq!(seen, pts_seq[..seen.len()]);
         } else if seen.len() >= 2 {
             assert_eq!(seen.windows(2).filter(|w| w[0] == w[1]).count(), 0);
+        }
+    }
+
+    #[test]
+    fn efficient_limits_bitrate_and_requires_hardware() {
+        for target in [24, 51, u32::MAX] {
+            assert!(VtEncoderConfig::efficient_1080p60(target).is_err());
+        }
+        for target in [25, 50] {
+            let config = VtEncoderConfig::efficient_1080p60(target).unwrap();
+            assert!(config.require_hardware);
+            assert_eq!(
+                (config.width, config.height, config.fps_num, config.fps_den),
+                (1920, 1080, 60, 1)
+            );
+            assert_eq!(config.bitrate_bps, target * 1_000_000);
+            assert_eq!(config.profile, VtProfile::HevcMain42210);
         }
     }
 

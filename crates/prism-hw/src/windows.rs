@@ -80,6 +80,7 @@ fn find_transform(
     category: GUID,
     input_subtype: GUID,
     output_subtype: GUID,
+    hardware_only: bool,
 ) -> Result<IMFTransform, VtError> {
     let in_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -90,10 +91,13 @@ fn find_transform(
         guidSubtype: output_subtype,
     };
     for flags in [
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ALL,
+        MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_TRANSCODE_ONLY | MFT_ENUM_FLAG_ALL,
         MFT_ENUM_FLAG_ALL,
     ] {
+        if hardware_only && flags != MFT_ENUM_FLAG_HARDWARE {
+            break;
+        }
         let mut activations: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> =
             std::ptr::null_mut();
         let mut count = 0u32;
@@ -202,13 +206,50 @@ impl VtEncoder {
             ));
         }
         MfRuntime::acquire().map_err(|e| VtError::Codec(e.to_string()))?;
-        let mft = find_transform(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_NV12, subtype)?;
+        let mft = find_transform(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFVideoFormat_NV12,
+            subtype,
+            cfg.require_hardware,
+        )?;
         Ok(Self {
             mft,
             cfg,
             nv12: Vec::new(),
             configured: false,
         })
+    }
+
+    pub(crate) fn new_live(cfg: VtEncoderConfig) -> Result<Self, VtError> {
+        use windows::Win32::Media::MediaFoundation::{
+            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVEncMPVGOPSize, eAVEncCommonRateControlMode_CBR,
+        };
+        let mut encoder = Self::new(cfg)?;
+        encoder.control(
+            CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_CBR.0 as u32,
+        )?;
+        encoder.control(CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
+        encoder.control(CODECAPI_AVEncMPVGOPSize, cfg.keyframe_interval)?;
+        encoder.configure()?;
+        Ok(encoder)
+    }
+
+    #[allow(unsafe_code)]
+    fn control(&self, key: GUID, value: u32) -> Result<(), VtError> {
+        use windows::{
+            Win32::{Media::MediaFoundation::ICodecAPI, System::Variant::VARIANT},
+            core::Interface,
+        };
+        let api = self
+            .mft
+            .cast::<ICodecAPI>()
+            .map_err(|_| VtError::Unsupported("encoder has no ICodecAPI"))?;
+        let setting = VARIANT::from(value);
+        // SAFETY: both pointers reference initialized values for the synchronous COM call.
+        unsafe { api.SetValue(&raw const key, &raw const setting) }
+            .map_err(|e| mf_error("codec property", &e))
     }
 
     #[allow(unsafe_code)]
@@ -249,14 +290,19 @@ impl VtEncoder {
         Ok(())
     }
 
-    /// Reports that live bitrate updates are unavailable on this backend.
-    ///
+    /// Update the mean bitrate when supported by the transform.
     /// # Errors
-    /// Returns [`VtError::Unsupported`].
-    pub fn set_bitrate_bps(&mut self, _bps: u32) -> Result<(), VtError> {
-        Err(VtError::Unsupported(
-            "live bitrate updates require VideoToolbox",
-        ))
+    /// Rejects zero or unavailable codec controls.
+    pub fn set_bitrate_bps(&mut self, bps: u32) -> Result<(), VtError> {
+        if bps == 0 {
+            return Err(VtError::InvalidConfig("zero bitrate"));
+        }
+        self.control(
+            windows::Win32::Media::MediaFoundation::CODECAPI_AVEncCommonMeanBitRate,
+            bps,
+        )?;
+        self.cfg.bitrate_bps = bps;
+        Ok(())
     }
 
     /// Encodes one 8-bit planar YCbCr 4:2:2 frame as an Annex B access unit.
@@ -281,29 +327,51 @@ impl VtEncoder {
         let t0 = std::time::Instant::now();
         crate::nv12::from_i422(frame, &mut self.nv12)?;
         let sample = create_sample(&self.nv12)?;
+        self.submit(&sample, frame.pts_90khz, force_keyframe, t0)
+    }
+    pub(crate) fn encode_buffer(
+        &mut self,
+        frame: &prism_sdk::FrameBuffer,
+        force: bool,
+    ) -> Result<EncodedUnit, VtError> {
+        let t0 = std::time::Instant::now();
+        let sample = create_sample(frame.as_bytes())?;
+        self.submit(&sample, frame.pts_90khz(), force, t0)
+    }
+    #[allow(unsafe_code)]
+    fn submit(
+        &mut self,
+        sample: &IMFSample,
+        pts_90khz: u32,
+        force_keyframe: bool,
+        t0: std::time::Instant,
+    ) -> Result<EncodedUnit, VtError> {
         // SAFETY: `sample` carries the initialized NV12 bytes created above.
         unsafe {
             sample
-                .SetSampleTime(sample_time(frame.pts_90khz))
+                .SetSampleTime(sample_time(pts_90khz))
                 .map_err(|e| mf_error("sample time", &e))?;
             let duration = 10_000_000 * i64::from(self.cfg.fps_den) / i64::from(self.cfg.fps_num);
             sample
                 .SetSampleDuration(duration)
                 .map_err(|e| mf_error("sample duration", &e))?;
-            if force_keyframe && let Ok(attrs) = self.mft.GetAttributes() {
+            if force_keyframe
+                && self.control(CODECAPI_AVENCVIDEOFORCEKEYFRAME, 1).is_err()
+                && let Ok(attrs) = self.mft.GetAttributes()
+            {
                 let _ = attrs.SetUINT32(&CODECAPI_AVENCVIDEOFORCEKEYFRAME, 1);
             }
             self.mft
-                .ProcessInput(0, &sample, 0)
+                .ProcessInput(0, sample, 0)
                 .map_err(|e| mf_error("ProcessInput", &e))?;
         }
-        let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let raw = self.drain_output()?;
-        let data = to_annexb(&raw);
+        let data = to_annexb(raw)?;
+        let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let is_idr = crate::annexb::contains_refresh(&data, self.cfg.profile.is_hevc());
         Ok(EncodedUnit {
             data,
-            pts_90khz: frame.pts_90khz,
+            pts_90khz,
             is_idr,
             encode_ns,
         })
@@ -415,24 +483,11 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, VtError> {
 }
 
 /// Normalizes MF output (Annex B from encoders, AVCC from some transforms).
-fn to_annexb(data: &[u8]) -> Vec<u8> {
-    if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
-        return data.to_vec();
+fn to_annexb(data: Vec<u8>) -> Result<Vec<u8>, VtError> {
+    if data.starts_with(&[0, 0, 1]) || data.starts_with(&crate::annexb::START_CODE) {
+        return Ok(data);
     }
-    let mut out = Vec::with_capacity(data.len() + 32);
-    let mut pos = 0usize;
-    while pos + 4 <= data.len() {
-        let len =
-            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if len == 0 || pos + len > data.len() {
-            break;
-        }
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(&data[pos..pos + len]);
-        pos += len;
-    }
-    if out.is_empty() { data.to_vec() } else { out }
+    crate::annexb::try_to_annexb(&[], &data, 4)
 }
 
 /// Media Foundation decoder converting Annex B access units into frames.
@@ -487,6 +542,7 @@ impl VtDecoder {
                 codec_guid(self.profile, false)
                     .ok_or(VtError::Unsupported("no decoder for this profile"))?,
                 MFVideoFormat_NV12,
+                false,
             )?);
             self.configured = false;
         }
@@ -689,7 +745,7 @@ mod tests {
         let mut avcc = Vec::new();
         avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         avcc.extend_from_slice(&nal);
-        let annexb = to_annexb(&avcc);
+        let annexb = to_annexb(avcc).unwrap();
         assert_eq!(annexb, [0, 0, 0, 1, 0x65, 0xAA, 0xBB]);
         assert_eq!(split_annexb(&annexb), vec![&nal[..]]);
     }

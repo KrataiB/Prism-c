@@ -278,8 +278,10 @@ pub mod capability {
     pub const BURST_FEC: u32 = 1 << 4;
     /// Both peers understand correlated `MTU_PROBE_ACK` replies (extension).
     pub const MTU_PROBE_ACK: u32 = 1 << 5;
+    /// Receiver-initiated streams and authenticated Tally / Metadata v1.
+    pub const LIVE_V1: u32 = 1 << 6;
     pub const ALL_MASK: u32 =
-        FEEDBACK_EXT | AUDIO | JUMBO | COOKIE_SUPPORTED | BURST_FEC | MTU_PROBE_ACK;
+        LIVE_V1 | FEEDBACK_EXT | AUDIO | JUMBO | COOKIE_SUPPORTED | BURST_FEC | MTU_PROBE_ACK;
 }
 
 wire_enum! {
@@ -335,6 +337,7 @@ mod tests {
         assert_eq!(Ok(CtrlType::MtuProbeAck), CtrlType::try_from(0x9));
         assert_eq!(8, BurstGroupSize::G8.count());
         assert_eq!(0x0F, neg_flag::ALL_MASK);
-        assert_eq!(0x3F, capability::ALL_MASK);
+        assert_eq!(0x40, capability::LIVE_V1);
+        assert_eq!(0x3F, capability::ALL_MASK & !capability::LIVE_V1);
     }
 }

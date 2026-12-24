@@ -119,3 +119,89 @@ Adaptive video transport
   last_access_unit_pacing_mbps for the last external unit.
 
 For changes to the available programs and Rust names, see migration.txt.
+
+Low-latency streams
+-------------------
+
+For i422, send_frame_buffer can take packed Y, U and V without unpacking.
+After displaying a received packed picture, hand its storage back with
+receiver.recycle_frame_buffer(picture.frame). The receiver keeps one spare
+of the negotiated format. Use receiver.set_live_deadline(budget) for a
+fixed assembly deadline from the first authenticated packet. The live mode
+drops incomplete frames. Decode can still finish later. set_frame_policy
+restores adaptive assembly. Inspect receiver.live_stats() for expiry,
+eviction, reuse, rekey and audio counters.
+
+For Studio, enable the jpegxs feature and select the same
+CodecKind::JpegXs(JpegXsConfig::default()) at both ends. After connecting,
+use sender.enable_studio(250_000)? for 1080p60. See production.txt for the
+link calculation, qualification criteria and Efficient hardware preset.
+
+Continue to call poll_feedback while idle. request_rekey initiates an
+in-session handshake. A confirmed rotation discards pending media from the
+previous session. The frame timeline continues. On transient failures,
+recovery::reconnect accepts an attempt limit, a configuration factory and
+a session operation. The factory must reload the same keys and suite. A
+MessageTooLarge failure can reduce the next session's fragment width to
+1192 bytes. The helper blocks during backoff. It also retries Closed, so
+return success from the operation for an intentional shutdown.
+
+Opt into audio with Receiver::bind_with_audio and Sender::connect_with_audio.
+Send encoded LPCM16 or Opus with send_audio before the corresponding video
+picture. Agree on the audio layout separately. Poll pop_audio_for with video
+PTS and tolerance in 90 kHz ticks. Early frames wait in a 16-frame FIFO.
+Late frames and overflow are discarded. The application owns device timing,
+resampling and playback. A video-only peer can decline audio.
+
+The optional discovery feature exposes discovery::advertise and
+discovery::discover for IPv4 mDNS. Keep the Registration for the listener
+lifetime. Treat names, addresses and fingerprints as untrusted hints.
+Verify the full public key independently before connecting.
+
+Receiving from a named source
+-----------------------------
+
+For the pull workflow, create one Publisher per rendition. Supply the same
+verified camera identity and a different pinned viewer public key for each
+listener. Give each viewer a distinct advertised instance and UDP port.
+Keep pairing records private. Use discovery::advertise_source with a bound
+port, public fingerprint and rendition (avc, hevc, preview, studio or
+efficient). Drop the registration once that listener is occupied. Use
+discovery::discover_sources to browse. A name or fingerprint match is only
+a hint. Pass the pinned camera public key to StreamConfig on the viewer.
+
+1. Select prism_hw::LiveEncoderConfig::{Avc, Hevc, Preview}. Use codec()
+   in both StreamConfigs. Copy width, height, fps_num and fps_den from
+   format(). For Studio use the JPEG XS config above. Allocate a pacing
+   ceiling for all main and preview sessions on the NIC.
+2. For local encoding, require probe() on the intended host before offering
+   the mode. Keep one LiveEncoder per rendition on the capture thread.
+   For external encoders, verify the profile and disable reordering and
+   open GOP. Submit one Annex B picture per call. annexb::inspect_live
+   checks boundaries and inline parameter sets and returns the IDR flag.
+   A decoder and the independent test suite must check the complete stream.
+3. Call Publisher::bind(source_config, audio) before discovery. On the
+   viewer set peer_addr to the selected endpoint and use Subscription::connect
+   concurrently with BoundSource::accept. Transfer the accepted sender to
+   publisher.attach. Detaching joins the worker and shifts later indices.
+4. On the camera, pass publisher.needs_idr() into encode for every picture.
+   Queue audio with send_audio and submit the resulting data, PTS and IDR
+   with send_access_unit. Studio uses send_studio(&frame, 250_000).
+   Return values count accepting queues. Inspect stats for discarded items,
+   failed workers, transport counters and per-viewer recommendations.
+   A full queue drops work locally. The worker suppresses dependent frames
+   after a video gap until it can send a fresh IDR.
+5. On the viewer, use subscription.receiver() for the normal receive loop.
+   Complete every external decode with finish_access_unit(unit, success).
+   Use set_tally on changes and periodically. Read the combined program and
+   preview flags with publisher.tally(). Send small, replaceable state with
+   send_metadata and drain it with take_metadata. Refresh state after rekey.
+   Control updates are best effort. Keep polling while idle.
+6. For a separate preview use preview_nv12 on alternate 1080p60 NV12 frames
+   with a reusable Preview buffer. Retain the source PTS. For 48 kHz stereo
+   LPCM16 use 800 sample pairs per main picture or 1600 per preview picture.
+   Opus packets come from the application. pop_timed_audio_for also returns
+   the local assembly instant for diagnostics.
+
+See ../crates/prism-hw/examples/qualify_live.rs for the two roles. Its
+temporary public-key rendezvous is specific to isolated Actions runners.

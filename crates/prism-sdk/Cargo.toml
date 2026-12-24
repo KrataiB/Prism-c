@@ -11,6 +11,7 @@ name = "prism_sdk"
 
 [features]
 default = []
+discovery = ["prism-platform/discovery"]
 jpegxs = ["dep:oxideav-jpegxs"]
 
 [dependencies]

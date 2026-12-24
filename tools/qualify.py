@@ -1,0 +1,324 @@
+"""Run synthetic SDK endpoints in Actions. Only aggregate measurements go to stdout."""
+import argparse
+import heapq
+import select
+import socket
+from collections import Counter
+import json
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+WIRE_LIMIT = {"studio":150, "studio225":150, "avc":62, "hevc":50, "preview":3}
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def rows(path, tag, summary):
+    previous = -1
+    with path.open() as trace:
+        for line in trace:
+            key, *fields = line.split()
+            numbers = list(map(int, fields))
+            if key == tag:
+                require(numbers[0] > previous, "nonmonotonic or duplicate frame")
+                previous = numbers[0]
+                yield numbers
+            elif key == "S":
+                summary[tag] = numbers
+            elif key == "L":
+                summary[key] = numbers
+            else:
+                raise ValueError("unexpected trace record")
+
+
+def percentile(hist, p):
+    target = (sum(hist.values()) * p + 99) // 100
+    for bucket, freq in sorted(hist.items()):
+        target -= freq
+        if target <= 0:
+            return bucket
+    raise ValueError("no measurements")
+
+
+def summarize(folder, options):
+    # Merge ordered logs in bounded memory, even for a 72-hour run.
+    fps = 30 if options.mode == "preview" else 60
+    live = options.mode in WIRE_LIMIT
+    audio = Counter()
+    missing_audio = 0
+    summary = {}
+    received = rows(folder / "rx.trace", "R", summary)
+    current = next(received, None)
+    sent = matched = late = repaired = total = dropped = jitter = 0
+    sdk, scheduled, enc, dec = (Counter() for _ in range(4))
+    first = last = None
+    max_bucket = 1_000_000  # Saturate at one second to bound histogram memory.
+    for index, at, lag, size, encode, drops, delay in rows(folder / "tx.trace", "T", summary):
+        require(index == sent, "incomplete send trace")
+        sent += 1
+        result = None
+        if current is not None and current[0] == index:
+            result = current
+            current = next(received, None)
+        if index < 120:
+            continue
+        if first is None:
+            first = at
+        require(last is None or at >= last, "sender clock moved backwards")
+        last = at
+        total += size
+        dropped += drops
+        jitter = max(jitter, delay)
+        enc[min(max_bucket, (encode + 999) // 1000)] += 1
+        if result is not None:
+            _, end, decode, repairs, *timing = result
+            if live:
+                require(len(timing) == 1, "missing audio trace")
+                if timing[0] < 0:
+                    missing_audio += 1
+                else:
+                    audio[min(max_bucket, timing[0])] += 1
+            elapsed = end - at
+            require(elapsed >= -options.skew_us * 1000, "invalid clock alignment")
+            # Use the conservative end of the supplied clock-error interval.
+            elapsed += options.skew_us * 1000
+            sdk[min(max_bucket, (elapsed + 999) // 1000)] += 1
+            scheduled[min(max_bucket, (elapsed + lag + 999) // 1000)] += 1
+            dec[min(max_bucket, (decode + 999) // 1000)] += 1
+            repaired += repairs
+            matched += 1
+            late += int((elapsed + lag) * fps > 1_000_000_000)
+    require(current is None and sent == options.frames + 120, "inconsistent endpoint traces")
+    require(last > first, "invalid trial duration")
+    if not matched:
+        print(json.dumps(dict(revision=os.environ["GITHUB_SHA"], mode=options.mode,
+                              profile=options.profile, loss=options.loss, impairment=getattr(options,"impairment",None),
+                              frames=options.frames, received=0, missed=options.frames,
+                              binary_bytes=options.binary.stat().st_size,
+                              media_mbps=total*8*fps/options.frames/1e6, sdk_us=None)), flush=True)
+        return ["no deliveries"] if options.gate or not (options.loss or getattr(options,"impairment",None)) else []
+    for role in ("T", "R"):
+        used, start_rss, end_rss = summary[role]
+        require(used > 0 and end_rss >= start_rss > 0, "resource sample unavailable")
+    cpu, initial, peak = [sum(v) for v in zip(summary["T"], summary["R"], strict=True)]
+    expired, evicted, hits, rekeys = summary["L"]
+    duration = (last - first) / 1e9 + 1/fps
+    missed = late + options.frames - matched
+    metrics = dict(revision=os.environ["GITHUB_SHA"], mode=options.mode,
+                   profile=options.profile, streams=options.streams, viewers=options.viewers, loss=options.loss,
+                   audio_ready_p99_us=percentile(audio,99) if audio else None,
+                   missing_audio=missing_audio,
+                   impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
+                   path="loopback" if options.role == "both" else "lan",
+                   clock_error_us=options.skew_us, stream=folder.name,
+                   frames=options.frames, received=matched, missed=missed,
+                   delivered_fps=matched/duration, expired=expired, evicted=evicted,
+                   repaired_strips=repaired, recycled=hits, rekeys=rekeys,
+                   injected_drops=dropped, max_jitter_us=jitter,
+                   media_mbps=total * 8 * fps / options.frames / 1e6,
+                   cpu_cores=cpu/1e6/duration, peak_rss_mib=peak/2**20,
+                   tx_cpu_cores=summary["T"][0]/1e6/duration,
+                   rx_cpu_cores=summary["R"][0]/1e6/duration,
+                   tx_peak_mib=summary["T"][2]/2**20,
+                   rx_peak_mib=summary["R"][2]/2**20,
+                   peak_growth=peak/initial-1 if initial else None,
+                   binary_bytes=options.binary.stat().st_size,
+                   sdk_us=[percentile(sdk, p) for p in (50, 95, 99)],
+                   scheduled_p99_us=percentile(scheduled, 99),
+                   encode_p95_us=percentile(enc, 95), decode_p95_us=percentile(dec, 95))
+    print(json.dumps(metrics, sort_keys=True), flush=True)
+    if options.gate:
+        checks = {
+            "throughput": matched == options.frames and matched/duration >= fps*0.999,
+            "deadlines": missed * 1000 < options.frames,
+            "sdk_latency": all(x <= y for x, y in zip(metrics["sdk_us"], (8000,12000,16667))),
+            "bandwidth": not live or 0 < metrics["media_mbps"] <= WIRE_LIMIT[options.mode],
+            "audio": not live or (bool(audio) and missing_audio == 0 and metrics["audio_ready_p99_us"] <= 20000),
+            "memory": initial > 0 and peak <= 80*2**20 and peak <= 1.05*initial,
+            "cpu": 0 < metrics["cpu_cores"] <= 1.5,
+            "rotation": options.frames <= 24*3600*fps or rekeys > 0,
+        }
+        return [key for key, passed in checks.items() if not passed]
+    return []
+
+
+def wait(path, timeout=600):
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        require(time.monotonic() < deadline, "other lab endpoint did not finish")
+        time.sleep(1)
+
+
+class Impairment:
+    """Single-pair loopback experiment. Forward opaque datagrams without logging them."""
+
+    def __init__(self, kind):
+        self.kind = kind
+        self.count = self.affected = 0
+        self.pending = []
+        self.client = self.server = None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024**2)
+        self.sock.setblocking(False)
+
+    def delay(self, packet):
+        if len(packet) < 24 or packet[:2] != b"P2" or packet[2] >> 4 not in (1, 2, 3):
+            return 0
+        self.count += 1
+        if self.kind == "burst" and (self.count - 1) % 500 < 5:
+            self.affected += 1
+            return -1
+        if self.kind == "reorder" and self.count % 20 == 0:
+            self.affected += 1
+            return 0.001
+        if self.kind == "jitter":
+            self.affected += 1
+            return ((self.count // 32) % 9) * 0.00025
+        return 0
+
+    def step(self, folder):
+        if self.server is None:
+            path = folder / "ready"
+            if not path.exists():
+                time.sleep(.001)
+                return
+            ip, port = path.read_text().split(":")
+            require(ip == "127.0.0.1", "loopback required")
+            self.server = (ip, int(port))
+        now = time.monotonic()
+        while self.pending and self.pending[0][0] <= now:
+            _, _, packet, dest = heapq.heappop(self.pending)
+            self.sock.sendto(packet, dest)
+        timeout = max(0, self.pending[0][0] - now) if self.pending else .005
+        if not select.select([self.sock], [], [], timeout)[0]:
+            return
+        packet, peer = self.sock.recvfrom(65535)
+        if self.client is None and peer != self.server:
+            self.client = peer
+        if peer not in (self.client, self.server):
+            return
+        dest = self.client if peer == self.server else self.server
+        delay = self.delay(packet)
+        if delay > 0:
+            require(len(self.pending) < 4096, "relay saturated")
+            heapq.heappush(self.pending, (time.monotonic() + delay, self.count, packet, dest))
+        elif delay == 0:
+            self.sock.sendto(packet, dest)
+
+
+def run(args, base, temp):
+    roles = ("rx", "tx") if args.role == "both" else (args.role,)
+    children = []
+    env = os.environ.copy()
+    env.pop("PRISM_TEST_RELAY", None)
+    relay = Impairment(args.impairment) if args.impairment else None
+    if relay:
+        env["PRISM_TEST_RELAY"] = str(relay.sock.getsockname()[1])
+    try:
+        paths=args.streams*args.viewers
+        for i in range(paths):
+            (base / str(i)).mkdir(parents=True, exist_ok=True)
+        for i in range(paths):
+            folder = base / str(i)
+            for role in roles:
+                if role == "tx" and args.viewers > 1 and i:
+                    continue
+                path = temp / f"{i}-{role}"
+                with path.open("wb") as output:
+                    cmd = [args.binary, role, args.mode, folder,
+                           f"{args.ip}:{5290+i if args.role != 'both' else 0}",
+                           str(args.frames + 120), str(args.loss), str(paths)]
+                    if args.mode in WIRE_LIMIT:
+                        cmd.append(str(args.viewers))
+                    children.append((subprocess.Popen(cmd, stdout=output, env=env), path, folder, role))
+        deadline = time.monotonic() + 600 + args.frames / (15 if args.mode=="preview" else 30)
+        while any(child.poll() is None for child, *_ in children):
+            require(time.monotonic() < deadline, "experiment timeout")
+            require(all(c.poll() in (None,0) for c,*_ in children), "endpoint failed")
+            if relay:
+                relay.step(base / "0")
+            else:
+                time.sleep(.2)
+        if relay:
+            require(relay.affected > 0, "impairment not exercised")
+            args.affected = relay.affected
+        for child, path, folder, role in children:
+            require(child.returncode == 0, "endpoint failed")
+            shutil.copyfile(path, folder / (role + ".pending"))
+            (folder / (role + ".pending")).rename(folder / (role + ".trace"))
+        if "rx" in roles:
+            failures = []
+            if args.viewers>1:
+                wait(base / "0" / "tx.trace")
+            for i in range(paths):
+                folder = base / str(i)
+                if args.viewers>1 and i:
+                    shutil.copyfile(base / "0" / "tx.trace",folder / "tx.trace")
+                wait(folder / "tx.trace")
+                failures.extend(summarize(folder,args))
+            require(not failures, f"failed gates {failures}")
+    finally:
+        if relay:
+            relay.sock.close()
+        for child, *_ in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+
+if __name__ == "__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("binary",type=Path)
+    parser.add_argument("mode",choices=(*WIRE_LIMIT,"i422","nv12"))
+    parser.add_argument("--profile", default="release")
+    parser.add_argument("--role",choices=("rx","tx","both"),default="both")
+    parser.add_argument("--frames",type=int,default=10800)
+    parser.add_argument("--streams",type=int,choices=range(1,7),default=1)
+    parser.add_argument("--viewers",type=int,choices=range(1,5),default=1)
+    parser.add_argument("--loss",type=float,default=0)
+    parser.add_argument("--impairment",choices=("burst","reorder","jitter"))
+    parser.add_argument("--gate",action="store_true")
+    args=parser.parse_args()
+    require(os.environ.get("GITHUB_ACTIONS")=="true","Actions only")
+    require(not args.impairment or (args.role=="both" and args.viewers==args.streams==1 and not args.gate and not args.loss),
+            "impairments run only in a diagnostic loopback trial")
+    require(args.viewers==1 or (args.streams==1 and args.mode in WIRE_LIMIT and args.loss==0),
+            "fanout requires one clean subscription source")
+    require(2 <= args.frames <= 72*3600*60 and 0 <= args.loss < 1,"invalid workload")
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as stage:
+        temp=Path(stage)
+        root=temp/"pair"
+        args.ip="127.0.0.1"
+        args.skew_us=0
+        if args.role!="both":
+            import ipaddress
+            args.ip=ipaddress.IPv4Address(os.environ["PRISM_TX_IP" if args.mode in WIRE_LIMIT else "PRISM_RX_IP"])
+            require(not args.ip.is_loopback and not args.ip.is_unspecified,"LAN address required")
+            args.skew_us=int(os.environ["PRISM_CLOCK_ERROR_US"])
+            require(0 < args.skew_us <= 500,"lab clock error bound required")
+            share=Path(os.environ["PRISM_LAB_ROOT"])
+            require(share.is_absolute() and share.is_dir(),"isolated lab share required")
+            root=share/("run-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
+            root.mkdir(exist_ok=True)
+            identity=json.dumps([os.environ["GITHUB_SHA"],args.mode,args.frames,args.streams,args.viewers,
+                                 args.profile,str(args.ip),args.skew_us,args.loss])
+            pending=root/(args.role+".tmp")
+            pending.write_text(identity)
+            pending.rename(root/(args.role+".json"))
+            peer=root/("rx.json" if args.role=="tx" else "tx.json")
+            wait(peer)
+            require(peer.read_text()==identity,"endpoints disagree on revision or workload")
+        try:
+            run(args,root,temp)
+        finally:
+            if args.role=="rx" and root.exists():
+                shutil.rmtree(root)

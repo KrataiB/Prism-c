@@ -9,6 +9,12 @@ description = "Optional hardware codec adapter for Prism (VideoToolbox, Media Fo
 [lib]
 name = "prism_hw"
 
+[features]
+studio = ["prism-sdk/jpegxs"]
+
+[dev-dependencies]
+prism-platform.workspace = true
+
 [dependencies]
 prism-sdk.workspace = true
 
@@ -21,6 +27,8 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

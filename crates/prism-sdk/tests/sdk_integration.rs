@@ -1085,3 +1085,136 @@ fn software_codec_delivers_every_frame_with_the_default_budget() {
         "send durations and reports: {reports:?}; receiver stats: {stats:?}"
     );
 }
+
+#[test]
+fn live_receiver_reuses_i422_storage_across_rekey() {
+    let (tx, tx_pub, rx, rx_pub) = identities();
+    let codec = CodecKind::Lossless;
+    let bound = Receiver::bind(StreamConfig::default_1080p60(
+        loopback(0),
+        rx,
+        tx_pub,
+        codec,
+    ))
+    .unwrap();
+    let mut cfg = StreamConfig::default_1080p60(loopback(0), tx, rx_pub, codec);
+    cfg.peer_addr = Some(loopback(bound.local_port().unwrap()));
+    let (ack, done) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
+        let mut receiver = bound.accept().unwrap();
+        receiver.set_live_deadline(Duration::from_secs(2)).unwrap();
+        assert!(receiver.set_live_deadline(Duration::ZERO).is_err());
+        let first = receiver.recv_frame_buffer(5000).unwrap().unwrap();
+        assert!(first.is_complete());
+        assert_eq!(
+            first.frame.as_bytes(),
+            VideoFrame::synthetic_1080p(0).to_tight_i422()
+        );
+        let ptr = first.frame.as_bytes().as_ptr();
+        receiver.recycle_frame_buffer(first.frame).unwrap();
+        ack.send(()).unwrap();
+        let second = receiver.recv_frame_buffer(5000).unwrap().unwrap();
+        assert_eq!(second.frame.as_bytes().as_ptr(), ptr);
+        assert_eq!(
+            second.frame.as_bytes(),
+            VideoFrame::synthetic_1080p(1).to_tight_i422()
+        );
+        assert_eq!((second.frame_id, second.pts_90khz), (1, 1500));
+        assert_eq!(receiver.live_stats().expired_frames, 0);
+        assert_eq!(receiver.live_stats().rekeys, 1);
+        assert_eq!(receiver.live_stats().pool_hits, 1);
+        assert_eq!(receiver.stats().strips_completed, 18);
+    });
+    let mut sender = Sender::connect(cfg).unwrap();
+    let sid = sender.session_id().unwrap();
+    sender.send_frame(&VideoFrame::synthetic_1080p(0)).unwrap();
+    done.recv_timeout(Duration::from_secs(8)).unwrap();
+    sender.request_rekey().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while sender.session_id().unwrap() == sid {
+        assert!(std::time::Instant::now() < until);
+        sender.poll_feedback().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    sender.send_frame(&VideoFrame::synthetic_1080p(1)).unwrap();
+    handle.join().unwrap();
+}
+
+#[cfg(all(feature = "jpegxs", not(debug_assertions)))]
+#[test]
+fn studio_enforces_frame_budget_and_keeps_pts() {
+    let (tx, tx_pub, rx, rx_pub) = identities();
+    let codec = CodecKind::JpegXs(prism_sdk::JpegXsConfig::default());
+    let bound = Receiver::bind(StreamConfig::default_1080p60(
+        loopback(0),
+        rx,
+        tx_pub,
+        codec,
+    ))
+    .unwrap();
+    let mut cfg = StreamConfig::default_1080p60(loopback(0), tx, rx_pub, codec);
+    cfg.peer_addr = Some(loopback(bound.local_port().unwrap()));
+    let handle = thread::spawn(move || {
+        let mut receiver = bound.accept().unwrap();
+        receiver.set_frame_policy(
+            prism_sdk::FramePolicy::DropIncomplete,
+            Duration::from_secs(10),
+        );
+        for id in 0..2 {
+            let got = receiver.recv_frame(20000).unwrap().unwrap();
+            assert!(got.is_complete());
+            assert_eq!((got.frame_id, got.pts_90khz), (id, id * 1500));
+            assert_eq!(got.frame.y.len(), 1920 * 1080);
+        }
+    });
+    let mut sender = Sender::connect(cfg).unwrap();
+    assert!(sender.enable_studio(0).is_err());
+    assert!(sender.enable_studio(250_001).is_err());
+    // At MTU 1390, the nine strips need 168 or 184 DATA packets plus
+    // 25 full G8 parity packets. Each adds 24 + 16 + 8 + 20 bytes.
+    for (id, budget, packets, wire_bytes) in
+        [(0, 225_000, 193, 272_874), (1, 250_000, 209, 298_962)]
+    {
+        let before = sender.stats().wire_payload_bytes;
+        sender.enable_studio(budget).unwrap();
+        let report = sender.send_frame(&VideoFrame::synthetic_1080p(id)).unwrap();
+        assert_eq!(report.coded_bytes, budget);
+        assert_eq!(report.packets_sent, packets);
+        assert_eq!(
+            sender.stats().wire_payload_bytes - before + 28 * packets,
+            wire_bytes
+        );
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn negotiated_audio_follows_video_timestamp_wrap() {
+    use prism_sdk::AudioCodec;
+    let (tx, tx_pub, rx, rx_pub) = identities();
+    let codec = CodecKind::Lossless;
+    let bound = Receiver::bind_with_audio(StreamConfig::default_1080p60(
+        loopback(0),
+        rx,
+        tx_pub,
+        codec,
+    ))
+    .unwrap();
+    let mut cfg = StreamConfig::default_1080p60(loopback(0), tx, rx_pub, codec);
+    cfg.peer_addr = Some(loopback(bound.local_port().unwrap()));
+    let handle = thread::spawn(move || {
+        let mut receiver = bound.accept().unwrap();
+        let received = receiver.recv_frame(5000).unwrap().unwrap();
+        assert!(receiver.pop_audio_for(u32::MAX - 1000, 90).is_none());
+        let sound = receiver.pop_audio_for(received.pts_90khz, 90).unwrap();
+        assert_eq!(sound.pts_90khz, 20);
+        assert_eq!(sound.data, vec![0; 1920]);
+        assert!(receiver.pop_audio_for(20, 90).is_none());
+    });
+    let mut sender = Sender::connect_with_audio(cfg).unwrap();
+    sender
+        .send_audio(AudioCodec::Lpcm16, 20, &[0; 1920])
+        .unwrap();
+    sender.send_frame(&VideoFrame::synthetic_1080p(0)).unwrap();
+    handle.join().unwrap();
+}

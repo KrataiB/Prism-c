@@ -373,41 +373,8 @@ impl VideoCodec for JpegXsCodec {
         strip: lossless::Strip<'_>,
         out: &mut Vec<u8>,
     ) -> Result<usize> {
-        use oxideav_jpegxs::{
-            EncodeOptions, JpegXsImage, JpegXsPixelFormat, Plane, Quantizer, Weights,
-        };
-        let w = usize::from(strip.width);
-        let cw = w / 2;
-        let h = usize::from(strip.height);
-        let mut y = Vec::with_capacity(h * w);
-        let mut u = Vec::with_capacity(h * cw);
-        let mut v = Vec::with_capacity(h * cw);
-        for r in 0..h {
-            y.extend_from_slice(&strip.y[r * strip.y_stride..][..w]);
-            u.extend_from_slice(&strip.u[r * strip.u_stride..][..cw]);
-            v.extend_from_slice(&strip.v[r * strip.v_stride..][..cw]);
-        }
-        let img = JpegXsImage::new(
-            u32::from(strip.width),
-            u32::from(strip.height),
-            JpegXsPixelFormat::Yuv422P,
-            vec![Plane::new(w, y), Plane::new(cw, u), Plane::new(cw, v)],
-        )
-        .map_err(|e| SdkError::Codec(e.to_string()))?;
-        let opts = EncodeOptions::default()
-            .with_quantization(self.cfg.quantization)
-            .with_levels(Some(self.cfg.levels_x), Some(self.cfg.levels_y))
-            .with_weights(Weights::AnnexH)
-            .with_quantizer(Quantizer::Uniform);
-        let encoded =
-            oxideav_jpegxs::encode(&img, &opts).map_err(|e| SdkError::Codec(e.to_string()))?;
-        if encoded.len() > self.max_strip_size() as usize {
-            return Err(SdkError::Codec(
-                "JPEG XS strip exceeds max_strip_size".to_owned(),
-            ));
-        }
-        out.clear();
-        out.extend_from_slice(&encoded);
+        let image = Self::prepare(strip)?;
+        *out = self.compress(&image, None)?;
         Ok(out.len())
     }
 
@@ -418,27 +385,154 @@ impl VideoCodec for JpegXsCodec {
         width: u16,
         data: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-        let img = oxideav_jpegxs::decode(data).map_err(|e| SdkError::Codec(e.to_string()))?;
+        use oxideav_jpegxs::{DecodeOptions, JpegXsPixelFormat, decode_with};
+        let limits = DecodeOptions::default()
+            .with_max_width(Some(u32::from(width)))
+            .with_max_height(Some(u32::from(geom.height)))
+            .with_max_bytes(Some(u64::from(self.max_strip_size())));
+        let img = decode_with(data, &limits).map_err(|e| SdkError::Codec(e.to_string()))?;
         let w = usize::from(width);
-        let cw = w / 2;
         let h = usize::from(geom.height);
         if img.width() != u32::from(width)
             || img.height() != u32::from(geom.height)
+            || img.format != JpegXsPixelFormat::Yuv422P
+            || img.bit_depth != 8
             || img.planes.len() != 3
         {
-            return Err(SdkError::Codec(
-                "decoded JPEG XS geometry mismatch".to_owned(),
-            ));
+            return Err(SdkError::Codec("decoded JPEG XS layout mismatch".into()));
         }
-        let mut y = Vec::with_capacity(h * w);
-        let mut u = Vec::with_capacity(h * cw);
-        let mut v = Vec::with_capacity(h * cw);
-        for r in 0..h {
-            y.extend_from_slice(&img.planes[0].data[r * img.planes[0].stride..][..w]);
-            u.extend_from_slice(&img.planes[1].data[r * img.planes[1].stride..][..cw]);
-            v.extend_from_slice(&img.planes[2].data[r * img.planes[2].stride..][..cw]);
+        let mut planes = img.planes.into_iter();
+        let mut take = |row: usize| -> Result<Vec<u8>> {
+            let plane = planes
+                .next()
+                .ok_or(SdkError::InvalidConfig("missing JPEG XS plane"))?;
+            if plane.stride < row || plane.rows() != h {
+                return Err(SdkError::Codec("invalid JPEG XS stride".into()));
+            }
+            if plane.stride == row && plane.data.len() == h * row {
+                return Ok(plane.data);
+            }
+            let mut data = Vec::with_capacity(h * row);
+            for bytes in plane.data.chunks_exact(plane.stride) {
+                data.extend_from_slice(&bytes[..row]);
+            }
+            Ok(data)
+        };
+        Ok((take(w)?, take(w / 2)?, take(w / 2)?))
+    }
+}
+
+#[cfg(feature = "jpegxs")]
+impl JpegXsCodec {
+    pub(crate) fn prepare(strip: lossless::Strip<'_>) -> Result<oxideav_jpegxs::JpegXsImage> {
+        use oxideav_jpegxs::{JpegXsImage, JpegXsPixelFormat, Plane};
+        let w = usize::from(strip.width);
+        let h = usize::from(strip.height);
+        let copy = |samples: &[u8], stride: usize, row: usize| -> Result<Plane> {
+            if row == 0
+                || h == 0
+                || stride < row
+                || (h - 1)
+                    .checked_mul(stride)
+                    .and_then(|n| n.checked_add(row))
+                    .is_none_or(|n| n > samples.len())
+            {
+                return Err(SdkError::InvalidConfig("invalid JPEG XS input plane"));
+            }
+            if row == stride {
+                return Ok(Plane::new(row, samples[..row * h].to_vec()));
+            }
+            let mut data = Vec::with_capacity(row * h);
+            for line in samples.chunks(stride).take(h) {
+                data.extend_from_slice(&line[..row]);
+            }
+            Ok(Plane::new(row, data))
+        };
+        JpegXsImage::new(
+            u32::from(strip.width),
+            u32::from(strip.height),
+            JpegXsPixelFormat::Yuv422P,
+            vec![
+                copy(strip.y, strip.y_stride, w)?,
+                copy(strip.u, strip.u_stride, w / 2)?,
+                copy(strip.v, strip.v_stride, w / 2)?,
+            ],
+        )
+        .map_err(|e| SdkError::Codec(e.to_string()))
+    }
+
+    // Try the previous strip quantizer once. Overshoots and unpaddable
+    // residues go through the original rate allocator. Never truncate a stream.
+    pub(crate) fn live_strip(
+        self,
+        img: &oxideav_jpegxs::JpegXsImage,
+        target: usize,
+        hint: &std::sync::atomic::AtomicU8,
+    ) -> Result<Vec<u8>> {
+        use oxideav_jpegxs::{EncodeOptions, Profile, Quantizer, signalling};
+        use std::sync::atomic::Ordering;
+        let q = hint.load(Ordering::Relaxed).clamp(1, 4);
+        let profile = Profile::Main422_10;
+        let options = EncodeOptions::default()
+            .with_profile(Some(profile))
+            .with_levels(Some(5), Some(1))
+            .with_quantization(q)
+            .with_quantizer(Quantizer::Uniform);
+        if let Ok(mut data) = oxideav_jpegxs::encode(img, &options) {
+            let next =
+                if data.len() > target || (1..=5).contains(&target.saturating_sub(data.len())) {
+                    (q + 1).min(4)
+                } else if data.len() * 4 < target * 3 {
+                    q.saturating_sub(1).max(1)
+                } else {
+                    q
+                };
+            hint.store(next, Ordering::Relaxed);
+            if data.len() <= target
+                && target <= self.max_strip_size() as usize
+                && signalling::pad_to_size(&mut data, target).is_ok()
+            {
+                let level = signalling::pick_level(img.width(), img.height());
+                let sub = signalling::pick_sublevel(target, level, profile);
+                if signalling::declare_level_sublevel(&mut data, level, sub).is_ok()
+                    && signalling::declare_cbr(&mut data).is_ok()
+                    && data.len() == target
+                {
+                    return Ok(data);
+                }
+            }
         }
-        Ok((y, u, v))
+        self.compress(img, Some(target))
+    }
+
+    pub(crate) fn compress(
+        self,
+        img: &oxideav_jpegxs::JpegXsImage,
+        target: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        use oxideav_jpegxs::{EncodeOptions, Profile, Quantizer, Weights};
+        let opts = if let Some(bytes) = target {
+            // Subsampled CBR requires a named profile. Main 422 admits one vertical level.
+            EncodeOptions::default()
+                .with_profile(Some(Profile::Main422_10))
+                .with_levels(Some(5), Some(1))
+                .with_target_bytes(Some(bytes))
+                .with_quantizer(Quantizer::Uniform)
+        } else {
+            EncodeOptions::default()
+                .with_quantization(self.cfg.quantization)
+                .with_levels(Some(self.cfg.levels_x), Some(self.cfg.levels_y))
+                .with_weights(Weights::AnnexH)
+                .with_quantizer(Quantizer::Uniform)
+        };
+        let encoded =
+            oxideav_jpegxs::encode(img, &opts).map_err(|e| SdkError::Codec(e.to_string()))?;
+        if encoded.len() > self.max_strip_size() as usize
+            || target.is_some_and(|n| encoded.len() != n)
+        {
+            return Err(SdkError::Codec("JPEG XS strip outside byte budget".into()));
+        }
+        Ok(encoded)
     }
 }
 

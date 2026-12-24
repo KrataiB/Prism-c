@@ -27,3 +27,20 @@ of the SDK and compared byte for byte in both transfer directions.
 The workflow at ../../.github/workflows/ci.yml runs the workspace tests and
 the independent verifier. Change expected bytes only for a deliberate format
 change or an update to the independent reference.
+
+Studio uses deterministic moving 1080p bars with diagonal luma detail,
+seeded low-amplitude noise and a high-contrast grid in
+../../crates/prism-sdk/tests/studio_quality.rs. Constant black and white
+images give independent metric checks. sdk_integration.rs uses two literal
+G8 packet counts and a fragmented silent LPCM16 block near PTS wrap.
+The Actions driver alternates the first two synthetic pictures and samples
+every other chroma row for NV12. ../../tools/test-qualification.py supplies
+handwritten timing records with clock uncertainty, drops and duplicates.
+
+live.rs uses disposable per-viewer identities, synthetic payloads, LPCM16
+zero samples and a three-byte opaque Opus packet. live_profiles.rs uses
+minimal NAL headers for parser boundaries only. live_interop.rs generates
+41 testsrc2 NV12 pictures with FFmpeg and sends each complete x264 or x265
+access unit through Prism. The independent decoder checks geometry, frame
+count, frame types and profile. Hardware comparison uses the same source
+and the same 8x8 SSIM-Y definition. Temporary media stays in memory.

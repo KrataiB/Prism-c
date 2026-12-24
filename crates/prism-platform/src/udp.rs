@@ -79,7 +79,13 @@ pub enum RecvOutcome {
     Datagram { len: usize, from: Address },
 }
 
-const BATCH_SIZE: usize = if cfg!(target_os = "linux") { 16 } else { 1 };
+const BATCH_SIZE: usize = if cfg!(target_os = "linux") {
+    16
+} else if cfg!(target_os = "macos") {
+    8
+} else {
+    1
+};
 
 /// Caller-owned scratch space for a bounded batch of UDP receives.
 /// A payload borrow is valid until the next mutable operation on the batch.
@@ -364,7 +370,7 @@ impl Socket {
 
     /// Waits up to `timeout_ms` for the first datagram, then drains immediately
     /// available packets into the batch. Zero polls. A timeout leaves the batch
-    /// empty. The portable implementation receives one datagram per call.
+    /// empty. Linux uses recvmmsg. macOS drains queued packets with MSG_DONTWAIT.
     ///
     /// # Errors
     /// [`Status::State`] if unread outcomes remain, or [`Status::Io`] on a socket error.
@@ -382,6 +388,15 @@ impl Socket {
             if outcome != RecvOutcome::Timeout {
                 batch.outcomes[0] = outcome;
                 batch.len = 1;
+                #[cfg(target_os = "macos")]
+                for index in 1..BATCH_SIZE {
+                    let next = self.receive_flags(&mut batch.buffers[index], libc::MSG_DONTWAIT)?;
+                    if next == RecvOutcome::Timeout {
+                        break;
+                    }
+                    batch.outcomes[index] = next;
+                    batch.len += 1;
+                }
             }
         }
         Ok(())
@@ -468,6 +483,14 @@ impl Socket {
     ) -> Result<RecvOutcome, Status> {
         self.configure_wait(timeout_ms)?;
 
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_TRUNC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        self.receive_flags(buf, flags)
+    }
+
+    fn receive_flags(&self, buf: &mut [u8], in_flags: i32) -> Result<RecvOutcome, Status> {
         let buf_len = buf.len();
         // `std::net::UdpSocket::recv_from` cannot expose `msg_flags`
         // (`MSG_TRUNC`), so every platform calls
@@ -482,10 +505,6 @@ impl Socket {
         let sock_ref = socket2::SockRef::from(&self.inner);
         // Linux requires input MSG_TRUNC to report the full wire length; on
         // macOS/BSD and Windows the kernel sets the output msg_flags instead.
-        #[cfg(target_os = "linux")]
-        let in_flags = libc::MSG_TRUNC;
-        #[cfg(not(target_os = "linux"))]
-        let in_flags = 0;
         let res = sock_ref
             .recv_from_vectored_with_flags(&mut bufs, in_flags)
             .map(|(len, flags, addr)| {
@@ -608,7 +627,7 @@ mod tests {
             tx.send(dst, b"b").unwrap();
 
             let mut batch = ReceiveBatch::new(16).unwrap();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 rx.fill_batch(&mut batch, 100).unwrap();
                 assert_eq!(batch.len, 4);

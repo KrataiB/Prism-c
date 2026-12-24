@@ -1,0 +1,358 @@
+//! Actions-only synthetic source and subscriber. Private per-run rendezvous.
+//! A single capture loop shares coded pictures across up to four UDP sessions.
+use prism_hw::{LiveEncoder, LiveEncoderConfig as Mode};
+use prism_platform::process::{cpu_time_us, peak_rss_bytes};
+use prism_sdk::{
+    AudioCodec, CodecKind, FrameBuffer, KeyIdentity, Publisher, SdkError, StreamConfig,
+    Subscription, Tally, VideoFrame, parse_public_key_hex,
+};
+use std::io::{BufWriter, Write};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, fs, thread};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn timestamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+fn publish(root: &Path, name: &str, value: &str) -> Result<()> {
+    let tmp = root.join(format!("{name}.partial"));
+    fs::write(&tmp, value)?;
+    fs::rename(tmp, root.join(name))?;
+    Ok(())
+}
+fn wait(root: &Path, name: &str) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        match fs::read_to_string(root.join(name)) {
+            Ok(value) => return Ok(value),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("lab rendezvous timeout".into())
+}
+
+#[derive(Clone, Copy)]
+struct Trial {
+    mode: Option<Mode>,
+    codec: CodecKind,
+    fps: u32,
+    count: u32,
+    address: SocketAddr,
+    loss: f64,
+    paths: u32,
+    #[cfg(feature = "studio")]
+    bytes: usize,
+}
+
+impl Trial {
+    fn config(self, dir: &Path, tx: bool, port: u16) -> Result<StreamConfig> {
+        let local = KeyIdentity::generate()?;
+        let (own, other) = if tx { ("tx", "rx") } else { ("rx", "tx") };
+        publish(dir, own, &local.public_hex())?;
+        let peer = parse_public_key_hex(&wait(dir, other)?)?;
+        let addr = if tx {
+            SocketAddr::new(self.address.ip(), port)
+        } else {
+            "0.0.0.0:0".parse()?
+        };
+        let mut cfg = StreamConfig::default_1080p60(addr, local, peer, self.codec);
+        if let Some(mode) = self.mode {
+            cfg.width = mode.format().width;
+            cfg.height = mode.format().height;
+            cfg.fps_num = mode.format().fps_num;
+        }
+        cfg.pacing_mbps = Some(prism_sdk::recovery::stream_budget_mbps(1000, self.paths)?);
+        if tx {
+            cfg.drop_rate = self.loss;
+        } else {
+            cfg.peer_addr = Some(wait(dir, "ready")?.parse()?);
+            if let Ok(port) = env::var("PRISM_TEST_RELAY") {
+                cfg.peer_addr = Some(SocketAddr::from(([127, 0, 0, 1], port.parse::<u16>()?)));
+            }
+        }
+        Ok(cfg)
+    }
+
+    fn pts(self, id: u32) -> u32 {
+        id.wrapping_mul(90_000 / self.fps)
+    }
+
+    fn send(self, root: &Path, viewers: usize, trace: &mut impl Write) -> Result<()> {
+        let mut encoder = self.mode.map(LiveEncoder::new).transpose()?;
+        let mut images = Vec::new();
+        let mut planar = Vec::new();
+        for i in 0..2 {
+            let mut frame = VideoFrame::synthetic_1080p(i);
+            if let Some(mode) = self.mode {
+                let mut image = FrameBuffer::blank(mode.format(), 0)?;
+                let (y, uv) = image.planes_mut();
+                let step = if mode == Mode::Preview { 3 } else { 1 };
+                for (out, &sample) in y
+                    .chunks_exact_mut(usize::from(mode.format().width))
+                    .zip(frame.y.chunks_exact(1920).step_by(step))
+                    .flat_map(|(dest, src)| dest.iter_mut().zip(src.iter().step_by(step)))
+                {
+                    *out = sample.clamp(16, 235);
+                }
+                uv.fill(128);
+                images.push(image);
+            } else {
+                frame.pts_90khz = 0;
+                planar.push(frame);
+            }
+        }
+        let mut publisher = Publisher::new();
+        for viewer in 0..viewers {
+            let folder = if viewers == 1 {
+                root.to_owned()
+            } else {
+                root.parent().unwrap().join(viewer.to_string())
+            };
+            let port = if self.address.port() == 0 {
+                0
+            } else {
+                self.address.port() + viewer as u16
+            };
+            let cfg = self.config(&folder, true, port)?;
+            let bound = Publisher::bind(cfg, true)?;
+            let addr = SocketAddr::new(self.address.ip(), bound.local_port()?);
+            publish(&folder, "ready", &addr.to_string())?;
+            publisher.attach(bound.accept()?)?;
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while !publisher.stats().all(|v| v.tally.program) {
+            assert!(Instant::now() < end, "missing tally");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(publisher.send_metadata(b"prism-live")?, viewers);
+        let silence: Arc<[u8]> = vec![0; 192_000 / self.fps as usize].into();
+        let mut cpu = 0;
+        let mut rss = 0;
+        let start = Instant::now();
+        let mut last_bytes = 0;
+        let mut last_drops = 0;
+        for id in 0..self.count {
+            let due =
+                start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / u64::from(self.fps));
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+            if id == 120 {
+                cpu = cpu_time_us();
+                rss = peak_rss_bytes();
+            }
+            let late = due.elapsed().as_nanos();
+            let at = timestamp();
+            let pts = self.pts(id);
+            let slot = id as usize % 2;
+            let t0 = Instant::now();
+            let encode = if let Some(enc) = &mut encoder {
+                images[slot].set_pts_90khz(pts);
+                let unit = enc.encode(&images[slot], publisher.needs_idr())?;
+                let elapsed = t0.elapsed().as_nanos();
+                assert_eq!(
+                    publisher.send_audio(AudioCodec::Lpcm16, pts, Arc::clone(&silence))?,
+                    viewers
+                );
+                assert_eq!(
+                    publisher.send_access_unit(unit.data.into(), pts, unit.is_idr)?,
+                    viewers
+                );
+                elapsed
+            } else {
+                #[cfg(feature = "studio")]
+                {
+                    planar[slot].pts_90khz = pts;
+                    assert_eq!(
+                        publisher.send_audio(AudioCodec::Lpcm16, pts, Arc::clone(&silence))?,
+                        viewers
+                    );
+                    assert_eq!(publisher.send_studio(&planar[slot], self.bytes)?, viewers);
+                    t0.elapsed().as_nanos()
+                }
+                #[cfg(not(feature = "studio"))]
+                unreachable!()
+            };
+            // Only the measurement driver waits for counters. A blocked worker
+            // counts against the next deadline and cannot hide a missing picture.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if publisher.stats().all(|v| {
+                    assert!(!v.stopped && v.discarded == 0, "viewer dropped");
+                    v.sent > u64::from(id)
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "worker timeout");
+                thread::sleep(Duration::from_micros(50));
+            }
+            let stats = publisher.stats().next().unwrap().transport;
+            let bytes = stats.wire_payload_bytes + 28 * stats.packets_sent;
+            let jitter = publisher
+                .stats()
+                .map(|v| v.transport.last_jitter_us)
+                .max()
+                .unwrap();
+            writeln!(
+                trace,
+                "T {id} {at} {late} {} {encode} {} {jitter}",
+                bytes - last_bytes,
+                stats.packets_dropped - last_drops
+            )?;
+            last_bytes = bytes;
+            last_drops = stats.packets_dropped;
+        }
+        writeln!(
+            trace,
+            "S {} {rss} {}",
+            cpu_time_us() - cpu,
+            peak_rss_bytes()
+        )?;
+        thread::sleep(Duration::from_millis(250));
+        Ok(())
+    }
+
+    fn receive(self, root: &Path, trace: &mut impl Write) -> Result<()> {
+        let mut decoder = self.mode.map(Mode::decoder).transpose()?;
+        let mut sub = Subscription::connect(self.config(root, false, 0)?, true)?;
+        sub.set_tally(Tally {
+            program: true,
+            preview: false,
+        })?;
+        sub.receiver()
+            .set_live_deadline(Duration::from_nanos(1_000_000_000 / u64::from(self.fps)))?;
+        let mut cpu = None;
+        let mut rss = 0;
+        let mut metadata = false;
+        let mut waiting_idr = false;
+        loop {
+            let rx = sub.receiver();
+            let (id, pts, decode, repaired) = if let Some(dec) = &mut decoder {
+                let unit = match rx.recv_access_unit(2000) {
+                    Ok(Some(unit)) => unit,
+                    Ok(None) => continue,
+                    Err(SdkError::Closed) => break,
+                    Err(e) => return Err(e.into()),
+                };
+                let (id, pts) = (unit.frame_id, unit.pts_90khz);
+                let t0 = Instant::now();
+                let output = if waiting_idr && !unit.is_idr {
+                    Ok(None)
+                } else {
+                    dec.decode_annexb(&unit.payload, pts)
+                };
+                let decode = t0.elapsed().as_nanos();
+                let repaired = u64::from(unit.repaired);
+                let fmt = self.mode.unwrap().format();
+                let good = matches!(output,Ok(Some(ref f)) if (f.width,f.height,f.pts_90khz)==(fmt.width,fmt.height,pts));
+                rx.finish_access_unit(unit, good)?;
+                waiting_idr = !good;
+                if !good {
+                    if self.loss == 0.0 && env::var_os("PRISM_TEST_RELAY").is_none() {
+                        return Err("no matching synchronous decode".into());
+                    }
+                    continue;
+                }
+                (id, pts, decode, repaired)
+            } else {
+                let picture = match rx.recv_frame_buffer(2000) {
+                    Ok(Some(picture)) => picture,
+                    Ok(None) => continue,
+                    Err(SdkError::Closed) => break,
+                    Err(e) => return Err(e.into()),
+                };
+                assert!(picture.is_complete());
+                let result = (
+                    picture.frame_id,
+                    picture.pts_90khz,
+                    u128::from(picture.total_decode_ns),
+                    u64::from(picture.repaired_strips),
+                );
+                rx.recycle_frame_buffer(picture.frame)?;
+                result
+            };
+            let at = timestamp();
+            assert!(id < self.count);
+            assert_eq!(pts, self.pts(id));
+            let av = rx.pop_timed_audio_for(pts, 0).map_or(-1, |(audio, ready)| {
+                assert_eq!(audio.codec, AudioCodec::Lpcm16);
+                assert_eq!(audio.data.len(), 192_000 / self.fps as usize);
+                i64::try_from(ready.elapsed().as_micros()).unwrap()
+            });
+            metadata |= sub.take_metadata().as_deref() == Some(&b"prism-live"[..]);
+            if id >= 120 && cpu.is_none() {
+                cpu = Some(cpu_time_us());
+                rss = peak_rss_bytes();
+            }
+            writeln!(trace, "R {id} {at} {decode} {repaired} {av}")?;
+        }
+        assert!(metadata, "missing metadata");
+        let stats = sub.receiver().live_stats();
+        writeln!(
+            trace,
+            "L {} {} {} {}",
+            stats.expired_frames, stats.evicted_frames, stats.pool_hits, stats.rekeys
+        )?;
+        writeln!(
+            trace,
+            "S {} {rss} {}",
+            cpu_time_us() - cpu.unwrap_or_default(),
+            peak_rss_bytes()
+        )?;
+        Ok(())
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().collect();
+    let [_, role, name, dir, addr, count, loss, streams, viewers] = args.as_slice() else {
+        return Err("invalid endpoint arguments".into());
+    };
+    let mode = match name.as_str() {
+        "avc" => Some(Mode::Avc),
+        "hevc" => Some(Mode::Hevc),
+        "preview" => Some(Mode::Preview),
+        #[cfg(feature = "studio")]
+        "studio" | "studio225" => None,
+        _ => return Err("unknown live rendition".into()),
+    };
+    let codec = match mode {
+        Some(value) => value.codec(),
+        #[cfg(feature = "studio")]
+        None => CodecKind::JpegXs(prism_sdk::JpegXsConfig::default()),
+        #[cfg(not(feature = "studio"))]
+        None => unreachable!(),
+    };
+    let trial = Trial {
+        mode,
+        codec,
+        fps: mode.map_or(60, |v| u32::from(v.format().fps_num)),
+        count: count.parse()?,
+        address: addr.parse()?,
+        loss: loss.parse()?,
+        paths: streams.parse()?,
+        #[cfg(feature = "studio")]
+        bytes: if name == "studio225" {
+            225_000
+        } else {
+            250_000
+        },
+    };
+    let mut trace = BufWriter::new(std::io::stdout().lock());
+    match role.as_str() {
+        "tx" => trial.send(Path::new(dir), viewers.parse()?, &mut trace)?,
+        "rx" => trial.receive(Path::new(dir), &mut trace)?,
+        _ => return Err("invalid role".into()),
+    }
+    trace.flush()?;
+    Ok(())
+}

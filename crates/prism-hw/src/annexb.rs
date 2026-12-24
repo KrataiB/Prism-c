@@ -124,6 +124,136 @@ pub fn annexb_to_length_prefixed(data: &[u8], is_hevc: bool) -> (Vec<Vec<u8>>, V
     (param_sets, slices, is_idr)
 }
 
+/// Normalize one complete AVCC/HVCC sample, rejecting partial output.
+///
+/// # Errors
+/// Rejects absent, empty or truncated NAL units and invalid length widths.
+pub fn try_to_annexb(
+    sets: &[Vec<u8>],
+    mut sample: &[u8],
+    width: usize,
+) -> Result<Vec<u8>, crate::VtError> {
+    if !(1..=4).contains(&width) || sample.is_empty() || sets.iter().any(Vec::is_empty) {
+        return Err(INVALID);
+    }
+    let mut out = Vec::with_capacity(sample.len());
+    for set in sets {
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(set);
+    }
+    while !sample.is_empty() {
+        let (prefix, rest) = sample.split_at_checked(width).ok_or(INVALID)?;
+        let len = prefix.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
+        let (nal, tail) = rest
+            .split_at_checked(len)
+            .filter(|(nal, _)| !nal.is_empty())
+            .ok_or(INVALID)?;
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(nal);
+        sample = tail;
+    }
+    Ok(out)
+}
+
+const INVALID: crate::VtError =
+    crate::VtError::InvalidConfig("malformed or unsupported live access unit");
+
+fn unsigned_code(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
+    let mut zeros = 0;
+    while bits.next()? == 0 {
+        zeros += 1;
+        if zeros > 31 {
+            return None;
+        }
+    }
+    let mut value = 1u32;
+    for _ in 0..zeros {
+        value = value << 1 | u32::from(bits.next()?);
+    }
+    Some(value - 1)
+}
+
+/// Check Annex B framing, inline refresh headers and picture boundaries.
+/// Returns true for an IDR. AVC B slices and HEVC open-GOP refresh pictures
+/// are rejected. HEVC slice types, profiles and dimensions need a decoder.
+///
+/// # Errors
+/// Rejects invalid framing, missing parameter sets and mixed pictures.
+pub fn inspect_live(mut data: &[u8], hevc: bool) -> Result<bool, crate::VtError> {
+    let mut sets = if hevc { 0 } else { 1 };
+    let mut picture = None;
+    loop {
+        let bytes = data
+            .strip_prefix(&START_CODE)
+            .or_else(|| data.strip_prefix(&[0, 0, 1]))
+            .ok_or(INVALID)?;
+        let end = bytes
+            .windows(3)
+            .position(|p| p == [0, 0, 1])
+            .map_or(bytes.len(), |i| {
+                if i > 0 && bytes[i - 1] == 0 { i - 1 } else { i }
+            });
+        let (nal, next) = bytes.split_at(end);
+        if nal.len() < 2 + usize::from(hevc) || nal[0] & 128 != 0 {
+            return Err(INVALID);
+        }
+        let slice = if hevc {
+            if nal[1] & 7 == 0 {
+                return Err(INVALID);
+            }
+            match (nal[0] >> 1) & 63 {
+                kind @ 32..=34 => {
+                    sets |= 1 << (kind - 32);
+                    None
+                }
+                kind @ (0..=1 | 19..=20) => Some((kind >= 19, nal[2] & 128 != 0)),
+                35..=40 => None,
+                _ => return Err(INVALID),
+            }
+        } else {
+            match nal[0] & 31 {
+                kind @ 7..=8 => {
+                    sets |= 1 << (kind - 6);
+                    None
+                }
+                kind @ (1 | 5) => {
+                    let mut zeros = 0;
+                    let mut bits = nal[1..]
+                        .iter()
+                        .copied()
+                        .filter(|&b| {
+                            let skip = zeros >= 2 && b == 3;
+                            zeros = if b == 0 { zeros + 1 } else { 0 };
+                            !skip
+                        })
+                        .flat_map(|b| (0..8).rev().map(move |n| (b >> n) & 1));
+                    let first = unsigned_code(&mut bits).ok_or(INVALID)? == 0;
+                    let ty = unsigned_code(&mut bits).ok_or(INVALID)?;
+                    if !matches!(ty, 0 | 2 | 5 | 7) || (kind == 5 && ty % 5 != 2) {
+                        return Err(INVALID);
+                    }
+                    Some((kind == 5, first))
+                }
+                6 | 9..=12 => None,
+                _ => return Err(INVALID),
+            }
+        };
+        if let Some((idr, first)) = slice {
+            if first != picture.is_none()
+                || picture.is_some_and(|prior| prior != idr)
+                || (idr && sets != 7)
+            {
+                return Err(INVALID);
+            }
+            picture = Some(idr);
+        }
+        if next.is_empty() {
+            return picture.ok_or(INVALID);
+        }
+        data = next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

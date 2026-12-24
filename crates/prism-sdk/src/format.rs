@@ -81,7 +81,8 @@ impl FrameBuffer {
         &self.bytes
     }
 
-    pub(crate) fn planes_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+    /// Borrow writable luma and chroma storage without changing the layout.
+    pub fn planes_mut(&mut self) -> (&mut [u8], &mut [u8]) {
         self.bytes.split_at_mut(self.luma_len)
     }
 

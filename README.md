@@ -35,8 +35,11 @@ compares the received frame against the source. It needs no camera or hardware
 encoder. The [SDK guide](docs/rust-sdk.txt) covers Cargo setup, persistent
 identities, LAN addresses, frame deadlines and recording.
 
-This workspace ships libraries. Applications supply capture, display, device
-discovery and user controls. If your integration launches a Prism executable,
+This workspace ships libraries. Applications supply capture, display and user
+controls. The optional `discovery` feature locates IPv4 sources and receivers over mDNS.
+Use `Publisher` and `Subscription` for camera selection, shared encoding for
+up to four unicast viewers per rendition, Tally, metadata and timed audio.
+If your integration launches a Prism executable,
 read the [migration guide](docs/migration.txt) before upgrading.
 
 ## Choose a crate
@@ -45,6 +48,13 @@ read the [migration guide](docs/migration.txt) before upgrading.
 - [prism](crates/prism) exposes packet, codec and session primitives for custom event loops.
 - [prism-platform](crates/prism-platform) provides sockets, clocks, randomness and key storage.
 - [prism-hw](crates/prism-hw) adapts platform codecs on macOS, Windows and Linux. Available profiles depend on the device and driver.
+
+## Performance and qualification
+
+[Production qualification](docs/production.txt) describes the Native,
+Studio JPEG XS, Live AVC/HEVC, preview and Efficient HEVC profiles and remaining
+device tests. The [manual workflow](.github/workflows/qualification.yml)
+compares stripped 1080p60 endpoints and exercises a dedicated LAN lab.
 
 ## Development status
 

@@ -1,0 +1,200 @@
+name: Prism LAN qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      experiment:
+        type: choice
+        required: true
+        options: [compare, quality, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+      mode:
+        description: Video format for comparisons, loss and LAN experiments
+        type: choice
+        required: true
+        options: [studio, studio225, avc, hevc, preview, i422, nv12]
+      source_os:
+        description: Source or hardware lab OS
+        type: choice
+        required: true
+        options: [macOS, Linux, Windows]
+      viewer_os:
+        description: Viewer lab OS
+        type: choice
+        required: true
+        options: [macOS, Linux, Windows]
+      frames:
+        description: Measured frames per compare or loss trial
+        type: choice
+        required: true
+        options: ['600', '10800']
+
+permissions:
+  contents: read
+
+# Serialize a whole pair so concurrent dispatches cannot split its runners.
+concurrency:
+  group: prism-qualification-${{ contains(fromJSON('["lan","fanout","four-streams","soak-26h","soak-72h"]'), inputs.experiment) && 'lab' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: '1.100.1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  hosted:
+    if: contains(fromJSON('["compare","quality","loss"]'), inputs.experiment)
+    runs-on: macos-15
+    timeout-minutes: 350
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &setup
+        name: Identify checked-out revision and runner
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "$GITHUB_SHA $RUNNER_OS $RUNNER_ARCH"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc -vV
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test "$(uname -m)" = arm64
+            sw_vers
+            sysctl -n machdep.cpu.brand_string
+            rustc -vV | grep -F 'host: aarch64-apple-darwin'
+          fi
+          python3 -c 'import sys; assert sys.version_info >= (3,10)'
+      - name: Measure Studio fidelity
+        if: inputs.experiment == 'quality'
+        run: |
+          cargo test --release --locked -p prism-sdk --features jpegxs --test studio_quality -- \
+            --include-ignored --color never --test-threads=1 --show-output | tee "$RUNNER_TEMP/quality.log"
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/quality.log" fidelity_metrics_match_constant_images studio_quality
+      - name: Compare stripped executables or sweep media packet loss
+        if: inputs.experiment != 'quality'
+        env:
+          EXPERIMENT: ${{ inputs.experiment }}
+          MODE: ${{ inputs.mode }}
+          FRAMES: ${{ inputs.frames }}
+        run: |
+          trap 'rm -f -- "$RUNNER_TEMP"/{release,performance,compact} "${results:-}"' EXIT
+          profiles=(performance)
+          if [[ "$EXPERIMENT" == compare ]]; then profiles=(release performance compact); fi
+          for profile in "${profiles[@]}"; do
+            bash tools/build-endpoint.sh "$profile" "$MODE"
+          done
+          results=$(mktemp "$RUNNER_TEMP/trials.XXXXXXXX")
+          trial() {
+            python3 -I tools/qualify.py "$RUNNER_TEMP/$1" "$MODE" --profile "$1" \
+              --frames "$FRAMES" --loss "$2" | tee -a "$results"
+          }
+          if [[ "$EXPERIMENT" == loss ]]; then
+            for rate in 0 0.001 0.005 0.01 0.03 0.05; do trial performance "$rate"; done
+            for effect in burst reorder jitter; do
+              python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
+                --frames "$FRAMES" --impairment "$effect" | tee -a "$results"
+            done
+            cat "$results" >> "$GITHUB_STEP_SUMMARY"
+          else
+            for round in 0 1 2 3 4; do
+              for offset in 0 1 2; do
+                trial "${profiles[$(((round+offset)%3))]}" 0
+              done
+            done
+            python3 -I tools/compare-endpoints.py < "$results" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  hardware:
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["hardware","interop"]'), inputs.experiment)
+    runs-on: [self-hosted, "${{ inputs.source_os }}", prism-hardware]
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *setup
+      - name: Require actual AVC and HEVC bitstreams and independent decode
+        env:
+          EXPERIMENT: ${{ inputs.experiment }}
+        run: |
+          ffmpeg -version
+          ffprobe -version
+          required=(x264_to_prism x265_to_prism)
+          args=()
+          if [[ "$EXPERIMENT" == hardware ]]; then
+            required+=(live_hardware_bidirectional live_idr_feedback)
+          else
+            args=(--skip live_hardware_bidirectional --skip live_idr_feedback)
+          fi
+          cargo test --release --locked -p prism-hw --test live_interop -- --ignored \
+            "${args[@]}" --color never --test-threads=1 --show-output | tee "$RUNNER_TEMP/interop.log"
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/interop.log" "${required[@]}"
+      - name: Require real VideoToolbox output
+        if: runner.os == 'macOS' && inputs.experiment == 'hardware'
+        env:
+          PRISM_SOAK_SECONDS: '180'
+        run: |
+          cargo test --release --locked -p prism-hw --test uhd_loopback -- --ignored \
+            --skip videotoolbox_8k_prism_loopback --color never --test-threads=1 --show-output | tee "$RUNNER_TEMP/hw.log"
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/hw.log" \
+            videotoolbox_4k_prism_loopback videotoolbox_sustained_prism_loopback videotoolbox_sustained_4k60
+
+  lan:
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["lan","fanout","four-streams","soak-26h","soak-72h"]'), inputs.experiment)
+    strategy:
+      matrix:
+        role: [rx, tx]
+    runs-on: [self-hosted, "${{ matrix.role == 'rx' && inputs.viewer_os || inputs.source_os }}", "prism-${{ matrix.role }}"]
+    timeout-minutes: 4650
+    env:
+      ROLE: ${{ matrix.role }}
+      MODE: ${{ inputs.mode }}
+      EXPERIMENT: ${{ inputs.experiment }}
+    steps:
+      - *checkout
+      - *setup
+      - name: Build the performance endpoint
+        run: bash tools/build-endpoint.sh performance "$MODE"
+      - name: Start one uninterrupted session per stream
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/lan.XXXXXXXX")
+          echo "LAB_WORK=$work" >> "$GITHUB_ENV"
+          export LAB_WORK="$work"
+          nohup bash tools/run-lab.sh >"$work/log" 2>&1 </dev/null &
+      # Keep the same endpoints alive across bounded wait steps.
+      - &wait
+        name: Wait up to five hours for the lab
+        timeout-minutes: 315
+        run: |
+          end=$((SECONDS+18000))
+          while [[ ! -f "$LAB_WORK/status" && $SECONDS -lt $end ]]; do sleep 10; done
+          if [[ -f "$LAB_WORK/status" ]] && [[ "$(cat "$LAB_WORK/status")" != 0 ]]; then
+            cat "$LAB_WORK/log"
+            exit 1
+          fi
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - *wait
+      - name: Require completed measurements
+        run: |
+          cat "$LAB_WORK/log" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(cat "$LAB_WORK/status")" = 0
+      - name: Remove lab process files
+        if: always()
+        run: |
+          if [[ -n "${LAB_WORK:-}" && "$LAB_WORK" == "$RUNNER_TEMP"/lan.* ]]; then
+            rm -rf -- "$LAB_WORK"
+          fi
+          rm -f -- "$RUNNER_TEMP/performance" "$RUNNER_TEMP/performance.exe"

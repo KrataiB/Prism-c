@@ -99,36 +99,80 @@ fn access_unit_fec(bytes: usize, mtu: u16, preferred: FecMode, fallback: FecMode
     }
 }
 
-fn send_ready_strips(
+#[cfg(any(test, feature = "jpegxs"))]
+fn send_ready_strips<F>(
+    pool: &crate::workers::Workers,
     count: u8,
-    top: &[u8],
-    encode: impl Fn(u8) -> Result<Vec<u8>> + Sync,
-    mut emit: impl FnMut(u8, &[u8], bool) -> Result<()>,
-) -> Result<u64> {
+    mut prepare: impl FnMut(u8) -> Result<F>,
+    mut emit: impl FnMut(u8, Vec<u8>, bool) -> Result<()>,
+) -> Result<u64>
+where
+    F: FnOnce() -> Result<Vec<u8>> + Send + 'static,
+{
     let started = Instant::now();
-    thread::scope(|scope| {
-        let (ready, completed) = std::sync::mpsc::sync_channel(usize::from(count - 1));
-        for id in 1..count {
-            let ready = ready.clone();
-            let encode = &encode;
-            scope.spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(id)))
-                    .unwrap_or_else(|_| Err(SdkError::Codec("encoder thread panicked".to_owned())));
-                let _ = ready.send((id, outcome, Instant::now()));
-            });
-        }
-        drop(ready);
-        emit(0, top, false)?;
-        let mut last_ready = started;
-        for position in 1..count {
-            let (id, data, encoded_at) = completed.recv().map_err(|_| {
-                SdkError::Codec("encoder workers stopped before finishing the picture".to_owned())
-            })?;
-            last_ready = last_ready.max(encoded_at);
-            emit(id, &data?, position + 1 == count)?;
-        }
-        Ok(u64::try_from(last_ready.duration_since(started).as_nanos()).unwrap_or(u64::MAX))
-    })
+    let (tx, rx) = std::sync::mpsc::sync_channel(usize::from(count));
+    // Queue the short top strip first. Its completion opens the send path.
+    let (top_tx, top_rx) = std::sync::mpsc::sync_channel(1);
+    let first = prepare(0)?;
+    pool.submit(move || {
+        let _ = top_tx.send((first(), Instant::now()));
+    })?;
+    for id in 1..count {
+        let job = prepare(id)?;
+        let tx = tx.clone();
+        pool.submit(move || {
+            let _ = tx.send((id, job(), Instant::now()));
+        })?;
+    }
+    drop(tx);
+    let stopped = |_| SdkError::Codec("encoder worker stopped".into());
+    let (top, mut last_ready) = top_rx.recv().map_err(stopped)?;
+    emit(0, top?, count == 1)?;
+    for position in 1..count {
+        let (id, data, ready) = rx.recv().map_err(stopped)?;
+        last_ready = last_ready.max(ready);
+        emit(id, data?, position + 1 == count)?;
+    }
+    Ok(u64::try_from(last_ready.duration_since(started).as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[cfg(feature = "jpegxs")]
+fn studio_bytes(total: usize, id: u8) -> Result<usize> {
+    let g = geometry::strip_geom(GeometryId::EvenRowBoundaries, id)?;
+    let height = usize::from(geometry::HEIGHT_1080P);
+    Ok(total * usize::from(g.row_end) / height - total * usize::from(g.row_start) / height)
+}
+
+#[cfg(feature = "jpegxs")]
+pub(crate) fn shared_studio(
+    pool: &crate::workers::Workers,
+    frame: &VideoFrame,
+    size: usize,
+    hints: &Arc<[std::sync::atomic::AtomicU8; 9]>,
+) -> Result<Vec<(u8, Vec<u8>)>> {
+    validate_frame(frame, 1920, 1080)?;
+    if !(225_000..=250_000).contains(&size) {
+        return Err(SdkError::InvalidConfig("invalid Studio budget"));
+    }
+    let codec = crate::JpegXsCodec::new(crate::JpegXsConfig::default())?;
+    let mut strips = Vec::with_capacity(9);
+    send_ready_strips(
+        pool,
+        STRIPS,
+        |id| {
+            let image = crate::JpegXsCodec::prepare(
+                frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1,
+            )?;
+            let budget = studio_bytes(size, id)?;
+            let hints = Arc::clone(hints);
+            Ok(move || codec.live_strip(&image, budget, &hints[usize::from(id)]))
+        },
+        |id, bytes, _| {
+            strips.push((id, bytes));
+            Ok(())
+        },
+    )?;
+    Ok(strips)
 }
 
 /// Per-frame transmission summary returned by [`Sender::send_frame`] or
@@ -151,10 +195,18 @@ pub struct Sender {
     peer_addr: udp::Address,
     ip_udp_overhead: usize,
     session: session::Session,
+    admission: Option<crate::live::Admission>,
+    negotiated: prism::negotiation::Params,
+    live_control: crate::live::Control,
     codec: Arc<dyn VideoCodec>,
     width: u16,
     height: u16,
-    parallel_strips: bool,
+    #[cfg(feature = "jpegxs")]
+    parallel: Option<(crate::workers::Workers, crate::JpegXsCodec)>,
+    #[cfg(feature = "jpegxs")]
+    studio_target: Option<usize>,
+    #[cfg(feature = "jpegxs")]
+    fps: (u16, u16),
     fec: FecMode,
     base_fec: FecMode,
     /// Whether the negotiated capabilities include `BURST_FEC`; gates
@@ -162,6 +214,7 @@ pub struct Sender {
     burst_fec_negotiated: bool,
     refresh_k: u8,
     tx_cfg: media_tx::Config,
+    audio_seq: u32,
     pacer: Option<Pacer>,
     pacing_cap: Option<u32>,
     pacing_mbps: Option<u32>,
@@ -196,7 +249,7 @@ impl Sender {
     /// # Errors
     /// Returns [`SdkError`] on invalid configuration, socket errors, or handshake failure.
     pub fn connect(cfg: StreamConfig) -> Result<Self> {
-        Self::connect_inner(cfg, None, None)
+        Self::connect_inner(cfg, None, None, false)
     }
 
     /// Connects with an explicit pixel format. The native lossless profile supports `Nv12` on both peers
@@ -205,7 +258,7 @@ impl Sender {
     /// # Errors
     /// Returns [`SdkError`] on an unsupported format, socket error, or handshake failure.
     pub fn connect_with_pixel_format(cfg: StreamConfig, pixel_format: PixelFormat) -> Result<Self> {
-        Self::connect_inner(cfg, Some(pixel_format), None)
+        Self::connect_inner(cfg, Some(pixel_format), None, false)
     }
 
     /// Connects like [`Self::connect`], checking a caller-owned flag between I/O polls.
@@ -217,21 +270,93 @@ impl Sender {
         cfg: StreamConfig,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<Self> {
-        Self::connect_inner(cfg, None, Some(cancelled))
+        Self::connect_inner(cfg, None, Some(cancelled), false)
+    }
+
+    /// Offers interleaved timestamped audio. Video-only peers can still connect.
+    ///
+    /// # Errors
+    /// Same failures as [`Self::connect`].
+    pub fn connect_with_audio(cfg: StreamConfig) -> Result<Self> {
+        Self::connect_inner(cfg, None, None, true)
+    }
+
+    /// Sends one caller-encoded audio frame using the video timeline.
+    /// Both applications must agree on sample format and channel layout.
+    ///
+    /// # Errors
+    /// Rejects unnegotiated audio, oversized frames or transport failure.
+    pub fn send_audio(
+        &mut self,
+        codec: protocol::AudioCodec,
+        pts_90khz: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        self.poll_feedback()?;
+        if self.closed {
+            return Err(SdkError::Closed);
+        }
+        let agreed = self.session.agreed()?;
+        if agreed.capabilities & protocol::capability::AUDIO == 0
+            || agreed.flags & protocol::neg_flag::AUDIO == 0
+            || data.is_empty()
+            || data.len() > 65_536
+        {
+            return Err(SdkError::InvalidConfig("audio unavailable or invalid size"));
+        }
+        let seq = self.audio_seq;
+        self.audio_seq = self.audio_seq.checked_add(1).ok_or(Status::State)?;
+        let mtu = self.tx_cfg.mtu_width;
+        let mut packet = [0; protocol::P2_MAX_PACKET];
+        for (index, part) in data.chunks(usize::from(mtu)).enumerate() {
+            let hdr = media_wire::Header {
+                msg_type: MsgType::AUDIO.0,
+                codec_profile: codec as u8,
+                flags: self.tx_cfg.flags,
+                frame_id: seq,
+                pts_90khz,
+                strip_size: data.len() as u32,
+                mtu_width: mtu,
+                frag_idx: index as u16,
+                ..Default::default()
+            };
+            let n =
+                media_wire::seal_packet(&hdr, Some(self.session.media()?), 0, part, &mut packet)?;
+            self.apply_pacing(n)?;
+            self.sock.send(self.peer_addr, &packet[..n])?;
+        }
+        self.session.note_activity(clock::monotonic_ns(), false)?;
+        Ok(())
     }
 
     fn connect_inner(
         cfg: StreamConfig,
         pixel_format: Option<PixelFormat>,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
+        audio: bool,
     ) -> Result<Self> {
+        Self::from_connection(Self::initiate(
+            cfg,
+            pixel_format,
+            cancelled,
+            audio,
+            protocol::Role::Source,
+        )?)
+    }
+
+    pub(crate) fn initiate(
+        cfg: StreamConfig,
+        pixel_format: Option<PixelFormat>,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        audio: bool,
+        role: protocol::Role,
+    ) -> Result<crate::live::Connection> {
         crate::error::check_handshake_cancelled(cancelled)?;
         cfg.validate()?;
         let peer_sockaddr = cfg
             .peer_addr
             .ok_or(SdkError::InvalidConfig("sender requires peer_addr"))?;
-        let codec: Arc<dyn VideoCodec> =
-            Arc::from(build_codec_for_format(cfg.codec, pixel_format)?);
+        let codec = build_codec_for_format(cfg.codec, pixel_format)?;
         let is_ipv6 = cfg.bind_addr.is_ipv6();
         let bind_ip = cfg.bind_addr.ip().to_string();
         let sock = udp::Socket::open(
@@ -242,14 +367,21 @@ impl Sender {
         )?;
         let peer_addr = udp::Address::from(peer_sockaddr);
 
-        let local_params = cfg.negotiation_params(codec.as_ref(), protocol::Role::Source);
+        let mut local_params = cfg.negotiation_params(codec.as_ref(), role);
+        if role == protocol::Role::Sink {
+            local_params.capabilities |= protocol::capability::LIVE_V1;
+        }
+        if audio {
+            local_params.flags |= protocol::neg_flag::AUDIO;
+            local_params.capabilities |= protocol::capability::AUDIO;
+        }
         let psk = cfg.psk.as_deref().copied();
 
         let mut rng = OsRandom;
         let mut init_s = session::Session::new(&session::Config {
             is_initiator: true,
             suite: cfg.suite,
-            local_static: cfg.local_identity.into_keypair(),
+            local_static: cfg.local_identity.session_keypair(),
             peer_static: cfg.peer_public_key,
             psk,
             local_params,
@@ -274,7 +406,8 @@ impl Sender {
             let received = sock.receive_timeout(&mut buf, Some(wait_ms))?;
             crate::error::check_handshake_cancelled(cancelled)?;
             let msg_len = match received {
-                udp::RecvOutcome::Datagram { len, .. } => len,
+                udp::RecvOutcome::Datagram { len, from } if from == peer_addr => len,
+                udp::RecvOutcome::Datagram { .. } => continue,
                 udp::RecvOutcome::Timeout | udp::RecvOutcome::Empty { .. } => {
                     let tick_now = clock::monotonic_ns();
                     match init_s.tick(&mut rng, tick_now, &mut reply) {
@@ -307,6 +440,40 @@ impl Sender {
         }
         let handshake_duration = hs_t0.elapsed();
 
+        Ok(crate::live::Connection {
+            cfg,
+            codec,
+            sock,
+            peer_addr,
+            session: init_s,
+            admission: None,
+            audio,
+            handshake_duration,
+            buf,
+            reply,
+        })
+    }
+
+    pub(crate) fn from_connection(connection: crate::live::Connection) -> Result<Self> {
+        let crate::live::Connection {
+            cfg,
+            codec,
+            sock,
+            peer_addr,
+            session: mut init_s,
+            admission,
+            handshake_duration,
+            buf,
+            reply,
+            ..
+        } = connection;
+        let negotiated = init_s.agreed()?;
+        if admission.is_some()
+            && (negotiated.capabilities & protocol::capability::LIVE_V1 == 0
+                || negotiated.role != protocol::Role::Source)
+        {
+            return Err(SdkError::Handshake("source subscription unavailable"));
+        }
         let sid = init_s.media()?.session_id();
         let agreed_mtu = init_s.agreed().map_or(cfg.mtu_width, |p| p.mtu_width);
         let agreed_caps = init_s.agreed().map_or(0, |p| p.capabilities);
@@ -338,16 +505,31 @@ impl Sender {
         Ok(Self {
             sock,
             peer_addr,
-            ip_udp_overhead: if peer_sockaddr.is_ipv6() { 48 } else { 28 },
+            ip_udp_overhead: if cfg.bind_addr.is_ipv6() { 48 } else { 28 },
             session: init_s,
-            codec,
+            admission,
+            negotiated,
+            live_control: crate::live::Control::default(),
+            codec: Arc::from(codec),
             width: cfg.width,
             height: cfg.height,
-            parallel_strips: cfg.codec.parallel_strips(),
+            #[cfg(feature = "jpegxs")]
+            parallel: match cfg.codec {
+                crate::CodecKind::JpegXs(options) if options.parallel_strips => Some((
+                    crate::workers::Workers::new()?,
+                    crate::JpegXsCodec::new(options)?,
+                )),
+                _ => None,
+            },
+            #[cfg(feature = "jpegxs")]
+            studio_target: None,
+            #[cfg(feature = "jpegxs")]
+            fps: (cfg.fps_num, cfg.fps_den),
             fec: effective_fec(cfg.fec, agreed_caps),
             base_fec: effective_fec(cfg.fec, agreed_caps),
             burst_fec_negotiated: agreed_caps & protocol::capability::BURST_FEC != 0,
             refresh_k: cfg.refresh_k,
+            audio_seq: 0,
             tx_cfg: media_tx::Config {
                 session_id: sid,
                 profile: cfg.codec.profile() as u8,
@@ -393,6 +575,79 @@ impl Sender {
             },
             closed: false,
         })
+    }
+
+    pub(crate) const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    #[cfg(feature = "jpegxs")]
+    pub(crate) fn share_studio_encoder(&mut self) -> Result<()> {
+        self.enable_studio(225_000)?;
+        self.parallel = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "jpegxs")]
+    pub(crate) fn emit_studio(
+        &mut self,
+        strips: &[(u8, Vec<u8>)],
+        pts: u32,
+        total: usize,
+    ) -> Result<()> {
+        self.check_studio_budget(total, self.base_fec)?;
+        let fid = self.frame_id;
+        self.frame_id = fid.wrapping_add(1);
+        for (pos, (id, bytes)) in strips.iter().enumerate() {
+            self.emit_strip(fid, pts, *id, bytes, true, pos + 1 == strips.len())?;
+        }
+        self.stats.frames_sent += 1;
+        self.stats.strips_sent += u64::from(STRIPS);
+        self.stats.coded_bytes += total as u64;
+        Ok(())
+    }
+
+    pub(crate) fn live_format(&self) -> (prism::negotiation::Params, bool) {
+        (self.negotiated, self.admission.is_some())
+    }
+
+    pub(crate) fn tally(&self) -> crate::Tally {
+        self.live_control.tally()
+    }
+
+    pub(crate) fn metadata(&mut self, data: &[u8]) -> Result<()> {
+        if self.negotiated.capabilities & protocol::capability::LIVE_V1 == 0 || data.len() > 252 {
+            return Err(SdkError::InvalidConfig("metadata unavailable or too long"));
+        }
+        let n = control::emit_control(
+            &mut self.session,
+            protocol::CtrlType::Metadata as u8,
+            data,
+            clock::monotonic_ns(),
+            &mut self.reply_buf,
+        )?;
+        self.apply_pacing(n)?;
+        self.sock.send(self.peer_addr, &self.reply_buf[..n])?;
+        Ok(())
+    }
+
+    fn sync_source(&mut self) -> Result<()> {
+        let sid = self.session.media()?.session_id();
+        if sid != self.tx_cfg.session_id {
+            if self.session.agreed()? != self.negotiated {
+                self.closed = true;
+                return Err(SdkError::Protocol(Status::P3Negotiation));
+            }
+            self.tx_cfg.session_id = sid;
+            self.live_control = crate::live::Control::default();
+            self.feedback_seq = None;
+            self.feedback_frame = None;
+            self.feedback_at = None;
+            if self.codec.is_inter_coded() {
+                self.stale_idr_mask |= 1;
+            }
+        }
+        Ok(())
     }
 
     /// Local UDP port bound by this sender.
@@ -472,6 +727,51 @@ impl Sender {
                 );
             }
             self.pacing_mbps = Some(mbps);
+        }
+        Ok(())
+    }
+
+    /// Sets a coded byte budget for each subsequent 1080p60 JPEG XS picture.
+    /// Uses Main 422.10, 8-bit input and nine independently coded strips.
+    /// The receiver uses the existing JPEG XS wire profile.
+    ///
+    /// # Errors
+    /// Requires parallel JPEG XS, `225_000..=250_000` coded bytes, and a media
+    /// rate (including repairs and IP/UDP) fitting both 150 Mbps and pacing.
+    #[cfg(feature = "jpegxs")]
+    pub fn enable_studio(&mut self, bytes_per_frame: usize) -> Result<()> {
+        if self.closed {
+            return Err(SdkError::Closed);
+        }
+        if self.parallel.is_none()
+            || self.fps != (60, 1)
+            || !(225_000..=250_000).contains(&bytes_per_frame)
+        {
+            return Err(SdkError::InvalidConfig(
+                "invalid Studio stream or frame size",
+            ));
+        }
+        self.check_studio_budget(bytes_per_frame, self.base_fec)?;
+        self.studio_target = Some(bytes_per_frame);
+        Ok(())
+    }
+
+    #[cfg(feature = "jpegxs")]
+    fn check_studio_budget(&self, total: usize, fec: FecMode) -> Result<()> {
+        let mut bytes = 0;
+        for id in 0..STRIPS {
+            bytes += media_tx::strip_wire_bytes(
+                &self.tx_cfg,
+                studio_bytes(total, id)?,
+                fec,
+                self.ip_udp_overhead,
+            )?;
+        }
+        let cap = self.pacing_mbps.unwrap_or(150).min(150);
+        if bytes as u64 * 480 > u64::from(cap) * 1_000_000 {
+            return Err(SdkError::InvalidConfig(
+                "Studio frame exceeds the link budget",
+            ));
         }
         Ok(())
     }
@@ -612,7 +912,7 @@ impl Sender {
         };
         let steady = self.pacing_mbps;
         let mut picture_rate = steady;
-        if is_idr
+        if (is_idr || self.admission.is_some())
             && let (Some(controller), Some(steady), Some(ceiling)) =
                 (self.rate_control.as_ref(), steady, self.pacing_cap)
         {
@@ -623,6 +923,8 @@ impl Sender {
             picture_rate = Some(required);
         }
         let fid = self.frame_id;
+        // Never reuse a wire picture ID after a partial send.
+        self.frame_id = self.frame_id.wrapping_add(1);
         let pkts_before = self.stats.packets_sent;
         let drops_before = self.stats.packets_dropped;
         let started = Instant::now();
@@ -639,7 +941,6 @@ impl Sender {
                 + (self.stats.packets_sent - pkts_before) * self.ip_udp_overhead as u64;
             rate.record_send(Instant::now(), elapsed, data.len(), wire);
         }
-        self.frame_id = self.frame_id.wrapping_add(1);
         self.stats.frames_sent += 1;
         self.stats.strips_sent += 1;
         self.stats.coded_bytes += data.len() as u64;
@@ -708,12 +1009,30 @@ impl Sender {
         if self.closed {
             return Err(SdkError::Closed);
         }
+        #[cfg(feature = "jpegxs")]
+        if let Some(target) = self.studio_target {
+            let stronger = FecMode::BurstXor {
+                group_size: protocol::BurstGroupSize::G4,
+                interleaved: true,
+            };
+            self.fec = if self.burst_fec_negotiated
+                && self.stats.last_loss_permille >= 10
+                && self.stats.last_jitter_us < 8_333
+                && self.check_studio_budget(target, stronger).is_ok()
+            {
+                stronger
+            } else {
+                self.base_fec
+            };
+            self.check_studio_budget(target, self.fec)?;
+        }
         let fid = self.frame_id;
+        // Never reuse a wire picture ID after a partial send.
+        self.frame_id = self.frame_id.wrapping_add(1);
         let geom_id = self.codec.geometry_id();
         let mut coded_bytes = 0usize;
         let mut pkts_before = self.stats.packets_sent;
         let mut drops_before = self.stats.packets_dropped;
-        let enc_t0 = Instant::now();
         let mut encode_ns = 0u64;
 
         let mut is_idr_flags = [false; STRIPS as usize];
@@ -727,33 +1046,31 @@ impl Sender {
             *slot = idr;
         }
 
-        if self.parallel_strips && strip_count > 1 {
-            // Overlap strip 0 encode+send with parallel worker encoding of strips 1..strip_count.
-            let codec_arc = Arc::clone(&self.codec);
-            let codec_ref = codec_arc.as_ref();
-            let s0_view = frame.planar_strip(geom_id, 0)?;
-            let s0_len = codec_ref.encode_strip(0, s0_view, &mut self.strip_buf)?;
-            let mut s0_buf = std::mem::take(&mut self.strip_buf);
-            s0_buf.truncate(s0_len);
-            let top_encode_ns = u64::try_from(enc_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        #[cfg(not(feature = "jpegxs"))]
+        let serial = true;
+        #[cfg(feature = "jpegxs")]
+        let serial = if let Some((pool, codec)) = self.parallel.take() {
+            let target = self.studio_target;
             let result = send_ready_strips(
+                &pool,
                 strip_count,
-                &s0_buf,
                 |id| {
-                    let view = frame.planar_strip(geom_id, id)?;
-                    let mut output = Vec::new();
-                    let len = codec_ref.encode_strip(id, view, &mut output)?;
-                    output.truncate(len);
-                    Ok(output)
+                    let image = crate::JpegXsCodec::prepare(frame.planar_strip(geom_id, id)?)?;
+                    let bytes = target.map(|total| studio_bytes(total, id)).transpose()?;
+                    Ok(move || codec.compress(&image, bytes))
                 },
                 |id, data, last| {
                     coded_bytes += data.len();
-                    self.emit_strip(fid, pts, id, data, is_idr_flags[usize::from(id)], last)
+                    self.emit_strip(fid, pts, id, &data, is_idr_flags[usize::from(id)], last)
                 },
             );
-            self.strip_buf = s0_buf;
-            encode_ns = top_encode_ns.saturating_add(result?);
+            self.parallel = Some((pool, codec));
+            encode_ns = result?;
+            false
         } else {
+            true
+        };
+        if serial {
             for b in 0..strip_count {
                 let t0 = Instant::now();
                 let mut buf = std::mem::take(&mut self.strip_buf);
@@ -808,7 +1125,6 @@ impl Sender {
             }
         }
 
-        self.frame_id = self.frame_id.wrapping_add(1);
         self.stats.frames_sent += 1;
         self.stats.strips_sent += u64::from(strip_count);
         self.stats.coded_bytes += coded_bytes as u64;
@@ -925,7 +1241,65 @@ impl Sender {
         Ok(())
     }
 
-    /// Drains any pending `FEEDBACK`, `FEEDBACK_EXT`, or `CONTROL` datagrams
+    /// Starts a fresh handshake while the current session still carries video.
+    /// Continue sending or polling feedback until the session ID changes.
+    ///
+    /// # Errors
+    /// Returns a protocol error on transport failure or overlapping rekeys.
+    pub fn request_rekey(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(SdkError::Closed);
+        }
+        let n = if self.admission.is_some() {
+            control::emit_control(
+                &mut self.session,
+                protocol::CtrlType::RekeyRequest as u8,
+                &[0],
+                clock::monotonic_ns(),
+                &mut self.reply_buf,
+            )?
+        } else {
+            self.session
+                .start_rekey(&mut OsRandom, clock::monotonic_ns(), &mut self.reply_buf)?
+        };
+        self.apply_pacing(n)?;
+        self.sock.send(self.peer_addr, &self.reply_buf[..n])?;
+        Ok(())
+    }
+
+    fn rekey_reply(&mut self, len: usize, now: u64) -> Result<()> {
+        let packet = &self.rx_buf[..len];
+        let n = match packet.get(4).copied() {
+            Some(t) if t == HsType::HelloRetry as u8 => {
+                self.session
+                    .on_hello_retry(packet, now, &mut self.reply_buf)?
+            }
+            Some(t) if t == HsType::HelloResp as u8 => {
+                let previous = self.session.agreed()?;
+                let n = self
+                    .session
+                    .on_hello_resp(packet, now, &mut self.reply_buf)?;
+                if self.session.agreed()? != previous {
+                    self.closed = true;
+                    return Err(SdkError::Protocol(Status::P3Negotiation));
+                }
+                self.tx_cfg.session_id = self.session.media()?.session_id();
+                self.feedback_seq = None;
+                self.feedback_frame = None;
+                self.feedback_at = None;
+                if self.codec.is_inter_coded() {
+                    self.stale_idr_mask |= 1;
+                }
+                n
+            }
+            _ => return Ok(()),
+        };
+        self.apply_pacing(n)?;
+        self.sock.send(self.peer_addr, &self.reply_buf[..n])?;
+        Ok(())
+    }
+
+    /// Drains up to 256 pending `FEEDBACK`, `FEEDBACK_EXT`, or `CONTROL` datagrams
     /// without blocking, updates targeted IDR refresh state, and drives the
     /// session lifecycle timers (`keepalive`, epoch rotation, rekey, silence timeout).
     ///
@@ -935,10 +1309,11 @@ impl Sender {
         if self.closed {
             return Ok(());
         }
-        let mut last_now = clock::monotonic_ns();
-        loop {
+        // Bound one poll so continuously queued traffic cannot starve video or timers.
+        for _ in 0..256 {
             let len = match self.sock.receive_timeout(&mut self.rx_buf, Some(0))? {
-                udp::RecvOutcome::Datagram { len, .. } => len,
+                udp::RecvOutcome::Datagram { len, from } if from == self.peer_addr => len,
+                udp::RecvOutcome::Datagram { .. } => continue,
                 udp::RecvOutcome::Timeout | udp::RecvOutcome::Empty { .. } => break,
                 udp::RecvOutcome::Truncated { full_len, .. } => {
                     return Err(SdkError::TruncatedDatagram { full_len });
@@ -949,8 +1324,37 @@ impl Sender {
             }
             let msg_type = (self.rx_buf[2] >> 4) & 0x0F;
             let now_ns = clock::monotonic_ns();
-            last_now = now_ns;
+            if msg_type == MsgType::HELLO.0
+                && let Some(admission) = &self.admission
+            {
+                match self.session.on_hello_init(
+                    &mut OsRandom,
+                    &self.rx_buf[..len],
+                    &self.peer_addr.peer(),
+                    admission,
+                    now_ns,
+                    &mut self.reply_buf,
+                ) {
+                    Ok(
+                        session::HelloInitOutcome::Retry(n) | session::HelloInitOutcome::Resp(n),
+                    ) => self.sock.send(self.peer_addr, &self.reply_buf[..n])?,
+                    Err(_) => self.stats.control_rejected += 1,
+                }
+                continue;
+            }
+            if msg_type == MsgType::HELLO.0 && self.session.state() == session::State::Rekeying {
+                self.rekey_reply(len, now_ns)?;
+                continue;
+            }
             if msg_type == MsgType::FEEDBACK.0 || msg_type == MsgType::FEEDBACK_EXT.0 {
+                if self.admission.is_some()
+                    && self.rx_buf[4..8] != self.tx_cfg.session_id.to_be_bytes()
+                {
+                    if control::on_media(&mut self.session, &self.rx_buf[..len], now_ns).is_err() {
+                        continue;
+                    }
+                    self.sync_source()?;
+                }
                 let ks = self.session.media()?;
                 match media_wire::decode_feedback(&self.rx_buf[..len], Some(ks), now_ns, true) {
                     Ok((fb, seq)) => {
@@ -963,11 +1367,12 @@ impl Sender {
                     }
                 }
             } else if msg_type == MsgType::CONTROL.0 {
-                match control::on_control(
+                match control::on_control_event(
                     &mut self.session,
                     &self.rx_buf[..len],
                     now_ns,
                     Some(&mut self.reply_buf),
+                    |kind, seq, body| self.live_control.accept(kind, seq, body),
                 ) {
                     Ok(reply_len) => {
                         if reply_len > 0 {
@@ -981,6 +1386,7 @@ impl Sender {
                             self.closed = true;
                             return Ok(());
                         }
+                        self.sync_source()?;
                     }
                     Err(_) => {
                         self.stats.control_rejected += 1;
@@ -1007,7 +1413,7 @@ impl Sender {
         if let Some(recommendation) = self.rate_recommendation() {
             self.set_pacing_mbps(recommendation.pacing_mbps)?;
         }
-        self.drive_tick(last_now)
+        self.drive_tick(clock::monotonic_ns())
     }
 
     fn apply_feedback(&mut self, fb: media_wire::Feedback, seq: u32) -> bool {
@@ -1107,20 +1513,23 @@ mod tests {
         use std::time::Duration;
 
         let (release, blocked) = mpsc::channel();
-        let blocked = Mutex::new(blocked);
+        let blocked = std::sync::Arc::new(Mutex::new(blocked));
         let mut seen = Vec::new();
         super::send_ready_strips(
+            &crate::workers::Workers::with_count(2).unwrap(),
             3,
-            &[0],
             |id| {
-                if id == 1 {
-                    blocked
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap();
-                }
-                Ok(vec![id])
+                let blocked = blocked.clone();
+                Ok(move || {
+                    if id == 1 {
+                        blocked
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(2))
+                            .unwrap();
+                    }
+                    Ok(vec![id])
+                })
             },
             |id, payload, last| {
                 assert_eq!(payload, [id]);

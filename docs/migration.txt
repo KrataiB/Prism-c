@@ -6,8 +6,9 @@ Application removal
 
 The workspace no longer builds the CLI, studio switcher, web hub, phone
 camera or live demo. Scripts that expect commands, JSON output or exit
-codes must change. The SDK has no built-in discovery service, saved peer
-address book, SRT/RTP bridge, player or user interface.
+codes must change. Enable the discovery feature for IPv4 mDNS or supply
+addresses directly. The application owns the saved peer address book,
+SRT/RTP bridge, player and user interface.
 
 For a Rust integration, start with rust-sdk.txt. The closest APIs are
 
@@ -57,3 +58,13 @@ Rust helpers and size limits
 
 For the Rust replacement for the legacy C ABI, NV12 setup, receive policy,
 external codecs, and pacing, see rust-sdk.txt.
+
+Opt-in subscriptions
+--------------------
+
+Existing push callers retain Sender::connect and Receiver::bind. Upgrade
+both peers before using Publisher and Subscription. Source discovery uses
+a separate service. LiveEncoderConfig adds presets to prism-hw and leaves
+the existing VtEncoderConfig layout intact. Windows require_hardware now
+excludes software encoders during enumeration. Reject unsupported hosts or
+supply independently encoded access units. See rust-sdk.txt.

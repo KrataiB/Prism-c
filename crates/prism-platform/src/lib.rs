@@ -5,6 +5,8 @@
 //! the shared [`prism_core::Status`] registry.
 
 pub mod clock;
+#[cfg(feature = "discovery")]
+pub mod discovery;
 pub mod key_store;
 pub mod process;
 pub mod random;

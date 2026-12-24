@@ -291,6 +291,7 @@ pub struct ReceivedFrame<F = VideoFrame> {
     pub repaired_strips: u8,
     pub completed_strips: u8,
     pub expected_strips: u8,
+    /// Decode work in nanoseconds, summed across parallel strip tasks.
     pub total_decode_ns: u64,
     /// Monotonic time when strip 0 completed reassembly (before frame decode when batched).
     pub first_strip_at: Option<std::time::Instant>,
