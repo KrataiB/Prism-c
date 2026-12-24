@@ -154,6 +154,7 @@ jobs:
             codec::studio_filter_preserves_edges_and_partial_tiles \
             codec::studio_reference::studio_pixels_match_general_jpegxs_decode \
             codec::studio_reference::studio_repeated_precincts_match_independent_inverse_lifting \
+            codec::studio_reference::studio_repeated_slices_match_independent_inverse_lifting \
             sender::tests::studio_input_storage_is_reused_without_mutating_the_source \
             sender::tests::viewers_share_ready_strips_and_wake_on_an_aborted_picture \
             tests::sdk_end_to_end_jpegxs_parallel_loopback \
@@ -177,6 +178,9 @@ jobs:
             codec::studio::tests::inverse_lifting_uses_the_next_even_sample_and_extends_the_edges \
             codec::studio::tests::weights_refine_one_band_at_a_time \
             codec::studio::tests::custom_weights_are_signalled_and_checked_before_encoding \
+            codec::studio::tests::independent_component_reuse_never_changes_the_coded_picture \
+            codec::studio::tests::bounded_vertical_delta_codes_use_the_effective_predecessor \
+            codec::studio::tests::dc_widths_are_predicted_only_within_the_current_slice \
             codec::studio::tests::encoded_sign_cost_matches_uniform_quantization
           cargo clippy --locked -p prism-media --features studio --all-targets -- -D warnings
           cargo clippy --locked -p prism-sdk --features discovery,jpegxs --all-targets -- -D warnings
@@ -196,6 +200,18 @@ jobs:
               --exact "$case_name" --color never | tee "$log"
             python3 -I tools/require-tests.py "$case_name" < "$log"
           done
+
+      - name: Fetch independent Studio decoder
+        if: runner.os == 'macOS' && matrix.profile == 'release'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OpenVisualCloud/SVT-JPEG-XS
+          ref: 01bc7cc7123d2e4a3e330632fabec873f3cee62b # v0.10.0
+          path: svt-reference
+          persist-credentials: false
+      - name: Compare every decoded Studio pixel
+        if: runner.os == 'macOS' && matrix.profile == 'release'
+        run: bash tools/check-studio.sh
 
   interop:
     name: noise interop

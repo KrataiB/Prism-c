@@ -56,7 +56,9 @@ Use independent expected values rather than generating them with the code under 
 Run tests and verification only in [GitHub Actions](.github/workflows/ci.yml).
 Check the exact revision for formatting, Clippy, workspace tests, API links,
 the SDK quickstart, the [two-viewer example](crates/prism-sdk/examples/studio.rs)
-and interoperability. A missing dependency or skipped required suite is a
+and interoperability. The macOS release job uses the pinned
+[SVT-JPEG-XS decoder](tools/check-studio.sh) to compare every plane of each
+Studio strip height. A missing dependency or skipped required suite is a
 failure. Report hardware and runtime results only for paths exercised.
 [Miri](.github/workflows/miri.yml) runs separately.
 

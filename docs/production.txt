@@ -147,8 +147,8 @@ workloads and lists failed gates across all five runs per profile.
   hosted-codecs Independent AVC, HEVC and preview checks on virtual macOS
                 using a hash-pinned FFmpeg wheel in temporary storage.
   hosted-studio Compare all 4:2:2 samples with SVT-JPEG-XS v0.10.0 on
-                four synthetic strips. The reference app runs only in
-                Actions and is separate from the distributed SDK.
+                eight synthetic strips. The macOS release job in CI also
+                requires this test. The SDK does not ship the decoder.
   hosted-fanout One publisher and four loopback viewers of the same mode.
                 Requires Studio, Live or preview.
   hosted-streams Four independent loopback streams on the same runner.

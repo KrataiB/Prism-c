@@ -17,14 +17,31 @@ fn studio_decodes_with_svt() {
             *y = (16 + ((i % 1920 + 3 * (i / 1920)) % 220)) as u8;
         }
     }
-    for (id, target) in [(0, 3333), (1, 29_630), (2, 33_333), (8, 28_334)] {
-        let (geom, strip) = frame.strip_view(GeometryId::EvenRowBoundaries, id).unwrap();
+    // Include sharp transitions, moving chroma, fine texture and both
+    // budgets. Repeated paths could otherwise leave stale output on disk.
+    let detail = VideoFrame::synthetic_detail_1080p(3);
+    for (case, (source_frame, id, target)) in [
+        (&frame, 0, 3333),
+        (&frame, 1, 29_630),
+        (&frame, 2, 33_333),
+        (&frame, 8, 28_334),
+        (&detail, 0, 3704),
+        (&detail, 3, 30_000),
+        (&detail, 4, 33_333),
+        (&detail, 8, 31_482),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (geom, strip) = source_frame
+            .strip_view(GeometryId::EvenRowBoundaries, id)
+            .unwrap();
         let mut input = JpegXsCodec::prepare(strip).unwrap();
         let bytes = JpegXsCodec::live_strip(&mut input, target).unwrap();
         assert_eq!(bytes.len(), target);
         let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
-        let source = root.join(format!("strip-{id}.jxs"));
-        let dest = root.join(format!("output-{id}.yuv"));
+        let source = root.join(format!("strip-{case}.jxs"));
+        let dest = root.join(format!("output-{case}.yuv"));
         fs::write(&source, &bytes).unwrap();
         let status = Command::new(&decoder)
             .arg("-i")

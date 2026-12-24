@@ -55,7 +55,8 @@ The Studio filter test puts adjacent tiles of range three and four next
 to a partial row. nv12.rs checks unequal plane padding with marker 99
 and distinct chroma rows for the full-size hardware conversion.
 The independent Studio decoder check uses bars at offset seven with a
-720-column diagonal gradient. It compares both chroma planes and luma at
+720-column diagonal gradient and the moving detail scene at frame three.
+SVT-JPEG-XS decodes both sets for a comparison of every Y, Cb and Cr sample at
 strip heights 16, 128, 144 and 136, covering the final partial slice.
 The Rust decoder tests also use a centered constant strip and high-entropy
 planes generated from 0x10203040 with a fixed linear congruential sequence.
