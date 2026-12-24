@@ -122,3 +122,10 @@ The two-viewer example in ../../crates/prism-sdk/examples/studio.rs uses
 one synthetic picture at index one, 800 stereo silence samples and the
 ASCII label Camera 1. Both peers send independent Tally states. The example
 checks the combined state and both receivers' audio and video timestamps.
+
+Discovery uses 256 distinct instance names that share one display label.
+At capacity a new instance is ignored, an update replaces its own record,
+and a withdrawal, unsupported rendition or zero port removes it. On Linux,
+two independent mDNS daemons use an ephemeral test port and IPv4 loopback
+to register and withdraw a preview on 127.0.0.1:5291. Neither daemon needs
+an actual camera or any pairing material.

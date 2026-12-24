@@ -174,7 +174,14 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p prism-platform --features discovery discovery:: --release -- --color never | tee "$RUNNER_TEMP/discovery.log"
-          python3 -I tools/require-tests.py < "$RUNNER_TEMP/discovery.log" discovery::tests::resolved_record_maps_to_an_advertisement discovery::tests::source_renditions_are_distinct_and_expire
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/discovery.log" \
+            discovery::tests::resolved_record_maps_to_an_advertisement \
+            discovery::tests::source_renditions_are_distinct_and_expire \
+            discovery::tests::source_snapshot_tracks_changes_duplicates_and_invalidation_at_capacity
+          case_name=discovery::tests::source_browser_observes_registration_and_withdrawal
+          cargo test --locked -p prism-platform --features discovery --release --lib -- \
+            --ignored --exact "$case_name" --color never | tee "$RUNNER_TEMP/mdns-loopback.log"
+          python3 -I tools/require-tests.py "$case_name" < "$RUNNER_TEMP/mdns-loopback.log"
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
             studio_enforces_frame_budget_and_keeps_pts \
             studio_preserves_the_missing_strip_from_the_last_displayed_picture

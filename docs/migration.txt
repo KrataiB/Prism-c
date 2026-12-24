@@ -20,6 +20,7 @@ https://github.com/KrataiB/Prism-c/tree/v0.2.0
   Browse receivers with mDNS     discovery::discover
   Let a viewer select a source   Publisher, BoundSource, Subscription
   Browse named source feeds      discovery::discover_sources
+  Monitor changes to that list   discovery::SourceBrowser
   Transfer coded pictures        CodecKind::External and access units
   Record and play raw pictures   PxvWriter, PxvReader
   Host a third-party decoder     Receiver::finish_access_unit

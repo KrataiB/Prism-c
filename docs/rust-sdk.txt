@@ -52,7 +52,16 @@ Keep the identity, optional PSK and pairing data out of discovery and logs.
 
 For subscriptions, call discovery::advertise_source after binding. Give
 each port a distinct instance, public fingerprint and rendition. Hold the
-Registration while that port is available. Browse with discover_sources.
+Registration while that port is available. Use discover_sources for one
+snapshot. For a switcher, keep a discovery::SourceBrowser on a discovery
+thread. Call SourceBrowser::new or pass the local IPv4 address to
+SourceBrowser::on_interface. Call poll regularly, with Duration::ZERO if
+the UI drives it. Rebuild the picker from sources() when poll returns
+Ok(true). The browser tracks up to 256 DNS instances, even if display
+names match. A disconnected subscription returns an error and clears the
+snapshot. Recreate the browser after an error. Dropping the browser or
+registration can wait up to one second. Keep teardown off the media path.
+
 For push, use advertise and discover on the receiving side. Drop the
 registration when occupied. Resolve a name to a verified peer in your
 address book. An mDNS record alone cannot identify a trusted peer.
