@@ -176,18 +176,79 @@ fn studio_allocation(frame: &VideoFrame, size: usize) -> Result<[usize; 9]> {
     }))
 }
 
+// A viewer reserves one queue entry for a whole picture. The producer
+// publishes each strip once in completion order. No viewer holds a lock
+// while waiting for another viewer or writing to its own socket.
+#[cfg(feature = "jpegxs")]
+type StudioSlot = std::sync::OnceLock<Option<(u8, Vec<u8>)>>;
+
+#[cfg(feature = "jpegxs")]
+pub(crate) struct StudioPicture {
+    sizes: [usize; 9],
+    strips: [StudioSlot; 9],
+}
+
+#[cfg(feature = "jpegxs")]
+struct StudioWriter {
+    picture: Arc<StudioPicture>,
+    next: usize,
+}
+
+#[cfg(feature = "jpegxs")]
+impl StudioWriter {
+    fn new(sizes: [usize; 9]) -> Self {
+        Self {
+            picture: Arc::new(StudioPicture {
+                sizes,
+                strips: std::array::from_fn(|_| StudioSlot::new()),
+            }),
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, id: u8, data: Vec<u8>) -> Result<()> {
+        if self.picture.sizes.get(usize::from(id)) != Some(&data.len()) {
+            return Err(SdkError::Codec("unexpected Studio strip size".into()));
+        }
+        self.picture
+            .strips
+            .get(self.next)
+            .ok_or(SdkError::Closed)?
+            .set(Some((id, data)))
+            .map_err(|_| SdkError::Closed)?;
+        self.next += 1;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "jpegxs")]
+impl Drop for StudioWriter {
+    fn drop(&mut self) {
+        // Complete the publication even if a worker or the capture thread
+        // unwinds. No viewer can wait forever on a missing strip.
+        for slot in &self.picture.strips[self.next..] {
+            let _ = slot.set(None);
+        }
+    }
+}
+
 #[cfg(feature = "jpegxs")]
 pub(crate) fn shared_studio(
     pool: &crate::workers::Workers,
     frame: &VideoFrame,
     size: usize,
-) -> Result<Vec<(u8, Vec<u8>)>> {
+    begin: impl FnOnce(Arc<StudioPicture>) -> usize,
+) -> Result<usize> {
     validate_frame(frame, 1920, 1080)?;
     if !(225_000..=250_000).contains(&size) {
         return Err(SdkError::InvalidConfig("invalid Studio budget"));
     }
     let allocation = studio_allocation(frame, size)?;
-    let mut strips = Vec::with_capacity(9);
+    let mut writer = StudioWriter::new(allocation);
+    let count = begin(Arc::clone(&writer.picture));
+    if count == 0 {
+        return Ok(0);
+    }
     send_ready_strips(
         pool,
         STRIPS,
@@ -198,12 +259,9 @@ pub(crate) fn shared_studio(
             let budget = allocation[usize::from(id)];
             Ok(move || crate::JpegXsCodec::live_strip(&mut image, budget))
         },
-        |id, bytes, _| {
-            strips.push((id, bytes));
-            Ok(())
-        },
+        |id, bytes, _| writer.push(id, bytes),
     )?;
-    Ok(strips)
+    Ok(count)
 }
 
 /// Per-frame transmission summary returned by [`Sender::send_frame`] or
@@ -623,31 +681,24 @@ impl Sender {
     }
 
     #[cfg(feature = "jpegxs")]
-    pub(crate) fn emit_studio(
-        &mut self,
-        strips: &[(u8, Vec<u8>)],
-        pts: u32,
-        total: usize,
-    ) -> Result<()> {
+    pub(crate) fn emit_studio(&mut self, picture: &StudioPicture, pts: u32) -> Result<bool> {
         let mut wire = 0;
-        for (_, data) in strips {
-            wire += media_tx::strip_wire_bytes(
-                &self.tx_cfg,
-                data.len(),
-                self.fec,
-                self.ip_udp_overhead,
-            )?;
+        for &size in &picture.sizes {
+            wire += media_tx::strip_wire_bytes(&self.tx_cfg, size, self.fec, self.ip_udp_overhead)?;
         }
         self.check_studio_wire(wire)?;
         let fid = self.frame_id;
         self.frame_id = fid.wrapping_add(1);
-        for (pos, (id, bytes)) in strips.iter().enumerate() {
-            self.emit_strip(fid, pts, *id, bytes, true, pos + 1 == strips.len())?;
+        for (pos, slot) in picture.strips.iter().enumerate() {
+            let Some((id, bytes)) = slot.wait() else {
+                return Ok(false);
+            };
+            self.emit_strip(fid, pts, *id, bytes, true, pos + 1 == picture.strips.len())?;
+            self.stats.strips_sent += 1;
+            self.stats.coded_bytes += bytes.len() as u64;
         }
         self.stats.frames_sent += 1;
-        self.stats.strips_sent += u64::from(STRIPS);
-        self.stats.coded_bytes += total as u64;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn live_format(&self) -> (prism::negotiation::Params, bool) {
@@ -1557,6 +1608,34 @@ fn _status_anchor(_: Status) {}
 #[cfg(test)]
 mod tests {
     use super::negotiated_rate_mbps;
+
+    #[cfg(feature = "jpegxs")]
+    #[test]
+    fn viewers_share_ready_strips_and_wake_on_an_aborted_picture() {
+        let mut writer = super::StudioWriter::new([1; 9]);
+        let (seen, ready) = std::sync::mpsc::channel();
+        let viewers: [_; 2] = std::array::from_fn(|_| {
+            let picture = std::sync::Arc::clone(&writer.picture);
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let (id, data) = picture.strips[0].wait().as_ref().unwrap();
+                assert_eq!((*id, &data[..]), (0, &[7][..]));
+                seen.send(()).unwrap();
+                assert!(picture.strips[1].wait().is_none());
+            })
+        });
+        writer.push(0, vec![7]).unwrap();
+        for _ in 0..2 {
+            ready
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+        }
+        assert!(writer.push(1, vec![]).is_err());
+        drop(writer);
+        for viewer in viewers {
+            viewer.join().unwrap();
+        }
+    }
 
     #[cfg(feature = "jpegxs")]
     #[test]

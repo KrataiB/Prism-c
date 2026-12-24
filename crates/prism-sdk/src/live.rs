@@ -117,16 +117,13 @@ impl Subscription {
     }
 }
 
-#[cfg(feature = "jpegxs")]
-type StudioStrips = Vec<(u8, Vec<u8>)>;
-
 #[derive(Clone)]
 enum Item {
     Unit(u64, Arc<[u8]>, u32, bool),
     Audio(AudioCodec, u32, Arc<[u8]>),
     Metadata(Arc<[u8]>),
     #[cfg(feature = "jpegxs")]
-    Studio(Arc<StudioStrips>, u32, usize),
+    Studio(Arc<crate::sender::StudioPicture>, u32),
 }
 
 /// Per-subscriber snapshot. Enqueue success alone does not imply delivery.
@@ -197,9 +194,12 @@ fn serve(
             Ok(Item::Audio(codec, pts, bytes)) => tx.send_audio(codec, pts, &bytes)?,
             Ok(Item::Metadata(bytes)) => tx.metadata(&bytes)?,
             #[cfg(feature = "jpegxs")]
-            Ok(Item::Studio(strips, pts, size)) => {
-                tx.emit_studio(&strips, pts, size)?;
-                sent = 1;
+            Ok(Item::Studio(picture, pts)) => {
+                if tx.emit_studio(&picture, pts)? {
+                    sent = 1;
+                } else {
+                    discarded = 1;
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -452,6 +452,9 @@ impl Publisher {
         Ok(self.enqueue(&Item::Metadata(Arc::from(data))))
     }
     /// Encode nine independent strips once for every viewer of this rendition.
+    /// Each accepting viewer reserves one queue slot for the picture and can
+    /// transmit strips as they finish. An encoder failure releases waiting
+    /// workers and may leave an incomplete picture at the receiver.
     /// # Errors
     /// Requires a Studio publisher and a valid i422 frame and byte budget.
     #[cfg(feature = "jpegxs")]
@@ -461,8 +464,9 @@ impl Publisher {
             .as_ref()
             .filter(|_| self.format.is_some_and(|p| p.strip_count == 9))
             .ok_or(SdkError::InvalidConfig("Studio publisher required"))?;
-        let strips = crate::sender::shared_studio(pool, frame, size)?;
-        Ok(self.enqueue(&Item::Studio(Arc::new(strips), frame.pts_90khz, size)))
+        crate::sender::shared_studio(pool, frame, size, |picture| {
+            self.enqueue(&Item::Studio(picture, frame.pts_90khz))
+        })
     }
 }
 

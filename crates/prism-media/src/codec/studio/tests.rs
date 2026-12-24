@@ -68,6 +68,23 @@ fn constant_strip_has_a_fixed_main_header_and_zero_coefficients() {
 }
 
 #[test]
+fn sparse_groups_cannot_reuse_magnitudes_from_an_earlier_picture() {
+    let mut codec = Encoder::default();
+    let mut y = vec![128; 1920 * 16];
+    let c = vec![128; 960 * 16];
+    for (i, s) in y.iter_mut().enumerate() {
+        if i % 93 == 0 {
+            *s = 235;
+        }
+    }
+    let first = codec.encode([&y, &c, &c], 16, 3333).unwrap();
+    y.fill(128);
+    let next = codec.encode([&y, &c, &c], 16, 3333).unwrap();
+    assert!(first != next);
+    assert!(next == Encoder::default().encode([&y, &c, &c], 16, 3333).unwrap());
+}
+
+#[test]
 fn encoded_sign_cost_matches_uniform_quantization() {
     for bits in 1..=15 {
         for sample in 0..(1 << bits) {

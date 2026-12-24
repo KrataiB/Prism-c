@@ -71,26 +71,40 @@ fn classify(samples: &[i32], codes: &mut [[i16; 4]], widths: &mut [u8]) -> BandC
     let mut signs = [0u16; 16];
     let mut groups = [0u16; 16];
     let mut active = [0u16; 16];
-    for ((values, output), m) in samples.chunks(4).zip(codes).zip(&mut *widths) {
-        let mut group = [0i16; 4];
-        let mut mask = 0;
-        for (dst, &x) in group.iter_mut().zip(values) {
-            *dst = x.clamp(-32767, 32767) as i16;
-            mask |= u32::from(dst.unsigned_abs());
+    for ((block, out), levels) in samples
+        .chunks(32)
+        .zip(codes.chunks_mut(8))
+        .zip(widths.chunks_mut(8))
+    {
+        // An all-zero significance group has no VLC, data or signs at any
+        // truncation. Its previous coefficient storage remains unreachable.
+        if block == [0; 32] {
+            levels.fill(0);
+            continue;
         }
-        *output = group;
-        *m = magnitude(mask);
-        groups[usize::from(*m)] += 1;
-        if mask != 0 {
-            for value in group {
-                let limit = sign_limit(u32::from(value.unsigned_abs()), *m);
-                signs[usize::from(limit)] += 1;
+        let mut max = 0;
+        for ((values, output), m) in block.chunks(4).zip(out).zip(&mut *levels) {
+            let group = if let &[a, b, c, d] = values {
+                [a, b, c, d]
+            } else {
+                // Only the two 30-sample chroma bands have a short group.
+                [values[0], values[1], 0, 0]
+            }
+            .map(|x| x.clamp(-32767, 32767) as i16);
+            let unsigned = group.map(|x| u32::from(x.unsigned_abs()));
+            let mask = unsigned[0] | unsigned[1] | unsigned[2] | unsigned[3];
+            *m = magnitude(mask);
+            if mask != 0 {
+                *output = group;
+                max = max.max(*m);
+                groups[usize::from(*m)] += 1;
+                for value in unsigned {
+                    let limit = sign_limit(value, *m);
+                    signs[usize::from(limit)] += 1;
+                }
             }
         }
-    }
-    for chunk in widths.chunks(8) {
-        let max = chunk.iter().copied().max().unwrap_or(0);
-        active[usize::from(max)] += chunk.len() as u16;
+        active[usize::from(max)] += levels.len() as u16;
     }
     let mut costs = [Bits::default(); 16];
     let (mut nonzero, mut planes, mut vlcs, mut sign) = (0, 0, 0, 0);
@@ -190,10 +204,20 @@ impl Encoder {
                 out[position..position + 6].copy_from_slice(&slice_header(i / SLICE_ROWS));
                 position += 6;
             }
-            let limit = row.bytes(rank) + spare / (rows - i);
-            let choice = select_rank(rank, |r| row.bytes(r) <= limit);
-            let used = row.bytes(choice);
-            spare -= used - row.bytes(rank);
+            let base = row.bytes(rank);
+            let limit = base + spare / (rows - i);
+            let choice =
+                if limit == base || rank == Quantizer::MAX_RANK || row.bytes(rank + 1) > limit {
+                    rank
+                } else {
+                    select_rank(rank + 1, |r| row.bytes(r) <= limit)
+                };
+            let used = if choice == rank {
+                base
+            } else {
+                row.bytes(choice)
+            };
+            spare -= used - base;
             let len = if i + 1 == rows { used + spare } else { used };
             let precinct = &mut out[position..][..len];
             precinct[..3].copy_from_slice(&((len - PRECINCT_HEADER) as u32).to_be_bytes()[1..]);
