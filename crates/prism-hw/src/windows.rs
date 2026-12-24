@@ -7,6 +7,8 @@
 //! `MFTEnumEx` returns an array allocated by COM. Release the activation
 //! references and free the array with `CoTaskMemFree` after enumeration.
 
+mod events;
+use events::{Direction, Events};
 use std::sync::OnceLock;
 
 use prism_sdk::VideoFrame;
@@ -81,7 +83,7 @@ fn find_transform(
     input_subtype: GUID,
     output_subtype: GUID,
     hardware_only: bool,
-) -> Result<IMFTransform, VtError> {
+) -> Result<(IMFTransform, Events), VtError> {
     let in_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: input_subtype,
@@ -121,7 +123,9 @@ fn find_transform(
             let entries = unsafe { std::slice::from_raw_parts_mut(activations, count as usize) };
             chosen = activate_first(entries, |activation| {
                 // SAFETY: The activation reference stays live for the call.
-                unsafe { activation.ActivateObject::<IMFTransform>() }.ok()
+                let transform = unsafe { activation.ActivateObject::<IMFTransform>() }.ok()?;
+                let events = Events::open(&transform).ok()?;
+                Some((transform, events))
             });
         }
         // SAFETY: null is accepted, and otherwise the array came from MFTEnumEx.
@@ -207,6 +211,7 @@ fn wire_time(time: i64) -> Result<u32, VtError> {
 
 /// Media Foundation encoder.
 pub struct VtEncoder {
+    events: Events,
     mft: IMFTransform,
     cfg: VtEncoderConfig,
     nv12: Vec<u8>,
@@ -239,13 +244,14 @@ impl VtEncoder {
             ));
         }
         MfRuntime::acquire().map_err(|e| VtError::Codec(e.to_string()))?;
-        let mft = find_transform(
+        let (mft, events) = find_transform(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFVideoFormat_NV12,
             subtype,
             cfg.require_hardware,
         )?;
         Ok(Self {
+            events,
             mft,
             cfg,
             nv12: Vec::new(),
@@ -382,6 +388,7 @@ impl VtEncoder {
     ) -> Result<EncodedUnit, VtError> {
         let ticks = self.timeline.preview(pts_90khz)?;
         let time = sample_time(ticks)?;
+        self.events.wait(Direction::Input)?;
         // SAFETY: `sample` carries the initialized NV12 bytes created above.
         unsafe {
             sample
@@ -416,6 +423,7 @@ impl VtEncoder {
 
     #[allow(unsafe_code)]
     fn drain_output(&mut self, time: i64) -> Result<Vec<u8>, VtError> {
+        self.events.wait(Direction::Output)?;
         // SAFETY: stream 0 is the transform's only output stream.
         let info = unsafe { self.mft.GetOutputStreamInfo(0) }
             .map_err(|e| mf_error("GetOutputStreamInfo", &e))?;
@@ -538,7 +546,7 @@ fn to_annexb(data: Vec<u8>) -> Result<Vec<u8>, VtError> {
 /// Media Foundation decoder converting Annex B access units into frames.
 pub struct VtDecoder {
     profile: VtProfile,
-    mft: Option<IMFTransform>,
+    mft: Option<(IMFTransform, Events)>,
     configured: bool,
     timeline: crate::timeline::Timeline,
 }
@@ -593,7 +601,7 @@ impl VtDecoder {
             )?);
             self.configured = false;
         }
-        let Some(mft) = self.mft.as_ref() else {
+        let Some((mft, events)) = self.mft.as_mut() else {
             return Ok(None);
         };
         if !self.configured {
@@ -605,6 +613,7 @@ impl VtDecoder {
         let sample = create_sample(annexb)?;
         let ticks = self.timeline.preview(pts_90khz)?;
         let time = sample_time(ticks)?;
+        events.wait(Direction::Input)?;
         // SAFETY: `sample` is valid input for stream 0.
         unsafe {
             sample
@@ -614,14 +623,15 @@ impl VtDecoder {
                 .map_err(|e| mf_error("ProcessInput", &e))?;
         }
         self.timeline.commit(ticks);
-        drain_decoded(mft)
+        drain_decoded(mft, events)
     }
 }
 
 #[allow(unsafe_code)]
-fn drain_decoded(mft: &IMFTransform) -> Result<Option<VideoFrame>, VtError> {
+fn drain_decoded(mft: &IMFTransform, events: &mut Events) -> Result<Option<VideoFrame>, VtError> {
     let mut remaining_changes = 2;
     loop {
+        events.wait(Direction::Output)?;
         // SAFETY: stream 0 is the transform's output stream. Query its
         // requirements again after a format change.
         let info = unsafe { mft.GetOutputStreamInfo(0) }

@@ -94,7 +94,10 @@ BT.709 fields. Each subsequent IDR starts a fresh FFmpeg decode of its
 GOP. Every resulting NV12 byte must match uninterrupted playback. The
 same checks apply to the 640x360 preview. Platform tests inspect requested
 media attributes on Windows and V4L2 control IDs and color substitutions
-on Linux. Hardware comparison uses the same source
+on Linux. A Windows event queue supplies two input requests, a marker and
+one output notification. The test checks that an early input request is
+retained exactly once and errors and a timeout terminate the wait.
+Hardware comparison uses the same source
 and the same 8x8 SSIM-Y definition. It checks each platform decode against
 FFmpeg luma and interleaved chroma, including both replicated chroma rows.
 Refresh testing reports a failed second picture and measures the third

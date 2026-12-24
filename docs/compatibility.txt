@@ -86,7 +86,11 @@ https://github.com/KrataiB/Prism-c/tree/v0.2.0
 
 The platform adapters are VideoToolbox on macOS, Media Foundation on
 Windows and V4L2 M2M on Linux. A particular device may support only a
-subset. Windows CI checks H.264 output and PTS. Linux device operation
+subset. Windows CI checks H.264 output, PTS, color settings and synthetic
+Media Foundation events. Check the actual device for synchronous output or
+timely NeedInput and HaveOutput events and system-memory NV12 support.
+See https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts
+for the event contract. Linux device operation
 requires a compatible M2M device and controls. VideoToolbox tests for
 sustained rates and higher resolutions run separately. A skipped test,
 a successful build, or a virtual device probe cannot establish availability

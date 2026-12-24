@@ -76,6 +76,13 @@ Media Foundation encoders now check the returned sample time. Linux Live
 requires copied V4L2 capture timestamps for both directions. Run the
 five-frame rollover test on each intended device before a long session.
 
+The Windows adapter unlocks asynchronous Media Foundation transforms
+and waits for their input and output events. Recreate a codec after an
+event error or timeout. The wait limit is 250 ms per operation. Production
+latency targets still apply to the entire pipeline. Live requests explicit
+limited-range BT.709 on all three platforms. A Linux encoder must accept
+the requested codec profile and keep equivalent NV12 color settings.
+
 On macOS, LiveEncoder::encode_surface accepts an existing limited-range
 420v IOSurface and LiveEncoderConfig::prepare_surface creates one from a
 matching FrameBuffer. Keep using encode for packed NV12 input. Both entry

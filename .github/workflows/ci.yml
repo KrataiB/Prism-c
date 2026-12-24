@@ -112,6 +112,7 @@ jobs:
               tests::encoder_decoder_contract_never_panics \
               tests::decoder_preserves_distinct_pts_across_frames \
               windows::tests::h264_decoder_updates_dimensions_on_a_new_sequence \
+              windows::events::tests::media_events_grant_one_operation_each_and_preserve_early_input \
               windows::tests::live_media_types_carry_limited_bt709 \
               windows::tests::transform_selection_releases_all_activation_references
           elif [[ "$RUNNER_OS" == Linux ]]; then
@@ -210,6 +211,11 @@ jobs:
               --exact "$case_name" --color never | tee "$log"
             python3 -I tools/require-tests.py "$case_name" < "$log"
           done
+
+      - name: Check native platform codec adapters
+        if: runner.os != 'Linux' && matrix.profile == 'release'
+        shell: bash
+        run: cargo clippy --locked -p prism-hw --features studio --all-targets --no-deps -- -D warnings
 
       - name: Fetch independent Studio decoder
         if: runner.os == 'macOS' && matrix.profile == 'release'
