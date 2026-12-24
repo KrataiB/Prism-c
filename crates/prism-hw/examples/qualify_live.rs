@@ -169,14 +169,13 @@ impl Trial {
             let bound = Publisher::bind(cfg, true)?;
             let addr = SocketAddr::new(self.address.ip(), bound.local_port()?);
             publish(&folder, "ready", &addr.to_string())?;
-            let tx = bound.accept()?;
+            let mut tx = bound.accept()?;
+            if env::var("PRISM_CONNECTED_UDP").as_deref() == Ok("1") {
+                tx.connect_udp_peer()?;
+            }
             assert_eq!(tx.negotiated_mtu_width(), width, "sender fragment width");
             #[cfg(feature = "studio")]
-            let tx = {
-                let mut tx = tx;
-                tx.set_studio_interleaving(env::var("PRISM_INTERLEAVE").as_deref() == Ok("1"))?;
-                tx
-            };
+            tx.set_studio_interleaving(env::var("PRISM_INTERLEAVE").as_deref() == Ok("1"))?;
             assert_eq!(publisher.attach(tx)?, viewer, "viewer order");
         }
         let end = Instant::now() + Duration::from_secs(5);

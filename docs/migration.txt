@@ -86,6 +86,10 @@ source. Existing bars remain available through synthetic_1080p. The timing
 workflow records scene, link_mbps and pacing_mbps on every trial. Keep
 older trace summaries separate from the expanded comparison format.
 
+Sender::connect_udp_peer is optional. Existing callers keep sending to
+the explicit peer address on every datagram. If the application opts in,
+check local source selection and OS error handling before deployment.
+
 MediaCadence::new(fps_num, fps_den, sample_rate, start_pts) is optional.
 Call at(capture_index) for a FrameTiming with offset, pts_90khz, audio_start
 and audio_frames. Existing send and receive methods keep explicit PTS.

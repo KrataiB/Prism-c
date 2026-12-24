@@ -193,7 +193,7 @@ def summarize(folder, options, *, viewer=0, source=None):
     metrics = dict(revision=getattr(options, "revision", os.environ["GITHUB_SHA"]), mode=options.mode,
                    profile=options.profile, streams=options.streams, viewers=options.viewers,
                    scene=options.scene, frame_path=options.frame_path, studio_interleaving=options.studio_interleaving,
-                   rollover=options.rollover,
+                   rollover=options.rollover, connected_udp=options.connected_udp,
                    fragment_bytes=options.fragment_bytes, link_mbps=link, pacing_mbps=pacing, loss=options.loss,
                    impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
                    path="loopback" if options.role == "both" else "lan",
@@ -357,6 +357,7 @@ def run(args, base, temp):
     env["PRISM_FRAME_PATH"] = args.frame_path
     env["PRISM_FRAGMENT_BYTES"] = str(args.fragment_bytes)
     env["PRISM_INTERLEAVE"] = "1" if args.studio_interleaving else "0"
+    env["PRISM_CONNECTED_UDP"] = "1" if args.connected_udp else "0"
     env["PRISM_ROLLOVER"] = "1" if args.rollover else "0"
     relay = Impairment(args.impairment) if args.impairment else None
     if relay:
@@ -423,6 +424,7 @@ if __name__ == "__main__":
                         default=os.environ.get("PRISM_FRAME_PATH", "packed"))
     parser.add_argument("--studio-interleaving", action="store_true")
     parser.add_argument("--rollover", action="store_true")
+    parser.add_argument("--connected-udp", action="store_true")
     parser.add_argument("--scene", choices=("bars", "detail"), default=os.environ.get("PRISM_SCENE", "bars"))
     parser.add_argument("--role",choices=("rx","tx","both"),default="both")
     parser.add_argument("--frames",type=int,default=10800)
@@ -441,6 +443,8 @@ if __name__ == "__main__":
             ["git", "-C", str(args.built_from), "rev-parse", "HEAD"], text=True
         ).strip()
     validate_frame_path(args, sys.platform)
+    require(not args.connected_udp or (args.role == "both" and args.built_from is None),
+            "connected UDP study requires current loopback endpoints")
     require(not args.rollover or (
         args.role == "both" and args.mode in WIRE_LIMIT and args.viewers == args.streams == 1
         and not args.loss and not args.impairment and args.built_from is None

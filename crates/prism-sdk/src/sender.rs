@@ -949,6 +949,24 @@ impl Sender {
         Ok(())
     }
 
+    /// Ask the OS to associate this UDP socket with the established peer
+    /// before sending media or attaching to a [`crate::Publisher`].
+    /// This optional setting lasts for the rest of this sender's lifetime.
+    /// The socket keeps its local port. The OS may select a specific local
+    /// address and report asynchronous errors for an unreachable destination.
+    /// The default uses a destination address on each send.
+    ///
+    /// # Errors
+    /// Returns a protocol I/O error when the OS rejects the association,
+    /// or [`SdkError::Closed`] if the sender is closed.
+    pub fn connect_udp_peer(&mut self) -> Result<()> {
+        if self.is_closed() {
+            return Err(SdkError::Closed);
+        }
+        self.sock.connect_peer(self.peer_addr)?;
+        Ok(())
+    }
+
     /// Local UDP port bound by this sender.
     ///
     /// # Errors

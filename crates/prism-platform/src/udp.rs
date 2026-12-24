@@ -287,6 +287,7 @@ fn request_buffer(mut bytes: usize, current: Option<usize>, mut set: impl FnMut(
 /// non-blocking mode to avoid redundant `setsockopt` calls per packet.
 pub struct Socket {
     inner: UdpSocket,
+    peer: Option<Address>,
     wait_mode: Cell<WaitMode>,
 }
 
@@ -326,6 +327,7 @@ impl Socket {
         }
         Ok(Self {
             inner: socket,
+            peer: None,
             wait_mode: Cell::new(WaitMode::Unset),
         })
     }
@@ -354,14 +356,39 @@ impl Socket {
             .map_err(|_| Status::Io)
     }
 
+    /// Associate this bound UDP socket with one destination for its remaining
+    /// lifetime. The OS may then report asynchronous network errors directly.
+    /// Datagrams already queued before this call still need source checks.
+    ///
+    /// # Errors
+    /// [`Status::Invalid`] for a different second peer. Returns [`Status::Io`]
+    /// if the OS cannot establish the association.
+    pub fn connect_peer(&mut self, peer: Address) -> Result<(), Status> {
+        if let Some(current) = self.peer {
+            return if current == peer {
+                Ok(())
+            } else {
+                Err(Status::Invalid)
+            };
+        }
+        self.inner.connect(peer.0).map_err(|_| Status::Io)?;
+        self.peer = Some(peer);
+        Ok(())
+    }
+
     /// Sends one datagram. macOS send-buffer exhaustion is retried briefly.
     ///
     /// # Errors
     /// [`Status::MessageTooLarge`] when the OS refuses the datagram for
-    /// exceeding the path MTU with fragmentation prevented;
+    /// exceeding the path MTU with fragmentation prevented. Returns
+    /// [`Status::Invalid`] on a connected socket for a different destination, or
     /// [`Status::Io`] on other OS failure or short send.
     pub fn send(&self, dst: Address, buf: &[u8]) -> Result<(), Status> {
-        send_datagram(buf.len(), || self.inner.send_to(buf, dst.0))
+        match self.peer {
+            Some(peer) if peer != dst => Err(Status::Invalid),
+            Some(_) => send_datagram(buf.len(), || self.inner.send(buf)),
+            None => send_datagram(buf.len(), || self.inner.send_to(buf, dst.0)),
+        }
     }
 
     fn configure_wait(&self, timeout_ms: Option<u32>) -> Result<(), Status> {
@@ -597,6 +624,46 @@ mod tests {
             })
         );
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn connected_peer_keeps_the_port_and_only_sends_to_its_single_destination() {
+        for (ip, v6) in [("127.0.0.1", false), ("::1", true)] {
+            let mut tx = Socket::open(Some(ip), 0, v6, 0).unwrap();
+            let rx = Socket::open(Some(ip), 0, v6, 0).unwrap();
+            let other = Socket::open(Some(ip), 0, v6, 0).unwrap();
+            let address =
+                |socket: &Socket| Address::parse(ip, socket.local_port().unwrap()).unwrap();
+            let local = address(&tx);
+            let peer = address(&rx);
+            let foreign = address(&other);
+            tx.connect_peer(peer).unwrap();
+            tx.connect_peer(peer).unwrap();
+            assert_eq!(tx.connect_peer(foreign), Err(Status::Invalid));
+            assert_eq!(tx.send(foreign, b"wrong"), Err(Status::Invalid));
+            assert_eq!(address(&tx), local);
+            tx.send(peer, b"picture").unwrap();
+            let mut buf = [0; 16];
+            assert_eq!(
+                rx.receive_timeout(&mut buf, Some(1000)).unwrap(),
+                RecvOutcome::Datagram {
+                    len: 7,
+                    from: local
+                }
+            );
+            assert_eq!(&buf[..7], b"picture");
+            other.send(local, b"other").unwrap();
+            rx.send(local, b"ack").unwrap();
+            assert_eq!(
+                tx.receive_timeout(&mut buf, Some(1000)).unwrap(),
+                RecvOutcome::Datagram { len: 3, from: peer }
+            );
+            assert_eq!(&buf[..3], b"ack");
+            assert_eq!(
+                tx.receive_timeout(&mut buf, Some(0)).unwrap(),
+                RecvOutcome::Timeout
+            );
+        }
     }
 
     #[test]

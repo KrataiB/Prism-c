@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, paired, quality, rate-study, high-study, vt-study, timing, rollover, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, mtu-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, paired, quality, rate-study, high-study, vt-study, timing, rollover, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, udp-study, mtu-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -74,7 +74,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","paired","quality","rate-study","high-study","vt-study","timing","rollover","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study","mtu-study"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","paired","quality","rate-study","high-study","vt-study","timing","rollover","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study","udp-study","mtu-study"]'), inputs.experiment)
     runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
@@ -202,6 +202,14 @@ jobs:
               if [[ "$timer" == coarse ]]; then export PRISM_COARSE_TIMING=1; fi
               if [[ "$timer" == spin ]]; then export PRISM_SPIN_TIMING=1; fi
               trial performance 0
+            done
+            cat "$results" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$EXPERIMENT" == udp-study ]]; then
+            for socket in default connected connected default default connected connected default; do
+              args=()
+              if [[ "$socket" == connected ]]; then args=(--connected-udp); fi
+              python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
+                --frames "$FRAMES" ${args[@]+"${args[@]}"} | tee -a "$results"
             done
             cat "$results" >> "$GITHUB_STEP_SUMMARY"
           elif [[ "$EXPERIMENT" == mtu-study ]]; then

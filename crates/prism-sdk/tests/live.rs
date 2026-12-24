@@ -180,12 +180,23 @@ fn four_subscribers_share_video_with_independent_tally() {
 
 #[test]
 fn subscription_rekeys_and_requires_a_fresh_picture() {
+    for connected in [false, true] {
+        rekey_subscription(connected);
+    }
+}
+
+fn rekey_subscription(connected: bool) {
     let bound = Publisher::bind(config(9, 1), false).unwrap();
     let mut cfg = config(1, 9);
     cfg.peer_addr = Some(([127, 0, 0, 1], bound.local_port().unwrap()).into());
     let join = thread::spawn(move || Subscription::connect(cfg, false).unwrap());
     let mut sender = bound.accept().unwrap();
     let mut sub = join.join().unwrap();
+    if connected {
+        let port = sender.local_port().unwrap();
+        sender.connect_udp_peer().unwrap();
+        assert_eq!(sender.local_port().unwrap(), port);
+    }
     sub.request_rekey().unwrap();
     let end = Instant::now() + Duration::from_secs(3);
     loop {

@@ -140,6 +140,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?);
         }
         let mut sender = Sender::connect_with_pixel_format(cfg, fmt)?;
+        if env::var("PRISM_CONNECTED_UDP").as_deref() == Ok("1") {
+            sender.connect_udp_peer()?;
+        }
         assert_eq!(
             sender.negotiated_mtu_width(),
             width,

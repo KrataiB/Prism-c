@@ -231,6 +231,11 @@ workloads and lists failed gates across all five runs per profile.
   hosted-fanout One publisher and four loopback viewers of the same mode.
                 Requires Studio, Live or preview.
   hosted-streams Four independent loopback streams on the same runner.
+  udp-study     Alternate explicit addresses and connected sender UDP
+                sockets on one runner, in A B B A order twice. Both paths
+                keep the handshake, payload, FEC and receiver unchanged.
+                Compare sender CPU, delivery, latency and misses by pair.
+                Loopback omits remote routing and ICMP behavior.
   mtu-study     Native only. Sweep 1,390, 1,432, 4,028 and 8,932 bytes
                 per fragment in both orders on one loopback runner. Check
                 exact decoded samples, rate and tail latency at each size.

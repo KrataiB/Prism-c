@@ -207,3 +207,8 @@ Studio feedback tests hold the G8 base constant and exercise G4 selection
 at the 250 ms age, 10 per thousand loss and 8,333 us jitter boundaries.
 Moving 2,400 bytes across a strip boundary changes the repair cost with
 the same total. The larger profile must respect the same 150 Mbps cap.
+
+The connected UDP test uses three ephemeral loopback sockets for each
+address family. The peer exchanges picture and ack. A different socket's
+datagram must not be delivered. The subscription rekey case runs with
+both the default and connected sender.

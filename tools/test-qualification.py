@@ -23,7 +23,7 @@ class Measurements(unittest.TestCase):
         self.root = Path(private.name)
         self.args = SimpleNamespace(
             binary=Path(__file__), frames=3, streams=1, loss=0, skew_us=100,
-            mode="studio", viewers=1, profile="performance", role="rx", gate=True, rollover=False,
+            mode="studio", viewers=1, profile="performance", role="rx", gate=True, rollover=False, connected_udp=False,
             link="default", scene="bars", frame_path="packed", studio_interleaving=False, fragment_bytes=1390,
         )
         with (self.root / "tx.trace").open("w") as output:
@@ -301,7 +301,7 @@ class Measurements(unittest.TestCase):
             compare(trials)
         self.assertIn("-10.00%", out.getvalue())
         self.assertIn("throughput (5/5)", out.getvalue())
-        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"), ("frame_path", "surface"), ("rollover", True), ("studio_interleaving", True), ("fragment_bytes", 8932),
+        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"), ("frame_path", "surface"), ("rollover", True), ("connected_udp", True), ("studio_interleaving", True), ("fragment_bytes", 8932),
                             ("link_mbps", 2500), ("impairment", "burst"), ("clock_error_us", 200)]:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 compare([dict(trials[0], **{name: value}), *trials[1:]])

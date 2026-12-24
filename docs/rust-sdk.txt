@@ -254,6 +254,14 @@ with PixelFormat::Nv12, then send_frame_buffer and recv_frame_buffer.
 These buffer methods also support packed i422. FrameBuffer can describe
 P010 and P210. Check backend support before selecting them.
 
+On a fixed unicast route you can call sender.connect_udp_peer() once
+after setup and before media or Publisher::attach. This asks the OS to
+associate the UDP socket with the established destination until close.
+The port stays the same. The OS may choose a specific source address on
+a wildcard bind and report asynchronous errors when a peer disappears.
+Keep the default when the local route needs to change mid-session.
+The association does not authenticate a peer or provide delivery receipts.
+
 For Studio push, enable the same JPEG XS configuration on both ends, then
 call sender.enable_studio(250_000) after connecting. For audio use
 bind_with_audio and connect_with_audio. For external video call
