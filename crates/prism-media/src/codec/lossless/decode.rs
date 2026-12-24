@@ -93,7 +93,7 @@ fn decode_simple_block(
 
 /// Decodes one plane row by row. Returns false on malformed input or scratch
 /// allocation failure. The caller discards partial output on failure.
-pub(super) fn decode_plane(
+pub(super) fn decode_plane<const REUSE: bool>(
     codec: LosslessCodec,
     input: &[u8],
     io_pos: &mut usize,
@@ -120,8 +120,31 @@ pub(super) fn decode_plane(
         return false;
     }
 
+    let mut history = super::repeat::Rows::default();
+    let tags = if supports_radix10_runs {
+        blocks_per_row
+    } else {
+        0
+    };
     for r in 0..height {
         let row_start = usize::from(r) * stride;
+        // Replay only a complete, already validated sequence. Trailing
+        // bytes, short input and changed predictors take the normal path.
+        if REUSE
+            && let Some((index, range)) = history.find(
+                usize::from(r),
+                *io_pos,
+                &mut scratch.prev_tags[..tags],
+                plane,
+                spec,
+                |_, bytes| input[*io_pos..].starts_with(&input[bytes]),
+            )
+        {
+            let start = index * stride;
+            plane.copy_within(start..start + usize::from(width), row_start);
+            *io_pos += range.len();
+            continue;
+        }
         let (head, row) = plane.split_at_mut(row_start);
         let pred_row: Option<&[u8]> = if r > 0 {
             Some(&head[(usize::from(r) - 1) * stride..])

@@ -173,3 +173,10 @@ The release SDK test sends two synthetic detail pictures at 225,000
 and 250,000 bytes to two loopback viewers. The second subscriber uses
 cross-strip interleaving. Both sessions must deliver identical decoded
 planes, timestamps, coded byte counts, packet totals and payload sizes.
+
+Native row reuse covers all five codec IDs, row periods 1, 2, 3, 4
+and 8, a single changed sample, different per-row padding and truncation.
+Both the sizing pass and emitted bytes must match the full block codec.
+The T4 fixture repeats identical samples with decimal and predictive
+tags before an ineligible decimal run. Identical two-bit residual bytes
+in a second vector must increment each row's samples from 1 through 6.

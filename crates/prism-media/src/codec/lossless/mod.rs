@@ -14,6 +14,7 @@
 mod decode;
 mod encode;
 mod radix10;
+mod repeat;
 
 pub use super::geometry::LosslessCodec;
 
@@ -292,7 +293,7 @@ fn encode_planes(
     if (out.len() as u64) < worst {
         let mut required = 3;
         for (plane, spec) in planes.into_iter().zip(specs) {
-            encode::encode_plane(codec, plane, spec, None, &mut required, scratch)?;
+            encode::encode_plane::<true>(codec, plane, spec, None, &mut required, scratch)?;
         }
         if out.len() < required {
             return Err(Status::BufferTooSmall.into());
@@ -302,7 +303,7 @@ fn encode_planes(
     out[2] = strip_id;
     let mut pos = 3;
     for (plane, spec) in planes.into_iter().zip(specs) {
-        encode::encode_plane(codec, plane, spec, Some(out), &mut pos, scratch)?;
+        encode::encode_plane::<true>(codec, plane, spec, Some(out), &mut pos, scratch)?;
     }
     Ok(pos)
 }
@@ -386,10 +387,9 @@ fn decode_planes(
     let [a, b] = codec_magic(codec);
     let mut pos = 3;
     if input.starts_with(&[a, b, strip_id])
-        && planes
-            .iter_mut()
-            .zip(specs)
-            .all(|(plane, spec)| decode::decode_plane(codec, input, &mut pos, plane, spec, scratch))
+        && planes.iter_mut().zip(specs).all(|(plane, spec)| {
+            decode::decode_plane::<true>(codec, input, &mut pos, plane, spec, scratch)
+        })
         && pos == input.len()
     {
         return Ok(());
@@ -584,6 +584,153 @@ mod tests {
         let ok_lane = [0u8; 27];
         assert!(unpack_radix10_digits(&ok_lane, 0, &mut block));
         assert_eq!([0u8; 64], block);
+    }
+
+    #[test]
+    fn native_repeated_rows_match_full_coding_and_preserve_padding() {
+        for codec in [
+            LosslessCodec::PredictiveBlocks,
+            LosslessCodec::SplitBlocks,
+            LosslessCodec::Radix10,
+            LosslessCodec::Radix10ShortTail,
+            LosslessCodec::RowRuns,
+        ] {
+            for period in [1, 2, 3, 4, 8] {
+                let spec = PlaneSpec {
+                    stride: 135,
+                    width: 128,
+                    height: 27,
+                };
+                let mut source = vec![0; spec.stride * usize::from(spec.height)];
+                for (i, row) in source.chunks_mut(spec.stride).enumerate() {
+                    for (x, value) in row[..128].iter_mut().enumerate() {
+                        *value = 50 + ((x + 3 * (i % period)) % 10) as u8;
+                    }
+                    row[128..].fill(i as u8);
+                }
+                source[14 * 135 + 27] = 220;
+                let mut scratch = Scratch::default();
+                let mut full = vec![0; 27 * 130];
+                let mut fast = full.clone();
+                let (mut end, mut n) = (0, 0);
+                encode::encode_plane::<false>(
+                    codec,
+                    &source,
+                    spec,
+                    Some(&mut full),
+                    &mut end,
+                    &mut scratch,
+                )
+                .unwrap();
+                encode::encode_plane::<true>(
+                    codec,
+                    &source,
+                    spec,
+                    Some(&mut fast),
+                    &mut n,
+                    &mut scratch,
+                )
+                .unwrap();
+                assert_eq!(end, n);
+                assert!(full.iter().eq(&fast));
+                n = 0;
+                encode::encode_plane::<true>(codec, &source, spec, None, &mut n, &mut scratch)
+                    .unwrap();
+                assert_eq!(n, end);
+                let mut output = vec![0xbd; source.len()];
+                let mut pos = 0;
+                assert!(decode::decode_plane::<true>(
+                    codec,
+                    &fast[..n],
+                    &mut pos,
+                    &mut output,
+                    spec,
+                    &mut scratch
+                ));
+                assert_eq!(n, pos);
+                for (a, b) in output.chunks(135).zip(source.chunks(135)) {
+                    assert_eq!(&a[..128], &b[..128]);
+                    assert_eq!(&a[128..], &[0xbd; 7]);
+                }
+                assert!(!decode::decode_plane::<true>(
+                    codec,
+                    &fast[..n - 1],
+                    &mut 0,
+                    &mut output,
+                    spec,
+                    &mut scratch
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn native_reuse_requires_matching_pixels_and_previous_decimal_tags() {
+        // Raw, decimal, and predictive blocks can have identical pixels
+        // but different eligibility for a following decimal run.
+        let mut input = vec![];
+        for _ in 0..2 {
+            input.push(9 + 60);
+            input.extend_from_slice(&[0; 27]);
+        }
+        let decimal = input.clone();
+        input.extend_from_slice(&[RADIX10_RUN_TAG, 2]);
+        input.extend_from_slice(&[0; 54]);
+        input.extend_from_slice(&decimal);
+        input.extend_from_slice(&[0, 0]);
+        input.extend_from_slice(&[RADIX10_RUN_TAG, 2]);
+        input.extend_from_slice(&[0; 54]);
+        let spec = PlaneSpec {
+            width: 128,
+            height: 5,
+            stride: 128,
+        };
+        for value in [false, true] {
+            let mut pixels = [0; 5 * 128];
+            let mut scratch = Scratch::default();
+            let mut pos = 0;
+            let valid = if value {
+                decode::decode_plane::<true>(
+                    LosslessCodec::RowRuns,
+                    &input,
+                    &mut pos,
+                    &mut pixels,
+                    spec,
+                    &mut scratch,
+                )
+            } else {
+                decode::decode_plane::<false>(
+                    LosslessCodec::RowRuns,
+                    &input,
+                    &mut pos,
+                    &mut pixels,
+                    spec,
+                    &mut scratch,
+                )
+            };
+            assert!(!valid);
+            assert_eq!(pos, input.len() - 54);
+        }
+        // Repeating residual bytes still advance their predictor.
+        let spec = PlaneSpec {
+            width: 64,
+            height: 6,
+            stride: 64,
+        };
+        let mut row = vec![2];
+        row.extend_from_slice(&[0xff; 16]);
+        let mut pixels = [0; 384];
+        assert!(decode::decode_plane::<true>(
+            LosslessCodec::PredictiveBlocks,
+            &row.repeat(6),
+            &mut 0,
+            &mut pixels,
+            spec,
+            &mut Scratch::default()
+        ));
+        for (i, row) in pixels.chunks_exact(64).enumerate() {
+            assert_eq!(row, &[i as u8 + 1; 64]);
+        }
     }
 
     #[test]

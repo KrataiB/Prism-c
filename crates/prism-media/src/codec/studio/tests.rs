@@ -545,7 +545,7 @@ fn high_component_and_slice_reuse_preserves_changes_at_both_filter_edges() {
             (1, height - 6),
             (2, height - 1),
         ] {
-            planes[c][line * WIDTHS[c] + 93] ^= 235;
+            planes[c][line * WIDTHS[c] + 93] ^= 0xeb;
             let input = planes.each_ref().map(Vec::as_slice);
             let budget = 222 * height + 5;
             let expected = full

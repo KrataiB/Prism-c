@@ -150,7 +150,7 @@ fn advance_checked(io_pos: &mut usize, add: usize, out_cap: usize) -> Result<()>
 
 /// Encodes one plane row by row, predicting from the previous row (zero on
 /// the first). With `out == None` it only measures, advancing `io_pos`.
-pub(super) fn encode_plane(
+pub(super) fn encode_plane<const REUSE: bool>(
     codec: LosslessCodec,
     plane: &[u8],
     spec: PlaneSpec,
@@ -175,8 +175,32 @@ pub(super) fn encode_plane(
             .map_err(|()| Status::OutOfMemory)?;
     }
 
+    let mut history = super::repeat::Rows::default();
+    let tags = if supports_radix10_runs {
+        blocks_per_row
+    } else {
+        0
+    };
+    let samples = |r: usize| &plane[r * stride..][..usize::from(width)];
     for r in 0..height {
-        let row = &plane[usize::from(r) * stride..];
+        let row = samples(usize::from(r));
+        if REUSE
+            && let Some((_, range)) = history.find(
+                usize::from(r),
+                *io_pos,
+                &mut scratch.prev_tags[..tags],
+                plane,
+                spec,
+                |i, _| samples(i) == row,
+            )
+        {
+            let start = *io_pos;
+            advance_checked(io_pos, range.len(), out_cap)?;
+            if let Some(o) = out.as_deref_mut() {
+                o.copy_within(range, start);
+            }
+            continue;
+        }
         let pred_row: Option<&[u8]> = if r > 0 {
             Some(&plane[usize::from(r - 1) * stride..])
         } else {

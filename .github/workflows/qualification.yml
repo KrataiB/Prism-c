@@ -94,7 +94,7 @@ jobs:
         if: inputs.experiment == 'paired'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 22111348e1a1e81db5302a23e0fef4753cb53974
+          ref: 65642a9b0d9bf0b8cc5fe69f20c97b3f84584d3a
           path: pair-reference
           persist-credentials: false
       - name: Compare revisions on the same runner

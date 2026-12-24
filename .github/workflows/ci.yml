@@ -151,6 +151,8 @@ jobs:
             cancelled_handshakes_release_the_bound_port \
             key_identity_save_load_and_debug_redacts_secrets \
             codec::lossless::tests::native_codec_fixture_streams_match_literal_bytes \
+            codec::lossless::tests::native_repeated_rows_match_full_coding_and_preserve_padding \
+            codec::lossless::tests::native_reuse_requires_matching_pixels_and_previous_decimal_tags \
             lossless_nv12_udp_repairs_and_holds_expected_rows_with_original_pts \
             lossless_udp_preserves_packed_recordings \
             software_codec_delivers_every_frame_with_the_default_budget \
