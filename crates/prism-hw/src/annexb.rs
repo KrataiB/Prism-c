@@ -41,36 +41,58 @@ pub fn length_prefixed_to_annexb(
 /// Splits an Annex B byte stream into individual NAL units (without start codes).
 #[must_use]
 pub fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
-    let mut units = Vec::new();
-    let mut i = 0usize;
-    let mut start: Option<usize> = None;
+    units(data).collect()
+}
 
-    while i + 3 <= data.len() {
-        let sc_len = if i + 4 <= data.len() && data[i..i + 4] == START_CODE {
-            4
-        } else if data[i..i + 3] == [0, 0, 1] {
-            3
-        } else {
-            0
-        };
-        if sc_len > 0 {
-            if let Some(s) = start
-                && i > s
-            {
-                units.push(&data[s..i]);
-            }
-            i += sc_len;
-            start = Some(i);
-            continue;
+// A start code ends in 01 preceded by at least two zero bytes. Skip
+// eight bytes at a time when none can end a code. The byte test permits
+// false positives, which the explicit prefix comparison resolves.
+fn start_code(data: &[u8]) -> Option<(usize, usize)> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let (words, tail) = data.get(2..)?.as_chunks::<8>();
+    let mut cursor = 2;
+    let locate = |index: usize| {
+        if data[index - 2..=index] != [0, 0, 1] {
+            return None;
         }
-        i += 1;
+        let width = if index >= 3 && data[index - 3] == 0 {
+            4
+        } else {
+            3
+        };
+        Some((index + 1 - width, width))
+    };
+    for word in words {
+        let bits = u64::from_ne_bytes(*word) ^ ONES;
+        if bits.wrapping_sub(ONES) & !bits & HIGH != 0
+            && let Some(prefix) = (cursor..cursor + 8).find_map(locate)
+        {
+            return Some(prefix);
+        }
+        cursor += 8;
     }
-    if let Some(s) = start
-        && s < data.len()
-    {
-        units.push(&data[s..]);
-    }
-    units
+    (cursor..cursor + tail.len()).find_map(locate)
+}
+
+// The public splitter tolerates empty units and an arbitrary prefix.
+// The Live inspector below enforces stricter framing with the same scan.
+fn units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut remaining = start_code(data).map(|(at, size)| &data[at + size..]);
+    std::iter::from_fn(move || {
+        loop {
+            let bytes = remaining.take()?;
+            let stop = if let Some((at, size)) = start_code(bytes) {
+                remaining = Some(&bytes[at + size..]);
+                at
+            } else {
+                bytes.len()
+            };
+            if stop != 0 {
+                return Some(&bytes[..stop]);
+            }
+        }
+    })
 }
 
 fn is_refresh_nal(header: u8, is_hevc: bool) -> bool {
@@ -84,7 +106,7 @@ fn is_refresh_nal(header: u8, is_hevc: bool) -> bool {
 /// Returns whether the bitstream contains an independently decodable picture.
 #[must_use]
 pub fn contains_refresh(data: &[u8], is_hevc: bool) -> bool {
-    split_annexb(data).into_iter().any(|nal| {
+    units(data).any(|nal| {
         nal.first()
             .is_some_and(|header| is_refresh_nal(*header, is_hevc))
     })
@@ -95,13 +117,21 @@ pub fn contains_refresh(data: &[u8], is_hevc: bool) -> bool {
 /// (types 7/8).
 #[must_use]
 pub fn annexb_to_length_prefixed(data: &[u8], is_hevc: bool) -> (Vec<Vec<u8>>, Vec<u8>, bool) {
+    let mut slices = Vec::new();
+    let (sets, refresh) = write_length_prefixed(data, is_hevc, &mut slices);
+    (sets, slices, refresh)
+}
+
+pub(crate) fn write_length_prefixed(
+    data: &[u8],
+    is_hevc: bool,
+    slices: &mut Vec<u8>,
+) -> (Vec<Vec<u8>>, bool) {
+    slices.clear();
+    slices.reserve(data.len());
     let mut param_sets = Vec::new();
-    let mut slices = Vec::with_capacity(data.len());
     let mut is_idr = false;
-    for nal in split_annexb(data) {
-        if nal.is_empty() {
-            continue;
-        }
+    for nal in units(data) {
         if is_hevc {
             let nal_type = (nal[0] >> 1) & 0x3F;
             if matches!(nal_type, 32..=34) {
@@ -121,7 +151,34 @@ pub fn annexb_to_length_prefixed(data: &[u8], is_hevc: bool) -> (Vec<Vec<u8>>, V
             slices.extend_from_slice(nal);
         }
     }
-    (param_sets, slices, is_idr)
+    (param_sets, is_idr)
+}
+
+// The usual inter picture has four-byte lengths and no new parameter
+// sets. Rewrite only those prefixes in the platform's owned allocation.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn normalize_sample(
+    sets: &[Vec<u8>],
+    mut sample: Vec<u8>,
+    width: usize,
+) -> Result<Vec<u8>, crate::VtError> {
+    if !sets.is_empty() || width != 4 {
+        return try_to_annexb(sets, &sample, width);
+    }
+    if sample.is_empty() {
+        return Err(INVALID);
+    }
+    let mut rest = sample.as_mut_slice();
+    while !rest.is_empty() {
+        let (prefix, data) = rest.split_first_chunk_mut::<4>().ok_or(INVALID)?;
+        let len = u32::from_be_bytes(*prefix) as usize;
+        if len == 0 {
+            return Err(INVALID);
+        }
+        rest = data.get_mut(len..).ok_or(INVALID)?;
+        *prefix = START_CODE;
+    }
+    Ok(sample)
 }
 
 /// Normalize one complete AVCC/HVCC sample, rejecting partial output.
@@ -136,7 +193,13 @@ pub fn try_to_annexb(
     if !(1..=4).contains(&width) || sample.is_empty() || sets.iter().any(Vec::is_empty) {
         return Err(INVALID);
     }
-    let mut out = Vec::with_capacity(sample.len());
+    let capacity = sets
+        .iter()
+        .try_fold(sample.len(), |total, set| {
+            total.checked_add(4)?.checked_add(set.len())
+        })
+        .ok_or(INVALID)?;
+    let mut out = Vec::with_capacity(capacity);
     for set in sets {
         out.extend_from_slice(&START_CODE);
         out.extend_from_slice(set);
@@ -187,12 +250,7 @@ pub fn inspect_live(mut data: &[u8], hevc: bool) -> Result<bool, crate::VtError>
             .strip_prefix(&START_CODE)
             .or_else(|| data.strip_prefix(&[0, 0, 1]))
             .ok_or(INVALID)?;
-        let end = bytes
-            .windows(3)
-            .position(|p| p == [0, 0, 1])
-            .map_or(bytes.len(), |i| {
-                if i > 0 && bytes[i - 1] == 0 { i - 1 } else { i }
-            });
+        let end = start_code(bytes).map_or(bytes.len(), |(at, _)| at);
         let (nal, next) = bytes.split_at(end);
         if nal.len() < 2 + usize::from(hevc) || nal[0] & 128 != 0 {
             return Err(INVALID);
@@ -257,6 +315,58 @@ pub fn inspect_live(mut data: &[u8], hevc: bool) -> Result<bool, crate::VtError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_start_codes_survive_chunk_boundaries_and_escape_bytes() {
+        let first = [0x41, 0xc0, 0, 0, 3, 1, 3, 1];
+        let next = [0x0c, 0xff, 0xff, 0x80];
+        for offset in 0..40 {
+            for prefix in [&START_CODE[..], &[0, 0, 1]] {
+                let mut slice = first.to_vec();
+                slice.extend(std::iter::repeat_n(0x7e, offset));
+                let stream = [&START_CODE, slice.as_slice(), prefix, &next].concat();
+                assert_eq!(split_annexb(&stream), [slice.as_slice(), &next]);
+                assert!(!inspect_live(&stream, false).unwrap());
+                assert!(!contains_refresh(&stream, false));
+                let mut truncated = stream;
+                truncated.extend_from_slice(prefix);
+                assert!(inspect_live(&truncated, false).is_err());
+                assert_eq!(split_annexb(&truncated), [slice.as_slice(), &next]);
+            }
+        }
+    }
+
+    #[test]
+    fn scanner_preserves_the_legacy_splitter_boundaries() {
+        let stream = [4, 0, 0, 1, 0, 0, 1, 9, 0, 0, 0, 0, 0, 1, 7, 0, 0];
+        assert_eq!(split_annexb(&stream), [&[9, 0, 0][..], &[7, 0, 0]]);
+        for len in 0..=32 {
+            assert!(split_annexb(&vec![0; len]).is_empty());
+            assert!(split_annexb(&vec![1; len]).is_empty());
+        }
+        assert!(inspect_live(&stream, false).is_err());
+    }
+
+    #[test]
+    fn normalizing_owned_samples_keeps_the_allocation_and_rejects_partial_data() {
+        let bytes = vec![0, 0, 0, 2, 0x41, 0xc0, 0, 0, 0, 2, 0x0c, 0x80];
+        let ptr = bytes.as_ptr();
+        let coded = normalize_sample(&[], bytes, 4).unwrap();
+        assert_eq!(coded.as_ptr(), ptr);
+        assert_eq!(coded, [0, 0, 0, 1, 0x41, 0xc0, 0, 0, 0, 1, 0x0c, 0x80]);
+        for sample in [
+            vec![],
+            vec![0, 0, 0, 0],
+            vec![0, 0, 0, 1, 2, 0],
+            vec![255; 4],
+        ] {
+            assert!(normalize_sample(&[], sample, 4).is_err());
+        }
+        assert_eq!(
+            normalize_sample(&[vec![7, 9]], vec![2, 8, 1], 1).unwrap(),
+            [0, 0, 0, 1, 7, 9, 0, 0, 0, 1, 8, 1]
+        );
+    }
 
     #[test]
     fn annexb_round_trip_hevc_params_and_idr() {

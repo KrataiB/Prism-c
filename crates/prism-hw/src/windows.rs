@@ -511,7 +511,7 @@ fn to_annexb(data: Vec<u8>) -> Result<Vec<u8>, VtError> {
     if data.starts_with(&[0, 0, 1]) || data.starts_with(&crate::annexb::START_CODE) {
         return Ok(data);
     }
-    crate::annexb::try_to_annexb(&[], &data, 4)
+    crate::annexb::normalize_sample(&[], data, 4)
 }
 
 /// Media Foundation decoder converting Annex B access units into frames.

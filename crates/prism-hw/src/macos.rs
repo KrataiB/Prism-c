@@ -20,7 +20,7 @@ use videotoolbox::compression::{
 use videotoolbox::decompression::{DecodedFrame, DecompressionSession};
 use videotoolbox::session::Codec;
 
-use crate::annexb::{annexb_to_length_prefixed, try_to_annexb};
+use crate::annexb::{normalize_sample, write_length_prefixed};
 use crate::{EncodedUnit, VtEncoderConfig, VtError, VtProfile};
 
 const FOURCC_X422: u32 = u32::from_be_bytes(*b"x422"); // 10-bit 4:2:2 bi-planar video range
@@ -820,7 +820,7 @@ impl VtEncoder {
         } else {
             (Vec::new(), self.nal_width.get())
         };
-        let data = try_to_annexb(&param_sets, &encoded.data, nal_len_size)?;
+        let data = normalize_sample(&param_sets, encoded.data, nal_len_size)?;
         self.nal_width.set(nal_len_size);
         let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(EncodedUnit {
@@ -862,6 +862,7 @@ pub struct VtDecoder {
     session: Option<DecompressionSession>,
     format_desc: Option<CMFormatDescription>,
     last_param_sets: Vec<Vec<u8>>,
+    sample_bytes: Vec<u8>,
     timeline: crate::timeline::Timeline,
     output_slot: Arc<Mutex<Option<DecodedFrame>>>,
 }
@@ -883,6 +884,7 @@ impl VtDecoder {
             session: None,
             format_desc: None,
             last_param_sets: Vec::new(),
+            sample_bytes: Vec::new(),
             timeline: crate::timeline::Timeline::default(),
             output_slot: Arc::new(Mutex::new(None)),
         }
@@ -921,8 +923,8 @@ impl VtDecoder {
             ));
         }
         let is_hevc = self.profile.is_hevc();
-        let (param_sets, avcc_data, _is_idr) = annexb_to_length_prefixed(annexb, is_hevc);
-        if avcc_data.is_empty() {
+        let (param_sets, _) = write_length_prefixed(annexb, is_hevc, &mut self.sample_bytes);
+        if self.sample_bytes.is_empty() {
             return Ok(None);
         }
         if !param_sets.is_empty() && param_sets != self.last_param_sets {
@@ -951,7 +953,7 @@ impl VtDecoder {
         let (Some(session), Some(fmt)) = (self.session.as_ref(), self.format_desc.as_ref()) else {
             return Ok(None);
         };
-        let block = CMBlockBuffer::create(&avcc_data)
+        let block = CMBlockBuffer::create(&self.sample_bytes)
             .ok_or_else(|| VtError::Codec("failed creating CMBlockBuffer".to_owned()))?;
         let invalid = raw::CMTime {
             value: 0,
@@ -970,7 +972,7 @@ impl VtDecoder {
             },
             decodeTimeStamp: invalid,
         };
-        let sample_size = avcc_data.len();
+        let sample_size = self.sample_bytes.len();
         let mut sb_ptr: raw::CMSampleBufferRef = ptr::null_mut();
         // SAFETY: `block` and `fmt` are valid retained CoreMedia objects for the
         // duration of this call; `timing` and `sample_size` live on stack with
