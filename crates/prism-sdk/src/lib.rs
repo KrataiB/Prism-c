@@ -1,7 +1,15 @@
 //! Rust SDK for low-latency video over IP and PXV recording with Prism.
 //!
-//! Send lossless i422 or NV12 frames and externally encoded access units.
-//! The SDK combines [`prism`] sessions with UDP and key storage from [`prism_platform`].
+//! For a known destination, connect a [`Sender`] to a bound [`Receiver`].
+//! For a switcher or monitor, bind a [`Publisher`] and connect a
+//! [`Subscription`] for each viewer. The publisher shares one rendition
+//! among up to four unicast sessions. A separate publisher can serve preview.
+//!
+//! Native video preserves i422 or NV12 samples. Enable `jpegxs` for
+//! fixed-budget Studio pictures and `discovery` for IPv4 mDNS. Use
+//! [`CodecKind::External`] for application-supplied access units. Exchange
+//! verified public keys before connecting, including for discovered peers.
+//! [`PxvWriter`] records raw pictures and their original 90 kHz timestamps.
 //!
 //! # Quickstart
 //!

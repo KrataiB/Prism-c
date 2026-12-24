@@ -9,6 +9,10 @@ description = "Rust SDK for low-latency video over IP and PXV recording with Pri
 [lib]
 name = "prism_sdk"
 
+[[example]]
+name = "studio"
+required-features = ["jpegxs"]
+
 [features]
 default = []
 discovery = ["prism-platform/discovery"]

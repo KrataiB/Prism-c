@@ -29,7 +29,7 @@ pub enum CodecKind {
     Radix10,
     /// Native lossless coding with radix-10 runs.
     Lossless,
-    /// Pure-Rust ISO/IEC 21122 JPEG XS 8-bit 4:2:2 intra strips (visually lossless).
+    /// JPEG XS 8-bit 4:2:2 intra strips. Quantization can change samples.
     #[cfg(feature = "jpegxs")]
     JpegXs(JpegXsConfig),
     /// External hardware or third-party full-frame access-unit codec carried over
@@ -86,7 +86,8 @@ impl CodecKind {
     }
 }
 
-/// Tuning parameters for the pure-Rust JPEG XS codec backend.
+/// Tuning for general JPEG XS encoding. Studio uses a fixed byte budget,
+/// its own decomposition and quantization, and requires parallel strips.
 #[cfg(feature = "jpegxs")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JpegXsConfig {

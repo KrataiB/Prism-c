@@ -54,10 +54,17 @@ Document synthetic inputs in the [fixture guide](tests/fixtures/README.txt).
 Use independent expected values rather than generating them with the code under test.
 
 Run tests and verification only in [GitHub Actions](.github/workflows/ci.yml).
-Check the exact revision for formatting, Clippy, workspace tests, the SDK
-quickstart and interoperability. A missing dependency or skipped required suite
-is a failure. Report hardware and runtime results only for paths exercised.
+Check the exact revision for formatting, Clippy, workspace tests, API links,
+the SDK quickstart, the [two-viewer example](crates/prism-sdk/examples/studio.rs)
+and interoperability. A missing dependency or skipped required suite is a
+failure. Report hardware and runtime results only for paths exercised.
 [Miri](.github/workflows/miri.yml) runs separately.
+
+For performance or codec changes, follow the
+[qualification guide](docs/production.txt). Record the workflow URL, exact
+revision, mode, frame count, runner and every failed gate. Compare the same
+inputs and settings. Keep quality, interoperability and throughput checks
+independent. Physical LAN results require dedicated hosts.
 
 The [SDK interop tests](crates/prism-sdk/tests/mixed_revisions.rs) exchange
 i422 and NV12 with the pinned v0.2.0 executable in both directions. CI runs

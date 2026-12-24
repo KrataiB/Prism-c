@@ -90,6 +90,7 @@ jobs:
         if: runner.os == 'Linux' && matrix.profile == 'release'
         shell: bash
         run: |
+          RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --locked --workspace --all-features --no-deps
           cargo test --locked --release -p prism-sdk --doc -- --color never | tee "$RUNNER_TEMP/sdk-doc.log"
           grep -E '^test .*src/lib.rs - \(line [0-9]+\) \.\.\. ok$' "$RUNNER_TEMP/sdk-doc.log"
 
@@ -173,6 +174,7 @@ jobs:
           cargo clippy --locked -p prism-media --features studio --all-targets -- -D warnings
           cargo clippy --locked -p prism-sdk --features discovery,jpegxs --all-targets -- -D warnings
           cargo clippy --locked -p prism-hw --features studio --all-targets -- -D warnings
+          cargo run --locked --release -p prism-sdk --features jpegxs --example studio
           cargo build --locked --release -p prism-sdk --example qualify
           python3 -I tools/qualify.py target/release/examples/qualify i422 --frames 30
 

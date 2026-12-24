@@ -59,3 +59,8 @@ minimal NAL headers for parser boundaries only. live_interop.rs generates
 access unit through Prism. The independent decoder checks geometry, frame
 count, frame types and profile. Hardware comparison uses the same source
 and the same 8x8 SSIM-Y definition. Temporary media stays in memory.
+
+The two-viewer example in ../../crates/prism-sdk/examples/studio.rs uses
+one synthetic picture at index one, 800 stereo silence samples and the
+ASCII label Camera 1. Both peers send independent Tally states. The example
+checks the combined state and both receivers' audio and video timestamps.

@@ -1,68 +1,73 @@
-# Prism — low-latency video over IP
+# Prism
 
-Prism is a Rust protocol and SDK for sending live video over a local network.
-Its goal is to give developers building switchers, monitors and recorders an
-**open-source alternative to NDI**. Prism uses its own UDP protocol. It cannot
-send or receive NDI streams directly.
+Prism is a Rust SDK and UDP protocol for live video on a studio LAN. Build
+a camera source, a switcher input, a multiview monitor or a recorder. Your
+application supplies capture, playback, device clocks and the user interface.
 
-[SDK quickstart](crates/prism-sdk/src/lib.rs#L6-L34) · [Rust guide](docs/rust-sdk.txt) · [Compatibility](docs/compatibility.txt) · [Migration](docs/migration.txt)
+**Status — evaluation on a controlled LAN.** The release criteria include
+timing, image fidelity, recovery, multi-viewer operation and sustained runs
+on physical devices. Several criteria are still open. See the
+[qualification guide](docs/production.txt) before putting Prism on air.
 
-## From capture to playback
+Prism uses its own discovery records, session handshake and packet formats.
+NDI is a workflow and performance reference. An NDI receiver cannot join
+a Prism source directly.
 
-A sender takes frames from your capture code and sends them to a receiver
-that knows the sender's public key. Your application decides what to do when
-packets arrive late. A multiview monitor can fill missing regions from the
-previous picture. A recorder can discard incomplete frames and preserve the
-original timestamps so gaps remain visible on the timeline.
+## Try a local feed
 
-The native lossless codec divides each 1920 × 1080 picture into nine horizontal
-strips. The receiver can decode a complete strip while packets for other strips
-are still in flight. XOR parity can repair packet loss within the limits of
-the negotiated protection mode.
+Start with the [SDK quickstart](crates/prism-sdk/src/lib.rs). It pairs two
+temporary identities, transfers a synthetic frame over loopback and checks
+every byte. For a switcher integration, follow the
+[two-viewer example](crates/prism-sdk/examples/studio.rs). It publishes one
+JPEG XS picture and a matching block of audio, sends a camera label and
+reads program and preview Tally from separate subscribers. Both examples
+run in [GitHub Actions](.github/workflows/ci.yml) without camera hardware.
 
-| Input | Rust interface | Use it for |
+Use the [Rust guide](docs/rust-sdk.txt) for Cargo dependencies, source
+selection, peer keys, frame ownership, timestamps and failure handling.
+Read the [migration guide](docs/migration.txt) if you are moving from the
+earlier applications or C interface.
+
+## Choose a rendition
+
+| Need | Path | Input and encoding |
 | --- | --- | --- |
-| 8-bit planar 4:2:2 (`i422`) | `VideoFrame` | Separate Y, U and V planes |
-| 8-bit 4:2:0 (`nv12`) | `FrameBuffer` | Luma and interleaved UV without planar conversion |
-| Encoded video | `CodecKind::External` | Access units from a platform or third-party codec |
-| PXV v1 recordings | `PxvReader` and `PxvWriter` | Reading and writing samples with 90 kHz timestamps |
+| Preserve every sample | Native | 1080p i422 or NV12 with lossless strip coding |
+| Keep 4:2:2 on a limited link | Studio | 1080p60 i422 with nine independently coded JPEG XS strips |
+| Send a lower-rate main feed | Live | 1080p60 NV12 with H.264 High or H.265 Main |
+| Monitor without receiving the main feed | Preview | Separate 640 × 360p30 H.264 rendition |
+| Use an existing encoder | External | One complete coded access unit per picture |
 
-## Build a sender and receiver
+The Live and preview presets request hardware encoding. Probe the actual
+device and inspect the resulting stream before advertising a profile.
+For x264 and x265 integrations, the [codec tests](crates/prism-hw/tests/live_interop.rs)
+show how to exchange Annex B access units and check an independent decode.
+PXV v1 files store uncompressed samples and 90 kHz timestamps.
 
-Start with the [runnable Rust example](crates/prism-sdk/src/lib.rs#L6-L34).
-It binds a UDP receiver on an available loopback port, connects a sender and
-compares the received frame against the source. It needs no camera or hardware
-encoder. The [SDK guide](docs/rust-sdk.txt) covers Cargo setup, persistent
-identities, LAN addresses, frame deadlines and recording.
+## Choose who connects
 
-This workspace ships libraries. Applications supply capture, display and user
-controls. The optional `discovery` feature locates IPv4 sources and receivers over mDNS.
-Use `Publisher` and `Subscription` for camera selection, shared encoding for
-up to four unicast viewers per rendition, Tally, metadata and timed audio.
-If your integration launches a Prism executable,
-read the [migration guide](docs/migration.txt) before upgrading.
+* **Receiver selects a source.** Use `Publisher` and `Subscription`.
+  One publisher shares the encoded rendition among up to four unicast
+  viewers. Give each viewer its own listener, verified identity and link
+  budget. Use a second publisher for preview. Enable `discovery` for IPv4
+  mDNS or configure addresses directly.
+* **Source calls a known receiver.** Bind a `Receiver` and connect a
+  `Sender`. This is the path covered by the Native
+  [v0.2.0 compatibility tests](crates/prism-sdk/tests/mixed_revisions.rs).
 
-## Choose a crate
+## Library map
 
-- [prism-sdk](crates/prism-sdk) owns UDP sessions and exposes the frame and recording APIs.
-- [prism](crates/prism) exposes packet, codec and session primitives for custom event loops.
-- [prism-platform](crates/prism-platform) provides sockets, clocks, randomness and key storage.
-- [prism-hw](crates/prism-hw) adapts platform codecs on macOS, Windows and Linux. Available profiles depend on the device and driver.
+| Crate | Responsibility |
+| --- | --- |
+| [prism-sdk](crates/prism-sdk) | Sessions over UDP, frame buffers, subscriptions and PXV |
+| [prism-hw](crates/prism-hw) | VideoToolbox, Media Foundation and V4L2 adapters |
+| [prism](crates/prism) | Public protocol API for custom event loops |
+| [prism-platform](crates/prism-platform) | Network, clocks, key storage, randomness and discovery |
+| [prism-media](crates/prism-media) | Codecs, fragmentation, loss recovery and pacing |
+| [prism-session](crates/prism-session) | Pairing, negotiation, handshake and rekey |
+| [prism-crypto](crates/prism-crypto) | RustCrypto adapters |
+| [prism-core](crates/prism-core) | Shared identifiers, layouts and errors |
 
-## Performance and qualification
-
-[Production qualification](docs/production.txt) describes the Native,
-Studio JPEG XS, Live AVC/HEVC, preview and Efficient HEVC profiles and remaining
-device tests. The [manual workflow](.github/workflows/qualification.yml)
-compares stripped 1080p60 endpoints and exercises a dedicated LAN lab.
-
-## Development status
-
-Prism is under active development. [GitHub Actions](.github/workflows/ci.yml)
-exercises debug and release builds on Linux, macOS and Windows. Separate
-[interoperability tests](crates/prism-sdk/tests/mixed_revisions.rs) exchange
-lossless video with v0.2.0 and compare the recordings byte for byte.
-[Compatibility notes](docs/compatibility.txt) explain what these tests cover
-and where you still need measurements on your own network.
-
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Releases](https://github.com/KrataiB/Prism-c/releases) · [MIT license](LICENSE)
+[Compatibility](docs/compatibility.txt) · [Production criteria](docs/production.txt) ·
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
+[Releases](https://github.com/KrataiB/Prism-c/releases) · [MIT license](LICENSE)
