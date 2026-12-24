@@ -27,6 +27,11 @@ on:
         type: choice
         required: true
         options: ['600', '10800']
+      hosted_os:
+        description: Apple Silicon image for hosted experiments
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
 
 permissions:
   contents: read
@@ -46,7 +51,7 @@ defaults:
 jobs:
   hosted:
     if: contains(fromJSON('["compare","quality","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
-    runs-on: macos-15
+    runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
       - &checkout

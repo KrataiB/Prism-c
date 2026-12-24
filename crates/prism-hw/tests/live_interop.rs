@@ -298,6 +298,10 @@ fn live_hardware_bidirectional() {
         let reference = reference(mode, &source);
         let step = 90_000 / u32::from(mode.format().fps_num);
         let mut decoder = mode.decoder().unwrap();
+        let expected = decoded(mode, &reference);
+        let size = mode.format().frame_bytes().unwrap();
+        let width = usize::from(mode.format().width);
+        let luma = width * usize::from(mode.format().height);
         for (id, unit) in pictures(mode, &reference).into_iter().enumerate() {
             let pts = step * id as u32;
             let frame = decoder.decode_annexb(unit, pts).unwrap().unwrap();
@@ -305,9 +309,24 @@ fn live_hardware_bidirectional() {
                 (frame.width, frame.height, frame.pts_90khz),
                 (mode.format().width, mode.format().height, pts)
             );
+            // Compare the actual hardware samples against the software
+            // decode. The SDK repeats each NV12 chroma row for i422.
+            let (y, uv) = expected[id * size..][..size].split_at(luma);
+            assert!(frame.y == y, "{mode:?} luma mismatch at {id}");
+            for (c, plane) in [&frame.u, &frame.v].into_iter().enumerate() {
+                assert_eq!(plane.len(), luma / 2);
+                for (pair, row) in plane.chunks_exact(width).zip(uv.chunks_exact(width)) {
+                    let (first, second) = pair.split_at(width / 2);
+                    assert!(
+                        first == second && first.iter().eq(row[c..].iter().step_by(2)),
+                        "{mode:?} chroma plane {c} mismatch at {id}"
+                    );
+                }
+            }
         }
         drop(decoder);
-        let baseline = similarity(mode, &source, &decoded(mode, &reference));
+        let baseline = similarity(mode, &source, &expected);
+        drop(expected);
         let mut encoder = LiveEncoder::new(mode).unwrap();
         let mut stream = Vec::new();
         for (id, bytes) in source
@@ -328,13 +347,21 @@ fn live_hardware_bidirectional() {
 #[ignore = "requires live hardware with synchronous feedback"]
 fn live_idr_feedback() {
     use std::time::{Duration, Instant};
-    for mode in [Mode::Avc, Mode::Hevc] {
+    for mode in [Mode::Avc, Mode::Hevc, Mode::Preview] {
         let addr = "127.0.0.1:0".parse().unwrap();
         let a = KeyIdentity::generate().unwrap();
         let b = KeyIdentity::generate().unwrap();
         let mut rx = StreamConfig::default_1080p60(addr, b, a.public_key(), mode.codec());
         let mut tx =
             StreamConfig::default_1080p60(addr, a, rx.local_identity.public_key(), mode.codec());
+        let fmt = mode.format();
+        let step = 90_000 / u32::from(fmt.fps_num);
+        for config in [&mut rx, &mut tx] {
+            config.width = fmt.width;
+            config.height = fmt.height;
+            config.fps_num = fmt.fps_num;
+            config.fps_den = fmt.fps_den;
+        }
         tx.pacing_mbps = Some(800);
         rx.pacing_mbps = Some(800);
         let bound = Publisher::bind(tx, false).unwrap();
@@ -357,7 +384,7 @@ fn live_idr_feedback() {
                     thread::sleep(Duration::from_micros(100));
                 }
             }
-            frame.set_pts_90khz(id * 1500);
+            frame.set_pts_90khz(id * step);
             frame.luma_mut().fill(17 + id as u8);
             let unit = encoder.encode(&frame, id == 2).unwrap();
             if id == 2 {
@@ -374,7 +401,10 @@ fn live_idr_feedback() {
                     .decode_annexb(&got.payload, got.pts_90khz)
                     .unwrap()
                     .unwrap();
-                assert_eq!(picture.pts_90khz, id * 1500);
+                assert_eq!(
+                    (picture.width, picture.height, picture.pts_90khz),
+                    (fmt.width, fmt.height, id * step)
+                );
                 if id == 2 {
                     let elapsed = start.unwrap().elapsed();
                     eprintln!("{mode:?} feedback to decoded IDR {elapsed:?}");

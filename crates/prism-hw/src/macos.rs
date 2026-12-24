@@ -301,6 +301,10 @@ fn upload_biplanar(
         // SAFETY: the IOSurface is locked for writing. Its stride and height describe
         // the allocated plane. The mutable slice ends before locking another plane.
         let dst = unsafe { std::slice::from_raw_parts_mut(ptr, stride * height) };
+        if stride == row_bytes {
+            dst.copy_from_slice(samples);
+            continue;
+        }
         for (dst_row, src_row) in dst
             .chunks_exact_mut(stride)
             .zip(samples.chunks_exact(row_bytes))
@@ -535,8 +539,31 @@ impl VtEncoder {
         };
         if constant {
             encoder.set_rate(cfg.bitrate_bps, true)?;
+            encoder.request_low_delay();
         }
         Ok(encoder)
+    }
+
+    // Only the live presets opt into these hints. Some device encoders
+    // reject optional properties. CBR and the no-reorder request remain
+    // mandatory and every encoded unit is checked by LiveEncoder.
+    #[allow(unsafe_code)]
+    fn request_low_delay(&self) {
+        use videotoolbox::ffi;
+        let delay = apple_cf::cf::CFNumber::from_i64(0);
+        // SAFETY: VideoToolbox exposes these settings through its untyped
+        // property API. The CFNumber lives across the call. The CFBoolean
+        // and the keys are immutable system constants of the required type.
+        unsafe {
+            let _ = self.session.set_property(
+                ffi::kVTCompressionPropertyKey_MaxFrameDelayCount,
+                delay.as_ptr().cast(),
+            );
+            let _ = self.session.set_property(
+                ffi::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                ffi::kCFBooleanTrue.cast(),
+            );
+        }
     }
 
     /// Changes the encoder's target average bitrate between pictures.

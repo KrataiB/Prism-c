@@ -58,7 +58,11 @@ minimal NAL headers for parser boundaries only. live_interop.rs generates
 41 testsrc2 NV12 pictures with FFmpeg and sends each complete x264 or x265
 access unit through Prism. The independent decoder checks geometry, frame
 count, frame types and profile. Hardware comparison uses the same source
-and the same 8x8 SSIM-Y definition. Temporary media stays in memory.
+and the same 8x8 SSIM-Y definition. It checks each platform decode against
+FFmpeg luma and interleaved chroma, including both replicated chroma rows.
+Refresh testing reports a failed second picture and measures the third
+picture at 1,500 ticks per main or 3,000 per preview interval. Temporary
+media stays in memory.
 
 The two-viewer example in ../../crates/prism-sdk/examples/studio.rs uses
 one synthetic picture at index one, 800 stereo silence samples and the

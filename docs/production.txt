@@ -90,7 +90,9 @@ Both decode to native pixel buffers. Qualify the actual camera separately.
 Actions experiments
 -------------------
 
-Dispatch Prism LAN qualification from the reviewed main revision. Save
+Dispatch Prism LAN qualification from the reviewed main revision. The
+hosted_os input selects macos-15 by default or macos-26 for a separate
+comparison. Keep measurements from different images separate. Save
 the run URL, exact SHA, Apple model, OS, Rust version and network settings
 with each decision. Run CI and the separate Miri workflow at that SHA.
 A missing job or failed gate leaves the affected capability unqualified.
