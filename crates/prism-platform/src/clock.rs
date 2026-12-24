@@ -42,7 +42,7 @@ fn wait_with_spin(deadline: Instant, spin: Duration) {
             std::hint::spin_loop();
             continue;
         }
-        let delay = remaining - spin;
+        let delay = remaining.saturating_sub(spin);
         #[cfg(target_os = "macos")]
         if darwin_wait(delay) {
             continue;

@@ -140,9 +140,36 @@ pub struct ViewerStats {
     pub transport: crate::SenderStats,
     pub rate: Option<crate::RateRecommendation>,
 }
+#[derive(Default)]
+struct ViewerState {
+    snapshot: ViewerStats,
+    // The producer may drop a picture while this worker finishes an older
+    // IDR. Only a subsequent IDR repairs that particular prediction chain.
+    last_gap: Option<u64>,
+}
+
+impl ViewerState {
+    fn rejected(&mut self, item: &Item) {
+        self.snapshot.discarded += 1;
+        if let Item::Unit(index, ..) = item {
+            self.last_gap = Some(*index);
+            self.snapshot.needs_idr = true;
+        }
+    }
+
+    fn update_refresh(&mut self, requested: bool, sent_idr: Option<u64>) {
+        if let (Some(gap), Some(idr)) = (self.last_gap, sent_idr)
+            && idr.wrapping_sub(gap).cast_signed() > 0
+        {
+            self.last_gap = None;
+        }
+        self.snapshot.needs_idr = requested || self.last_gap.is_some();
+    }
+}
+
 struct Viewer {
     queue: Option<mpsc::SyncSender<Item>>,
-    stats: Arc<Mutex<ViewerStats>>,
+    stats: Arc<Mutex<ViewerState>>,
     progress: Arc<Condvar>,
     worker: Option<thread::JoinHandle<()>>,
     audio: bool,
@@ -160,11 +187,12 @@ impl Drop for Viewer {
 fn serve(
     tx: &mut Sender,
     rx: &mpsc::Receiver<Item>,
-    state: &Mutex<ViewerStats>,
+    state: &Mutex<ViewerState>,
     progress: &Condvar,
 ) -> Result<()> {
     let mut expected = None;
-    let mut refresh = true;
+    let external = tx.live_format().0.strip_count == 1;
+    let mut refresh = external;
     let mut gap = true;
     loop {
         let item = rx.recv_timeout(Duration::from_millis(5));
@@ -173,6 +201,7 @@ fn serve(
             return Err(SdkError::Closed);
         }
         refresh |= tx.take_idr_requested();
+        let mut sent_idr = None;
         let mut sent = 0;
         let mut discarded = 0;
         match item {
@@ -185,6 +214,7 @@ fn serve(
                 } else {
                     tx.send_access_unit(&bytes, pts, idr)?;
                     if idr {
+                        sent_idr = Some(index);
                         refresh = false;
                         gap = false;
                     }
@@ -204,18 +234,20 @@ fn serve(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        let mut status = state
+        // send_access_unit also polls after sending. Expose that feedback
+        // before wait_for_sent can wake the producer for its next capture.
+        refresh |= tx.take_idr_requested();
+        let mut view = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        view.update_refresh(refresh && external, sent_idr);
+        let status = &mut view.snapshot;
         status.tally = tx.tally();
-        if sent != 0 || refresh {
-            status.needs_idr = refresh && tx.live_format().0.strip_count == 1;
-        }
         status.sent += sent;
         status.discarded += discarded;
         status.rate = tx.rate_recommendation();
         status.transport = tx.stats();
-        drop(status);
+        drop(view);
         if sent != 0 {
             progress.notify_all();
         }
@@ -296,9 +328,12 @@ impl Publisher {
             self.pool.get_or_insert(tx.share_studio_encoder()?);
         }
         let (queue, rx) = mpsc::sync_channel(4);
-        let stats = Arc::new(Mutex::new(ViewerStats {
-            needs_idr: external,
-            ..ViewerStats::default()
+        let stats = Arc::new(Mutex::new(ViewerState {
+            snapshot: ViewerStats {
+                needs_idr: external,
+                ..ViewerStats::default()
+            },
+            last_gap: None,
         }));
         let worker_view = Arc::clone(&stats);
         let progress = Arc::new(Condvar::new());
@@ -307,13 +342,13 @@ impl Publisher {
             .name("prism-viewer".into())
             .spawn(move || {
                 let outcome = serve(&mut tx, &rx, &worker_view, &worker_progress);
-                let mut snapshot = worker_view
+                let mut state = worker_view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                snapshot.stopped = true;
-                snapshot.failed = !matches!(outcome, Ok(()) | Err(SdkError::Closed));
-                snapshot.tally = Tally::default();
-                drop(snapshot);
+                state.snapshot.stopped = true;
+                state.snapshot.failed = !matches!(outcome, Ok(()) | Err(SdkError::Closed));
+                state.snapshot.tally = Tally::default();
+                drop(state);
                 worker_progress.notify_all();
             })
             .map_err(|_| SdkError::Closed)?;
@@ -346,9 +381,10 @@ impl Publisher {
     }
     pub fn stats(&self) -> impl Iterator<Item = ViewerStats> + '_ {
         self.viewers.iter().map(|v| {
-            *v.stats
+            v.stats
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot
         })
     }
 
@@ -369,8 +405,8 @@ impl Publisher {
                 .stats
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while state.sent < count {
-                if state.stopped {
+            while state.snapshot.sent < count {
+                if state.snapshot.stopped {
                     return Err(SdkError::Closed);
                 }
                 let remaining = timeout.saturating_sub(start.elapsed());
@@ -410,14 +446,10 @@ impl Publisher {
             {
                 queued += 1;
             } else {
-                let mut status = v
-                    .stats
+                v.stats
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                status.discarded += 1;
-                if matches!(item, Item::Unit(..)) {
-                    status.needs_idr = true;
-                }
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rejected(item);
             }
         }
         queued
@@ -474,6 +506,27 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_keyframe_cannot_acknowledge_a_later_gap() {
+        let mut state = ViewerState::default();
+        state.rejected(&Item::Unit(u64::MAX - 1, Arc::from([1]), 10, false));
+        state.rejected(&Item::Unit(u64::MAX, Arc::from([2]), 20, true));
+        assert_eq!(state.snapshot.discarded, 2);
+        assert!(state.snapshot.needs_idr);
+        state.update_refresh(false, Some(u64::MAX - 2));
+        assert!(state.snapshot.needs_idr);
+        state.update_refresh(false, None);
+        assert!(state.snapshot.needs_idr);
+        state.update_refresh(true, Some(0));
+        assert!(state.snapshot.needs_idr);
+        state.update_refresh(false, Some(1));
+        assert!(!state.snapshot.needs_idr);
+        state.rejected(&Item::Metadata(Arc::from([3])));
+        assert!(!state.snapshot.needs_idr);
+        assert_eq!(state.snapshot.discarded, 3);
+    }
+
     #[test]
     fn one_full_queue_does_not_block_another() {
         let mut publisher = Publisher::new();

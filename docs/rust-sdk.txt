@@ -94,7 +94,8 @@ Publish program and preview
    returned by each send. Check publisher.stats() for sent, discarded,
    stopped, failed, needs_idr, rate and transport on each worker. A full
    queue drops that viewer's item. After a gap in inter-coded video the
-   worker suppresses dependent pictures until an IDR. If an encode advanced
+   worker suppresses dependent pictures until an IDR. An older queued IDR
+   cannot clear the need to recover a later gap. If an encode advanced
    the prediction chain but you could not submit the picture, force an IDR
    before resuming. Check the per-viewer recommendations before choosing
    a rate for a shared encoder.
