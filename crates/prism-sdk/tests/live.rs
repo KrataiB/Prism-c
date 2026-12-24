@@ -202,3 +202,124 @@ fn subscription_rekeys_and_requires_a_fresh_picture() {
     sub.receiver().finish_access_unit(unit, true).unwrap();
     assert_eq!(sub.receiver().live_stats().rekeys, 1);
 }
+
+#[test]
+fn cancelled_source_and_subscription_release_their_sockets() {
+    use prism_sdk::SdkError;
+    use std::sync::atomic::AtomicBool;
+
+    let cancelled = AtomicBool::new(true);
+    let bound = Publisher::bind(config(9, 1), true).unwrap();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.local_port().unwrap()));
+    let mut cfg = config(1, 9);
+    cfg.peer_addr = Some(addr);
+    assert!(matches!(
+        Subscription::connect_interruptible(cfg, true, &cancelled),
+        Err(SdkError::Handshake("handshake interrupted"))
+    ));
+    assert!(matches!(
+        bound.accept_interruptible(&cancelled),
+        Err(SdkError::Handshake("handshake interrupted"))
+    ));
+    let _again = std::net::UdpSocket::bind(addr).unwrap();
+}
+
+#[test]
+fn polling_refreshes_lost_tally_and_restores_it_on_the_first_rekey_control() {
+    use prism::protocol::MsgType;
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::atomic::AtomicBool;
+
+    let bound = Publisher::bind(config(9, 1), false).unwrap();
+    let source = SocketAddr::from(([127, 0, 0, 1], bound.local_port().unwrap()));
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut cfg = config(1, 9);
+    cfg.peer_addr = Some(relay.local_addr().unwrap());
+    let (confirmed, confirm) = std::sync::mpsc::channel();
+    let forward = thread::spawn(move || {
+        let mut viewer = None;
+        let mut session = None;
+        let mut dropped = 0;
+        let mut rekeyed = false;
+        let mut data = [0; 2048];
+        for _ in 0..64 {
+            let (len, from) = relay.recv_from(&mut data).unwrap();
+            let packet = &data[..len];
+            if from == source {
+                relay.send_to(packet, viewer.unwrap()).unwrap();
+                if rekeyed && packet[2] >> 4 == MsgType::DATA.0 {
+                    return (relay, dropped);
+                }
+                continue;
+            }
+            viewer = Some(from);
+            if packet[2] >> 4 == MsgType::CONTROL.0 {
+                let sid = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+                let seq = u32::from_be_bytes(packet[8..12].try_into().unwrap());
+                let initial = *session.get_or_insert(sid) == sid;
+                // Lose the first Tally in the initial session and the
+                // confirmation (keepalive zero) in the next session.
+                if (initial && seq == 1) || (!initial && seq == 0) {
+                    dropped += 1;
+                    continue;
+                }
+                if !initial && !rekeyed {
+                    assert_eq!(seq, 1);
+                    relay.send_to(packet, source).unwrap();
+                    rekeyed = true;
+                    confirmed.send(()).unwrap();
+                    continue;
+                }
+            }
+            relay.send_to(packet, source).unwrap();
+        }
+        panic!("no rekey control");
+    });
+
+    let join = thread::spawn(move || {
+        Subscription::connect_interruptible(cfg, false, &AtomicBool::new(false)).unwrap()
+    });
+    let tx = bound.accept_interruptible(&AtomicBool::new(false)).unwrap();
+    let mut sub = join.join().unwrap();
+    assert!(sub.set_tally_refresh(Some(Duration::ZERO)).is_err());
+    sub.set_tally_refresh(Some(Duration::from_millis(100)))
+        .unwrap();
+    let value = Tally {
+        program: true,
+        preview: true,
+    };
+    sub.set_tally(value).unwrap();
+    let mut publisher = Publisher::new();
+    publisher.attach(tx).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while publisher.tally() != value {
+        assert!(Instant::now() < end);
+        assert!(sub.receiver().recv_access_unit(25).unwrap().is_none());
+    }
+    // No periodic retry can mask losing the event during session reset.
+    sub.set_tally_refresh(Some(Duration::from_secs(30)))
+        .unwrap();
+    sub.request_rekey().unwrap();
+    while sub.receiver().live_stats().rekeys == 0 {
+        assert!(Instant::now() < end);
+        sub.receiver().recv_access_unit(25).unwrap();
+    }
+    confirm.recv_timeout(Duration::from_secs(2)).unwrap();
+    sub.set_tally_refresh(None).unwrap();
+    assert_eq!(
+        publisher
+            .send_access_unit(Arc::from([1, 2, 3]), 42, true)
+            .unwrap(),
+        1
+    );
+    assert!(publisher.wait_for_sent(1, Duration::from_secs(2)).unwrap());
+    let (_relay, dropped) = forward.join().unwrap();
+    assert_eq!(dropped, 2);
+    let unit = sub.receiver().recv_access_unit(2000).unwrap().unwrap();
+    assert_eq!(unit.payload, [1, 2, 3]);
+    sub.receiver().finish_access_unit(unit, true).unwrap();
+    assert_eq!(publisher.tally(), value);
+}

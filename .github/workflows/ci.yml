@@ -133,6 +133,9 @@ jobs:
             late_audio_can_follow_video_without_consuming_the_next_picture \
             receiver::tests::nonblocking_budget_is_shared_across_strips \
             subscription_rekeys_and_requires_a_fresh_picture \
+            cancelled_source_and_subscription_release_their_sockets \
+            polling_refreshes_lost_tally_and_restores_it_on_the_first_rekey_control \
+            live::tests::confirming_control_starts_a_fresh_sequence_before_transport_sync \
             live::tests::one_full_queue_does_not_block_another \
             live_presets_match_transport \
             live_parser_rejects_partial_units_and_distinguishes_cra \

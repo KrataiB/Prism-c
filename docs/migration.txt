@@ -21,6 +21,9 @@ https://github.com/KrataiB/Prism-c/tree/v0.2.0
   Let a viewer select a source   Publisher, BoundSource, Subscription
   Browse named source feeds      discovery::discover_sources
   Monitor changes to that list   discovery::SourceBrowser
+  Interrupt a pending selection  Subscription::connect_interruptible
+  Withdraw a waiting listener    BoundSource::accept_interruptible
+  Repeat program and preview     Subscription::set_tally_refresh
   Transfer coded pictures        CodecKind::External and access units
   Record and play raw pictures   PxvWriter, PxvReader
   Host a third-party decoder     Receiver::finish_access_unit

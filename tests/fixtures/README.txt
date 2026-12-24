@@ -136,3 +136,9 @@ audio poll must survive until the following receive or explicit expiry.
 The diagnostic relay reads the public message type and fragment index.
 Synthetic timing traces cover a 2 ms and an 11 ms wait, including a
 missed 60 Hz deadline that video alone would have met.
+
+The Tally loopback omits the first status update, then omits the first
+confirmation after rekey. Polling must refresh the first loss. On rekey,
+the first authenticated Tally must both confirm the new session and set
+both bus flags before the next picture. An independent control test also
+checks that metadata cannot carry over from an earlier session.

@@ -45,12 +45,39 @@ impl Tally {
 
 #[derive(Default)]
 pub(crate) struct Control {
+    session: Option<u32>,
     seq: Option<u32>,
     value: Tally,
     pub metadata: Option<Vec<u8>>,
 }
 impl Control {
-    pub fn accept(&mut self, kind: CtrlType, seq: u32, body: &[u8]) {
+    // A control can itself confirm a replacement session. Reset the old
+    // sequence before applying that event and preserve it on subsequent sync.
+    pub fn switch_session(&mut self, id: u32) {
+        if self.session != Some(id) {
+            *self = Self {
+                session: Some(id),
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn on_packet(
+        &mut self,
+        session: &mut prism::session::Session,
+        packet: &[u8],
+        now_ns: u64,
+        reply: &mut [u8],
+    ) -> std::result::Result<usize, prism::types::Error> {
+        prism::control::on_control_event(session, packet, now_ns, Some(reply), |kind, seq, body| {
+            // The callback only sees a complete authenticated P2 header
+            // whose session ID matched the current or pending media keys.
+            self.switch_session(u32::from_be_bytes(packet[4..8].try_into().unwrap()));
+            self.accept(kind, seq, body);
+        })
+    }
+
+    fn accept(&mut self, kind: CtrlType, seq: u32, body: &[u8]) {
         if self.seq.is_some_and(|last| frame_diff(seq, last) <= 0) {
             return;
         }
@@ -85,6 +112,15 @@ impl BoundSource {
     pub fn accept(self) -> Result<Sender> {
         Sender::from_connection(self.0.establish(None, Role::Source)?)
     }
+
+    /// Accept one subscriber while checking a caller-owned cancellation
+    /// flag between handshake polls. Cancellation releases the listener.
+    ///
+    /// # Errors
+    /// As [`Self::accept`], plus a handshake error when interrupted.
+    pub fn accept_interruptible(self, cancelled: &std::sync::atomic::AtomicBool) -> Result<Sender> {
+        Sender::from_connection(self.0.establish(Some(cancelled), Role::Source)?)
+    }
 }
 
 /// A client for a main or preview source. The caller owns the receive loop.
@@ -97,6 +133,20 @@ impl Subscription {
         let c = Sender::initiate(cfg, None, None, audio, Role::Sink)?;
         Receiver::from_connection(c).map(Self)
     }
+    /// Connect to a source while checking for cancellation between polls.
+    /// Another thread can set the flag when the operator selects another source.
+    ///
+    /// # Errors
+    /// As [`Self::connect`], plus a handshake error when interrupted.
+    pub fn connect_interruptible(
+        cfg: StreamConfig,
+        audio: bool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self> {
+        let c = Sender::initiate(cfg, None, Some(cancelled), audio, Role::Sink)?;
+        Receiver::from_connection(c).map(Self)
+    }
+
     pub fn receiver(&mut self) -> &mut Receiver {
         &mut self.0
     }
@@ -106,6 +156,16 @@ impl Subscription {
     pub fn set_tally(&mut self, value: Tally) -> Result<()> {
         self.0.tally(value)
     }
+    /// Repeat the last successfully sent Tally during receive polling and
+    /// immediately after a session change. Disabled by default. Use `None`
+    /// to stop refreshing. Call [`Self::set_tally`] on each change.
+    ///
+    /// # Errors
+    /// Rejects intervals shorter than the 50 ms control tick.
+    pub fn set_tally_refresh(&mut self, interval: Option<Duration>) -> Result<()> {
+        self.0.set_tally_refresh(interval)
+    }
+
     pub fn take_metadata(&mut self) -> Option<Vec<u8>> {
         self.0.metadata()
     }
@@ -552,6 +612,20 @@ mod tests {
         assert!(queues[1].try_recv().is_ok());
         assert!(publisher.detach(0));
         assert!(!publisher.needs_idr());
+    }
+
+    #[test]
+    fn confirming_control_starts_a_fresh_sequence_before_transport_sync() {
+        let mut control = Control::default();
+        control.switch_session(1);
+        control.accept(CtrlType::Tally, 133, &[3]);
+        control.accept(CtrlType::Metadata, 134, b"old");
+        control.switch_session(2);
+        assert_eq!(control.tally(), Tally::default());
+        assert_eq!(control.metadata, None);
+        control.accept(CtrlType::Metadata, 1, b"new");
+        control.switch_session(2);
+        assert_eq!(control.metadata.as_deref(), Some(b"new".as_slice()));
     }
 
     #[test]

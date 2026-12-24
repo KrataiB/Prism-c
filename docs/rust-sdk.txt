@@ -117,7 +117,11 @@ Publish program and preview
    before resuming. Check the per-viewer recommendations before choosing
    a rate for a shared encoder.
 
-6. Viewers call subscription.set_tally on changes and periodically.
+6. Viewers call subscription.set_tally on changes. To repeat the last
+   successfully sent state during receive polling and after a rekey, call
+   set_tally_refresh(Some(Duration::from_millis(500))). The interval must
+   be at least 50 ms. None disables refresh, the default. Without automatic
+   refresh, send periodic updates from the application.
    publisher.tally() combines the program bits and preview bits separately.
    Use send_metadata and take_metadata for replaceable state up to 252
    bytes. A UDP control can be lost. Refresh both after a session change.
@@ -127,6 +131,11 @@ Publish program and preview
    For diagnostics, wait_for_sent(count, timeout) waits for every current
    worker to reach that local picture count since attachment. The viewer
    must measure actual reception and decode.
+
+When changing sources, BoundSource::accept_interruptible and
+Subscription::connect_interruptible let the application cancel a pending
+handshake with an AtomicBool. Cancellation releases its socket. Bind again
+for another attempt and create a new registration after the bind succeeds.
 
 Receive and synchronize
 -----------------------

@@ -817,7 +817,7 @@ impl Sender {
                 return Err(SdkError::Protocol(Status::P3Negotiation));
             }
             self.tx_cfg.session_id = sid;
-            self.live_control = crate::live::Control::default();
+            self.live_control.switch_session(sid);
             self.feedback_seq = None;
             self.feedback_frame = None;
             self.feedback_at = None;
@@ -1567,12 +1567,11 @@ impl Sender {
                     }
                 }
             } else if msg_type == MsgType::CONTROL.0 {
-                match control::on_control_event(
+                match self.live_control.on_packet(
                     &mut self.session,
                     &self.rx_buf[..len],
                     now_ns,
-                    Some(&mut self.reply_buf),
-                    |kind, seq, body| self.live_control.accept(kind, seq, body),
+                    &mut self.reply_buf,
                 ) {
                     Ok(reply_len) => {
                         if reply_len > 0 {

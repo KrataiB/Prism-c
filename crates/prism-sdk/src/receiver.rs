@@ -237,6 +237,8 @@ pub struct Receiver {
     session: session::Session,
     admission: Option<crate::live::Admission>,
     live_control: crate::live::Control,
+    tally_interval: Option<Duration>,
+    last_tally: Option<(crate::Tally, Instant)>,
     negotiated: prism::negotiation::Params,
     media_rx: media_rx::Receiver,
     audio_rx: Option<audio::AudioReceiver>,
@@ -418,17 +420,12 @@ impl BoundReceiver {
                 continue;
             }
             if kind == MsgType::CONTROL {
-                let len = match control::on_control_event(
-                    &mut resp_s,
-                    &buf[..mlen],
-                    now_ns,
-                    Some(&mut reply),
-                    |kind, seq, body| live_control.accept(kind, seq, body),
-                ) {
-                    Ok(len) => len,
-                    Err(_) if resp_s.state() == session::State::Confirming => continue,
-                    Err(error) => return Err(error.into()),
-                };
+                let len =
+                    match live_control.on_packet(&mut resp_s, &buf[..mlen], now_ns, &mut reply) {
+                        Ok(len) => len,
+                        Err(_) if resp_s.state() == session::State::Confirming => continue,
+                        Err(error) => return Err(error.into()),
+                    };
                 if len > 0 {
                     sock.send(from, &reply[..len])?;
                 }
@@ -522,6 +519,8 @@ impl Receiver {
             session: resp_s,
             admission: adm,
             live_control,
+            last_tally: None,
+            tally_interval: None,
             media_rx: p2rx,
             audio_rx: if audio && agreed_caps & protocol::capability::AUDIO != 0 && agreed_audio {
                 Some(audio::AudioReceiver::with_reordering(sid, true, 65_536)?)
@@ -584,6 +583,26 @@ impl Receiver {
             &mut self.reply_buf,
         )?;
         self.sock.send(self.peer_addr, &self.reply_buf[..n])?;
+        self.last_tally = Some((tally, Instant::now()));
+        Ok(())
+    }
+
+    pub(crate) fn set_tally_refresh(&mut self, interval: Option<Duration>) -> Result<()> {
+        if interval.is_some_and(|every| every < CONTROL_TICK_INTERVAL) {
+            return Err(SdkError::InvalidConfig("Tally interval below 50 ms"));
+        }
+        self.tally_interval = interval;
+        Ok(())
+    }
+
+    fn refresh_tally(&mut self, now: Instant, rekeyed: bool) -> Result<()> {
+        if let Some(every) = self.tally_interval
+            && let Some((value, sent)) = self.last_tally
+            && (rekeyed || now.saturating_duration_since(sent) >= every)
+            && self.session.state() == session::State::Established
+        {
+            self.tally(value)?;
+        }
         Ok(())
     }
 
@@ -844,7 +863,7 @@ impl Receiver {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(())
+        self.refresh_tally(now, false)
     }
 
     // Authenticated confirmation changes both the session and the packet
@@ -859,7 +878,7 @@ impl Receiver {
             self.closed = true;
             return Err(SdkError::Protocol(Status::P3Negotiation));
         }
-        self.live_control = crate::live::Control::default();
+        self.live_control.switch_session(sid);
         self.media_rx.confirm_rekey(sid);
         self.live.rekeys += 1;
         if self.audio_rx.is_some() {
@@ -873,7 +892,7 @@ impl Receiver {
         self.highest_frame = None;
         self.watermark = None;
         self.previous_frame = None;
-        Ok(())
+        self.refresh_tally(Instant::now(), true)
     }
 
     fn next_raw_strip(
@@ -1008,12 +1027,11 @@ impl Receiver {
             }
             if msg_type == MsgType::CONTROL.0 {
                 self.stats.control_received += 1;
-                match control::on_control_event(
+                match self.live_control.on_packet(
                     &mut self.session,
                     packet,
                     now_ns,
-                    Some(&mut self.reply_buf),
-                    |kind, seq, body| self.live_control.accept(kind, seq, body),
+                    &mut self.reply_buf,
                 ) {
                     Ok(rlen) => {
                         if rlen > 0 {
