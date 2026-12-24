@@ -192,6 +192,8 @@ AUDIO needs both the audio flag and capability. The codec field identifies
 Lpcm16 (0) or Opus (1). Each audio unit uses a separate sequence number,
 video-clock PTS and one or more fragments. The SDK accepts 1..=65536 bytes.
 Agree on the channel layout, sample encoding and rate before connecting.
+The SDK reassembles up to four adjacent sequences in any arrival order
+and sorts completed units by PTS. A rekey resets both queues.
 
 P1 legacy strip packets
 -----------------------

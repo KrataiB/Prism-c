@@ -81,6 +81,12 @@ On macOS, LiveEncoder::encode_surface accepts an existing limited-range
 matching FrameBuffer. Keep using encode for packed NV12 input. Both entry
 points use the same IDR interval, PTS and Annex B validation.
 
+AudioReceiver::new still assembles one sequence. The optional
+AudioReceiver::with_reordering accepts registered audio codecs and keeps
+four sequences. The SDK selects it automatically on negotiated audio
+sessions and returns complete audio in presentation order. LiveStats
+audio_drops now includes evicted partial audio frames.
+
 Rust identifier changes
 -----------------------
 

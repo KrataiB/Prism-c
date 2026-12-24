@@ -163,8 +163,10 @@ Keep adjacent timestamps less than 2^31 ticks apart. Create new codec
 instances after switching to another timeline or seeking discontinuously.
 
 After video arrives, call pop_audio_for(video_pts, tolerance_in_ticks).
-Early audio waits in a bounded 16-frame queue. Late audio and overflow can
-be discarded. pop_timed_audio_for also reports the local assembly instant.
+The SDK assembles up to four overlapping audio sequences using four
+64 KiB buffers. Complete frames wait in a 16-frame queue ordered by PTS,
+including across wrap. A full queue discards the oldest timestamp. Late
+audio and incomplete frames outside the reassembly window are discarded. pop_timed_audio_for also reports the local assembly instant.
 Maintain the playback clock, resampling, silence policy and device buffers
 in the application. The SDK measures readiness before device playback.
 

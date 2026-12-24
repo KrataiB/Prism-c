@@ -44,7 +44,10 @@ the rate study use the same generator. Both use the scoring code in
 ../../crates/prism-sdk/tests/support/studio_scene.rs. The optional detail
 timing source reuses the generator at offsets 0 and 1. Constant black and white
 images give independent metric checks. sdk_integration.rs uses two literal
-G8 packet counts and a fragmented silent LPCM16 block near PTS wrap.
+G8 packet counts and two fragmented LPCM16 payloads delivered out of
+presentation order across PTS wrap. The media tests interleave four
+sequences across sequence wrap, repeat fragments, and check that malformed
+input cannot evict a valid partial frame.
 The flat Y=64, Cb=Cr=128 Studio strip has 60 nonzero DC coefficients at
 11 bits. Its first precinct uses 23 bytes of unary lengths. Repeated rows
 use vertical prediction with zero length bytes until the next slice.

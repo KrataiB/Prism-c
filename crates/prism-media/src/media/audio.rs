@@ -1,6 +1,7 @@
 //! P2.1 audio receiver and lip-sync helper (specification 7.4).
 
 use prism_core::protocol::MsgType;
+use prism_core::types::frame_diff;
 use prism_core::{Result, Status};
 
 use super::keys::MediaContext;
@@ -27,20 +28,23 @@ pub struct Completed<'a> {
 pub struct AudioReceiver {
     session_id: u32,
     require_auth: bool,
-    has_next_seq: bool,
-    next_seq: u32,
-    active: bool,
-    cur_seq: u32,
-    cur_pts: u32,
-    cur_codec: u8,
-    cur_size: u32,
-    cur_mtu: u16,
-    cur_frags: u16,
-    cur_received: u16,
-    seen: FragBitmap<256>,
-    buf: Vec<u8>,
+    highest: Option<u32>,
+    slots: Vec<Slot>,
     lost_frames: u64,
     delivered_frames: u64,
+}
+
+#[derive(Default)]
+struct Slot {
+    seq: Option<u32>,
+    pts: u32,
+    codec: u8,
+    size: u32,
+    mtu: u16,
+    frags: u16,
+    received: u16,
+    seen: FragBitmap<256>,
+    buf: Vec<u8>,
 }
 
 impl AudioReceiver {
@@ -51,30 +55,55 @@ impl AudioReceiver {
     /// [`Status::Invalid`] for an out-of-range size, [`Status::OutOfMemory`]
     /// when the buffer cannot be reserved.
     pub fn new(session_id: u32, require_auth: bool, max_frame_bytes: usize) -> Result<Self> {
+        Self::allocate(session_id, require_auth, max_frame_bytes, 1)
+    }
+
+    /// Allocate a four-sequence reassembly window. Unlike [`Self::new`],
+    /// this accepts interleaved audio frames. Frames are returned on
+    /// completion. Order them by PTS before playout. A partial frame is
+    /// counted lost when it falls outside the four most recent sequences.
+    /// Only registered audio codecs are accepted in this mode.
+    ///
+    /// # Errors
+    /// Same as [`Self::new`]. Four buffers of `max_frame_bytes` are reserved.
+    pub fn with_reordering(
+        session_id: u32,
+        require_auth: bool,
+        max_frame_bytes: usize,
+    ) -> Result<Self> {
+        Self::allocate(session_id, require_auth, max_frame_bytes, 4)
+    }
+
+    fn allocate(
+        session_id: u32,
+        require_auth: bool,
+        max_frame_bytes: usize,
+        count: usize,
+    ) -> Result<Self> {
         let max = usize::from(prism_core::protocol::P2_MAX_FRAGS)
             * usize::from(prism_core::protocol::P2_MAX_MTU_WIDTH);
         if max_frame_bytes == 0 || max_frame_bytes > max {
             return Err(Status::Invalid.into());
         }
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(max_frame_bytes)
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(count)
             .map_err(|_| Status::OutOfMemory)?;
-        buf.resize(max_frame_bytes, 0);
+        for _ in 0..count {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(max_frame_bytes)
+                .map_err(|_| Status::OutOfMemory)?;
+            buf.resize(max_frame_bytes, 0);
+            slots.push(Slot {
+                buf,
+                ..Slot::default()
+            });
+        }
         Ok(Self {
             session_id,
             require_auth,
-            has_next_seq: false,
-            next_seq: 0,
-            active: false,
-            cur_seq: 0,
-            cur_pts: 0,
-            cur_codec: 0,
-            cur_size: 0,
-            cur_mtu: 0,
-            cur_frags: 0,
-            cur_received: 0,
-            seen: FragBitmap::new(),
-            buf,
+            highest: None,
+            slots,
             lost_frames: 0,
             delivered_frames: 0,
         })
@@ -106,7 +135,13 @@ impl AudioReceiver {
         if hdr.msg_type != MsgType::AUDIO.0 || hdr.session_id != self.session_id {
             return Err(Status::Invalid.into());
         }
-        if hdr.strip_id != 0 || hdr.strip_size == 0 || hdr.strip_size as usize > self.buf.len() {
+        if self.slots.len() > 1 {
+            prism_core::protocol::AudioCodec::try_from(hdr.codec_profile)?;
+        }
+        if hdr.strip_id != 0
+            || hdr.strip_size == 0
+            || hdr.strip_size as usize > self.slots[0].buf.len()
+        {
             return Err(Status::Invalid.into());
         }
         let n = wire::frag_count(hdr.strip_size, hdr.mtu_width);
@@ -120,56 +155,69 @@ impl AudioReceiver {
             return Err(Status::Invalid.into());
         }
 
-        if self.has_next_seq && prism_core::types::frame_diff(hdr.frame_id, self.next_seq) < 0 {
+        // Validate and open the packet before letting its sequence evict
+        // anything. Both supported sizes divide the 32-bit sequence space.
+        let width = i32::try_from(self.slots.len()).map_err(|_| Status::Invalid)?;
+        let seq = hdr.frame_id;
+        if let Some(highest) = self.highest
+            && frame_diff(seq, highest) <= -width
+        {
             return Ok(None);
         }
-        if self.active && hdr.frame_id != self.cur_seq {
-            if prism_core::types::frame_diff(hdr.frame_id, self.cur_seq) > 0 {
-                self.lost_frames += 1;
-                self.active = false;
-            } else {
-                return Ok(None);
+        if self
+            .highest
+            .is_none_or(|highest| frame_diff(seq, highest) > 0)
+        {
+            for slot in &mut self.slots {
+                if slot
+                    .seq
+                    .is_some_and(|id| seq.wrapping_sub(id) >= width as u32)
+                {
+                    self.lost_frames += u64::from(slot.received < slot.frags);
+                    slot.seq = None;
+                }
             }
+            self.highest = Some(seq);
         }
-        if !self.active {
-            self.active = true;
-            self.cur_seq = hdr.frame_id;
-            self.cur_pts = hdr.pts_90khz;
-            self.cur_codec = hdr.codec_profile;
-            self.cur_size = hdr.strip_size;
-            self.cur_mtu = hdr.mtu_width;
-            self.cur_frags = n;
-            self.cur_received = 0;
-            self.seen.clear();
+        let index = seq as usize % self.slots.len();
+        let slot = &mut self.slots[index];
+        if slot.seq.is_none() {
+            slot.seq = Some(seq);
+            slot.pts = hdr.pts_90khz;
+            slot.codec = hdr.codec_profile;
+            slot.size = hdr.strip_size;
+            slot.mtu = hdr.mtu_width;
+            slot.frags = n;
+            slot.received = 0;
+            slot.seen.clear();
         }
-        if hdr.strip_size != self.cur_size
-            || hdr.mtu_width != self.cur_mtu
-            || hdr.pts_90khz != self.cur_pts
-            || hdr.codec_profile != self.cur_codec
+        if slot.received == slot.frags {
+            return Ok(None);
+        }
+        if slot.seq != Some(seq)
+            || hdr.strip_size != slot.size
+            || hdr.mtu_width != slot.mtu
+            || hdr.pts_90khz != slot.pts
+            || hdr.codec_profile != slot.codec
         {
             return Err(Status::Invalid.into());
         }
-        if self.seen.get(usize::from(hdr.frag_idx)) {
+        if slot.seen.get(usize::from(hdr.frag_idx)) {
             return Ok(None);
         }
         let o = off as usize;
-        self.buf[o..][..pay_len].copy_from_slice(&payload[..pay_len]);
-        self.seen.set(usize::from(hdr.frag_idx));
-        self.cur_received += 1;
-
-        if self.cur_received < self.cur_frags {
+        slot.buf[o..][..pay_len].copy_from_slice(payload);
+        slot.seen.set(usize::from(hdr.frag_idx));
+        slot.received += 1;
+        if slot.received < slot.frags {
             return Ok(None);
         }
-        self.active = false;
-        self.has_next_seq = true;
-        self.next_seq = self.cur_seq.wrapping_add(1);
         self.delivered_frames += 1;
-        let size = self.cur_size as usize;
         Ok(Some(Completed {
-            seq: self.cur_seq,
-            pts: self.cur_pts,
-            codec: self.cur_codec,
-            data: &self.buf[..size],
+            seq,
+            pts: slot.pts,
+            codec: slot.codec,
+            data: &slot.buf[..slot.size as usize],
         }))
     }
 }
@@ -273,6 +321,74 @@ mod tests {
         assert_eq!(1, done.seq);
         assert_eq!(900, done.pts);
         assert_eq!(512, done.data.len());
+    }
+
+    #[test]
+    fn interleaved_audio_survives_four_sequences_across_wrap() {
+        let mut rx = AudioReceiver::with_reordering(7, false, 512).unwrap();
+        let mut packet = [0u8; 512];
+        let mut send = |seq: u32, part: u16| {
+            let hdr = wire::Header {
+                msg_type: MsgType::AUDIO.0,
+                session_id: 7,
+                frame_id: seq,
+                pts_90khz: seq.wrapping_mul(1500),
+                strip_size: 512,
+                frag_idx: part,
+                mtu_width: 256,
+                ..wire::Header::default()
+            };
+            let payload = [((seq & 7) * 2 + u32::from(part)) as u8; 256];
+            let len = wire::seal_packet(&hdr, None, 0, &payload, &mut packet).unwrap();
+            rx.ingest(&packet[..len], None, 0).unwrap().map(|done| {
+                assert_eq!((done.seq, done.pts), (seq, seq.wrapping_mul(1500)));
+                (done.data[0], done.data[511])
+            })
+        };
+        for seq in [u32::MAX - 1, 0, 1, u32::MAX] {
+            assert_eq!(send(seq, 1), None);
+            assert_eq!(send(seq, 1), None);
+        }
+        assert_eq!(send(0, 0), Some((0, 1)));
+        assert_eq!(send(u32::MAX, 0), Some((14, 15)));
+        assert_eq!(send(u32::MAX - 1, 0), Some((12, 13)));
+        assert_eq!(send(0, 0), None);
+        assert_eq!(send(5, 0), None);
+        assert_eq!(send(1, 0), None);
+        assert_eq!(send(5, 1), Some((10, 11)));
+        assert_eq!(
+            rx.stats(),
+            Stats {
+                lost_frames: 1,
+                delivered_frames: 4
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_audio_does_not_move_the_reordering_window() {
+        let mut rx = AudioReceiver::with_reordering(7, false, 512).unwrap();
+        let mut packet = [0u8; 512];
+        for (seq, part, size) in [(1, 0, 512), (13, 0, 768), (14, 0, 512), (1, 1, 512)] {
+            let hdr = wire::Header {
+                msg_type: MsgType::AUDIO.0,
+                session_id: 7,
+                frame_id: seq,
+                codec_profile: if seq == 14 { 7 } else { 0 },
+                strip_size: size,
+                frag_idx: part,
+                mtu_width: 256,
+                ..wire::Header::default()
+            };
+            let len = wire::seal_packet(&hdr, None, 0, &[23; 256], &mut packet).unwrap();
+            let result = rx.ingest(&packet[..len], None, 0);
+            if seq > 1 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().is_some(), part == 1);
+            }
+        }
+        assert_eq!(rx.stats().lost_frames, 0);
     }
 
     #[test]

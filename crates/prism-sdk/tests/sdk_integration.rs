@@ -1302,6 +1302,10 @@ fn negotiated_audio_follows_video_timestamp_wrap() {
     let handle = thread::spawn(move || {
         let mut receiver = bound.accept().unwrap();
         let picture = receiver.recv_frame(5000).unwrap().unwrap();
+        assert_eq!(
+            receiver.pop_audio_for(u32::MAX - 1499, 0).unwrap().data,
+            [7; 3000]
+        );
         assert!(receiver.pop_audio_for(u32::MAX - 1000, 90).is_none());
         let sound = receiver.pop_audio_for(picture.pts_90khz, 90).unwrap();
         assert_eq!(sound.pts_90khz, 20);
@@ -1311,6 +1315,9 @@ fn negotiated_audio_follows_video_timestamp_wrap() {
     let mut sender = Sender::connect_with_audio(cfg).unwrap();
     sender
         .send_audio(AudioCodec::Lpcm16, 20, &[0; 1920])
+        .unwrap();
+    sender
+        .send_audio(AudioCodec::Lpcm16, u32::MAX - 1499, &[7; 3000])
         .unwrap();
     sender.send_frame(&VideoFrame::synthetic_1080p(0)).unwrap();
     handle.join().unwrap();

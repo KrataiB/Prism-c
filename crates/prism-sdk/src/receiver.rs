@@ -45,6 +45,31 @@ pub struct AudioFrame {
     pub data: Vec<u8>,
 }
 
+const AUDIO_QUEUE: usize = 16;
+
+// Hold complete frames in presentation order even if the last fragments
+// arrived in a different order. Report whether one frame was discarded.
+fn queue_audio(
+    sounds: &mut std::collections::VecDeque<(AudioFrame, Instant)>,
+    frame: AudioFrame,
+    ready: Instant,
+) -> bool {
+    let mut index = sounds.len();
+    while index != 0 && frame_diff(frame.pts_90khz, sounds[index - 1].0.pts_90khz) < 0 {
+        index -= 1;
+    }
+    let full = sounds.len() == AUDIO_QUEUE;
+    if full {
+        if index == 0 {
+            return true;
+        }
+        sounds.pop_front();
+        index -= 1;
+    }
+    sounds.insert(index, (frame, ready));
+    full
+}
+
 struct RawStrip {
     strip: media_rx::OwnedStrip,
     received_at: Instant,
@@ -137,6 +162,7 @@ pub struct LiveStats {
     pub evicted_frames: u64,
     pub pool_hits: u64,
     pub rekeys: u64,
+    /// Partial audio frames evicted during reassembly plus playout queue drops.
     pub audio_drops: u64,
 }
 
@@ -476,11 +502,15 @@ impl Receiver {
             live_control,
             media_rx: p2rx,
             audio_rx: if audio && agreed_caps & protocol::capability::AUDIO != 0 && agreed_audio {
-                Some(audio::AudioReceiver::new(sid, true, 65_536)?)
+                Some(audio::AudioReceiver::with_reordering(sid, true, 65_536)?)
             } else {
                 None
             },
-            sounds: std::collections::VecDeque::new(),
+            sounds: std::collections::VecDeque::with_capacity(if audio && agreed_audio {
+                AUDIO_QUEUE
+            } else {
+                0
+            }),
             codec: Arc::from(codec),
             #[cfg(feature = "jpegxs")]
             workers: cfg.codec.parallel_strips().then(Workers::new).transpose()?,
@@ -777,7 +807,7 @@ impl Receiver {
         self.media_rx.confirm_rekey(sid);
         self.live.rekeys += 1;
         if self.audio_rx.is_some() {
-            self.audio_rx = Some(audio::AudioReceiver::new(sid, true, 65_536)?);
+            self.audio_rx = Some(audio::AudioReceiver::with_reordering(sid, true, 65_536)?);
         }
         self.sounds.clear();
         self.fb_seq = 0;
@@ -956,22 +986,20 @@ impl Receiver {
             };
             let ks = self.session.media()?;
             if msg_type == MsgType::AUDIO.0 {
-                if let Some(audio) = &mut self.audio_rx
-                    && let Some(frame) = audio.ingest(packet, Some(ks), now_ns)?
-                {
-                    if self.sounds.len() >= 16 {
-                        self.sounds.pop_front();
-                        self.live.audio_drops += 1;
-                    }
-                    self.sounds.push_back((
-                        AudioFrame {
+                if let Some(audio) = &mut self.audio_rx {
+                    let previous = audio.stats().lost_frames;
+                    if let Some(frame) = audio.ingest(packet, Some(ks), now_ns)? {
+                        let ready = Instant::now();
+                        let frame = AudioFrame {
                             pts_90khz: frame.pts,
                             codec: protocol::AudioCodec::try_from(frame.codec)?,
                             data: frame.data.to_vec(),
-                        },
-                        Instant::now(),
-                    ));
-                    self.session.note_activity(now_ns, true)?;
+                        };
+                        self.live.audio_drops +=
+                            u64::from(queue_audio(&mut self.sounds, frame, ready));
+                        self.session.note_activity(now_ns, true)?;
+                    }
+                    self.live.audio_drops += audio.stats().lost_frames - previous;
                 }
                 continue;
             }
@@ -1630,6 +1658,26 @@ impl Drop for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_playout_orders_wrapped_pts_and_bounds_late_arrivals() {
+        let mut sounds = std::collections::VecDeque::new();
+        let mut drops = 0;
+        for id in [1, 0, -1, -2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, -3] {
+            let frame = AudioFrame {
+                pts_90khz: (id * 1500_i32).cast_unsigned(),
+                codec: protocol::AudioCodec::Lpcm16,
+                data: vec![0, 0],
+            };
+            drops += u32::from(queue_audio(&mut sounds, frame, Instant::now()));
+        }
+        assert_eq!(sounds.len(), 16);
+        assert_eq!(drops, 2);
+        for id in -1..=14 {
+            let (frame, _) = sounds.pop_front().unwrap();
+            assert_eq!(frame.pts_90khz, (id * 1500_i32).cast_unsigned());
+        }
+    }
 
     #[test]
     fn nonblocking_budget_is_shared_across_strips() {
