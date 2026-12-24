@@ -14,6 +14,8 @@
 
 pub mod annexb;
 mod live;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+mod timeline;
 pub use live::{LiveEncoder, LiveEncoderConfig, preview_nv12};
 
 #[cfg(target_os = "linux")]

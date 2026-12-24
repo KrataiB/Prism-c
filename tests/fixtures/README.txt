@@ -79,7 +79,11 @@ and the same 8x8 SSIM-Y definition. It checks each platform decode against
 FFmpeg luma and interleaved chroma, including both replicated chroma rows.
 Refresh testing reports a failed second picture and measures the third
 picture at 1,500 ticks per main or 3,000 per preview interval. Temporary
-media stays in memory.
+media stays in memory. The separate wrap check inside the bidirectional
+test submits luma levels 32, 72, 112, 152 and 192 with neutral NV12 chroma,
+starting two frame intervals before the 32-bit clock wraps. The fourth
+picture requests an IDR. All five PTS values and center samples must match
+within four luma levels and zero timestamp error.
 
 The two-viewer example in ../../crates/prism-sdk/examples/studio.rs uses
 one synthetic picture at index one, 800 stereo silence samples and the

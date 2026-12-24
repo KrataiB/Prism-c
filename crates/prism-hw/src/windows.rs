@@ -169,8 +169,19 @@ fn encoder_media_type(subtype: GUID, cfg: &VtEncoderConfig) -> Result<IMFMediaTy
     }
 }
 
-fn sample_time(pts_90khz: u32) -> i64 {
-    i64::from(pts_90khz) * 10_000 / 90
+fn sample_time(ticks: i64) -> Result<i64, VtError> {
+    i64::try_from(i128::from(ticks) * 1_000 / 9)
+        .map_err(|_| VtError::InvalidConfig("Media Foundation timestamp overflow"))
+}
+
+fn wire_time(time: i64) -> Result<u32, VtError> {
+    if time < 0 {
+        return Err(VtError::Codec(
+            "negative Media Foundation timestamp".to_owned(),
+        ));
+    }
+    // Recover the nearest 90 kHz tick and discard only the driver epoch.
+    Ok(((i128::from(time) * 9 + 500) / 1_000) as u32)
 }
 
 /// Media Foundation encoder.
@@ -179,6 +190,7 @@ pub struct VtEncoder {
     cfg: VtEncoderConfig,
     nv12: Vec<u8>,
     configured: bool,
+    timeline: crate::timeline::Timeline,
 }
 
 impl VtEncoder {
@@ -217,6 +229,7 @@ impl VtEncoder {
             cfg,
             nv12: Vec::new(),
             configured: false,
+            timeline: crate::timeline::Timeline::default(),
         })
     }
 
@@ -346,10 +359,12 @@ impl VtEncoder {
         force_keyframe: bool,
         t0: std::time::Instant,
     ) -> Result<EncodedUnit, VtError> {
+        let ticks = self.timeline.preview(pts_90khz)?;
+        let time = sample_time(ticks)?;
         // SAFETY: `sample` carries the initialized NV12 bytes created above.
         unsafe {
             sample
-                .SetSampleTime(sample_time(pts_90khz))
+                .SetSampleTime(time)
                 .map_err(|e| mf_error("sample time", &e))?;
             let duration = 10_000_000 * i64::from(self.cfg.fps_den) / i64::from(self.cfg.fps_num);
             sample
@@ -365,7 +380,8 @@ impl VtEncoder {
                 .ProcessInput(0, sample, 0)
                 .map_err(|e| mf_error("ProcessInput", &e))?;
         }
-        let raw = self.drain_output()?;
+        self.timeline.commit(ticks);
+        let raw = self.drain_output(time)?;
         let data = to_annexb(raw)?;
         let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let is_idr = crate::annexb::contains_refresh(&data, self.cfg.profile.is_hevc());
@@ -378,7 +394,7 @@ impl VtEncoder {
     }
 
     #[allow(unsafe_code)]
-    fn drain_output(&mut self) -> Result<Vec<u8>, VtError> {
+    fn drain_output(&mut self, time: i64) -> Result<Vec<u8>, VtError> {
         // SAFETY: stream 0 is the transform's only output stream.
         let info = unsafe { self.mft.GetOutputStreamInfo(0) }
             .map_err(|e| mf_error("GetOutputStreamInfo", &e))?;
@@ -391,6 +407,14 @@ impl VtEncoder {
             }
             Err(e) => return Err(mf_error("ProcessOutput", &e)),
         };
+        // SAFETY: ProcessOutput returned a live sample owned by this scope.
+        let actual =
+            unsafe { sample.GetSampleTime() }.map_err(|e| mf_error("encoded sample time", &e))?;
+        if actual != time {
+            return Err(VtError::Codec(
+                "encoder returned an unexpected PTS".to_owned(),
+            ));
+        }
         sample_bytes(&sample)
     }
 }
@@ -495,6 +519,7 @@ pub struct VtDecoder {
     profile: VtProfile,
     mft: Option<IMFTransform>,
     configured: bool,
+    timeline: crate::timeline::Timeline,
 }
 
 impl VtDecoder {
@@ -505,6 +530,7 @@ impl VtDecoder {
             profile,
             mft: None,
             configured: false,
+            timeline: crate::timeline::Timeline::default(),
         }
     }
 
@@ -556,14 +582,17 @@ impl VtDecoder {
         // Media Foundation H.264/HEVC decoders expect full Annex B byte streams
         // including parameter sets (VPS/SPS/PPS).
         let sample = create_sample(annexb)?;
+        let ticks = self.timeline.preview(pts_90khz)?;
+        let time = sample_time(ticks)?;
         // SAFETY: `sample` is valid input for stream 0.
         unsafe {
             sample
-                .SetSampleTime(sample_time(pts_90khz))
+                .SetSampleTime(time)
                 .map_err(|e| mf_error("sample time", &e))?;
             mft.ProcessInput(0, &sample, 0)
                 .map_err(|e| mf_error("ProcessInput", &e))?;
         }
+        self.timeline.commit(ticks);
         drain_decoded(mft)
     }
 }
@@ -619,8 +648,7 @@ fn decoded_frame(mft: &IMFTransform, sample: &IMFSample) -> Result<VideoFrame, V
         .map_err(|_| VtError::Codec("decoded frame width exceeds SDK limit".to_owned()))?;
     let height = u16::try_from(size as u32)
         .map_err(|_| VtError::Codec("decoded frame height exceeds SDK limit".to_owned()))?;
-    let pts = u32::try_from((i128::from(time) * 90 + 5_000) / 10_000)
-        .map_err(|_| VtError::Codec("decoded sample time exceeds SDK range".to_owned()))?;
+    let pts = wire_time(time)?;
     let bytes = sample_bytes(sample)?;
     crate::nv12::to_i422(&bytes, width, height, pts)
         .ok_or_else(|| VtError::Codec("invalid decoded NV12 frame".to_owned()))
@@ -696,6 +724,16 @@ fn set_decoder_output_type(mft: &IMFTransform, initial: bool) -> Result<(), VtEr
 mod tests {
     use super::*;
     use crate::annexb::split_annexb;
+
+    #[test]
+    fn driver_time_keeps_the_epoch_and_decoded_pictures_use_wire_time() {
+        assert_eq!(sample_time(90_000).unwrap(), 10_000_000);
+        for pts in [0, 1, 1_500, (1_i64 << 32) - 1, 1 << 32, (5 << 32) + 3_000] {
+            assert_eq!(wire_time(sample_time(pts).unwrap()).unwrap(), pts as u32);
+        }
+        assert!(sample_time(i64::MAX).is_err());
+        assert!(wire_time(-1).is_err());
+    }
 
     #[test]
     fn transform_selection_releases_all_activation_references() {

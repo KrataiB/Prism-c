@@ -71,6 +71,11 @@ source. Existing bars remain available through synthetic_1080p. The timing
 workflow records scene, link_mbps and pacing_mbps on every trial. Keep
 older trace summaries separate from the expanded comparison format.
 
+A continuous codec session can span a 32-bit PTS wrap. VideoToolbox and
+Media Foundation encoders now check the returned sample time. Linux Live
+requires copied V4L2 capture timestamps for both directions. Run the
+five-frame rollover test on each intended device before a long session.
+
 Rust identifier changes
 -----------------------
 

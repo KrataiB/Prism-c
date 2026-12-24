@@ -294,6 +294,7 @@ fn similarity(mode: Mode, source: &[u8], decoded: &[u8]) -> f64 {
 fn live_hardware_bidirectional() {
     for mode in [Mode::Avc, Mode::Hevc, Mode::Preview] {
         mode.probe().unwrap();
+        check_clock_wrap(mode);
         let source = input(mode);
         let reference = reference(mode, &source);
         let step = 90_000 / u32::from(mode.format().fps_num);
@@ -341,6 +342,35 @@ fn live_hardware_bidirectional() {
         eprintln!("{mode:?} SSIM-Y hardware {score:.6} reference {baseline:.6}");
         assert!(score + 0.01 >= baseline);
     }
+}
+
+fn check_clock_wrap(mode: Mode) {
+    let mut encoder = LiveEncoder::new(mode).unwrap();
+    let mut decoder = mode.decoder().unwrap();
+    let mut source = FrameBuffer::blank(mode.format(), 0).unwrap();
+    let step = 90_000 / u32::from(mode.format().fps_num);
+    source.planes_mut().1.fill(128);
+    for (id, pts) in [
+        0_u32.wrapping_sub(2 * step),
+        0_u32.wrapping_sub(step),
+        0,
+        step,
+        2 * step,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let level = 32 + id as u8 * 40;
+        source.luma_mut().fill(level);
+        source.set_pts_90khz(pts);
+        let unit = encoder.encode(&source, id == 3).unwrap();
+        assert_eq!(unit.pts_90khz, pts);
+        assert!(id != 3 || unit.is_idr);
+        let frame = decoder.decode_annexb(&unit.data, pts).unwrap().unwrap();
+        assert_eq!(frame.pts_90khz, pts);
+        assert!(frame.y[frame.y.len() / 2].abs_diff(level) <= 4);
+    }
+    eprintln!("{mode:?} preserved five pictures across a 32-bit PTS wrap");
 }
 
 #[test]

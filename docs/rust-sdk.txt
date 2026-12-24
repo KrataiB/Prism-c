@@ -148,6 +148,12 @@ LPCM16, 800 sample pairs occupy 3,200 bytes for a main picture. A preview
 picture spans 1,600 pairs. The application supplies encoded Opus packets.
 A video-only peer can decline audio.
 
+A continuous 90 kHz clock wraps about every 13 hours and 15 minutes.
+Keep capture times increasing modulo 2^32. The platform adapters extend
+timestamps within each instance and return the original 32-bit values.
+Keep adjacent timestamps less than 2^31 ticks apart. Create new codec
+instances after switching to another timeline or seeking discontinuously.
+
 After video arrives, call pop_audio_for(video_pts, tolerance_in_ticks).
 Early audio waits in a bounded 16-frame queue. Late audio and overflow can
 be discarded. pop_timed_audio_for also reports the local assembly instant.

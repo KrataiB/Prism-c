@@ -458,6 +458,7 @@ pub fn probe_stream(
 /// Low-latency hardware `VideoToolbox` encoder with per-frame `ForceKeyFrame`.
 pub struct VtEncoder {
     session: CompressionSession,
+    timeline: std::cell::Cell<crate::timeline::Timeline>,
     surface: IOSurface,
     cfg: VtEncoderConfig,
     color_matrix: Option<ColorMatrix>,
@@ -532,6 +533,7 @@ impl VtEncoder {
         )?;
         let mut encoder = Self {
             session,
+            timeline: std::cell::Cell::default(),
             surface,
             cfg,
             color_matrix: None,
@@ -765,7 +767,9 @@ impl VtEncoder {
         force_keyframe: bool,
         t0: Instant,
     ) -> Result<EncodedUnit, VtError> {
-        let pts = CMTime::new(i64::from(pts_90khz), 90_000);
+        let mut timeline = self.timeline.get();
+        let ticks = timeline.preview(pts_90khz)?;
+        let pts = CMTime::new(ticks, 90_000);
         let encoded = if force_keyframe {
             self.session
                 .encode_with_properties(
@@ -779,6 +783,16 @@ impl VtEncoder {
                 .encode(surface, pts)
                 .map_err(|e| VtError::Codec(e.to_string()))?
         };
+        timeline.commit(ticks);
+        self.timeline.set(timeline);
+        let sb = encoded
+            .cm_sample_buffer()
+            .ok_or_else(|| VtError::Codec("encoder dropped frame".to_owned()))?;
+        if !matches_time(sb.presentation_timestamp(), ticks) {
+            return Err(VtError::Codec(
+                "encoder returned an unexpected PTS".to_owned(),
+            ));
+        }
         let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         if matches!(self.cfg.profile, VtProfile::ProRes422) {
@@ -790,9 +804,6 @@ impl VtEncoder {
             });
         }
 
-        let Some(sb) = encoded.cm_sample_buffer() else {
-            return Err(VtError::Codec("encoder dropped frame".to_owned()));
-        };
         let is_idr = sb.is_sync_sample();
         let (param_sets, nal_len_size) = if is_idr {
             let fmt = sb
@@ -821,19 +832,21 @@ impl VtEncoder {
     }
 }
 
-fn finish_decode(frame: DecodedFrame, pts: u32) -> Result<Option<CVPixelBuffer>, VtError> {
+fn matches_time(time: CMTime, ticks: i64) -> bool {
+    time.is_numeric()
+        && time.epoch == 0
+        && time.timescale > 0
+        && i128::from(time.value) * 90_000 == i128::from(ticks) * i128::from(time.timescale)
+}
+
+fn finish_decode(frame: DecodedFrame, pts: i64) -> Result<Option<CVPixelBuffer>, VtError> {
     if frame.status != 0 {
         return Err(VtError::Codec(format!(
             "decoder callback failed: {}",
             frame.status
         )));
     }
-    let time = frame.presentation_time;
-    if !time.is_numeric()
-        || time.epoch != 0
-        || time.timescale <= 0
-        || i128::from(time.value) * 90_000 != i128::from(pts) * i128::from(time.timescale)
-    {
+    if !matches_time(frame.presentation_time, pts) {
         return Err(VtError::Codec(
             "decoder returned an unexpected PTS".to_owned(),
         ));
@@ -849,6 +862,7 @@ pub struct VtDecoder {
     session: Option<DecompressionSession>,
     format_desc: Option<CMFormatDescription>,
     last_param_sets: Vec<Vec<u8>>,
+    timeline: crate::timeline::Timeline,
     output_slot: Arc<Mutex<Option<DecodedFrame>>>,
 }
 
@@ -869,6 +883,7 @@ impl VtDecoder {
             session: None,
             format_desc: None,
             last_param_sets: Vec::new(),
+            timeline: crate::timeline::Timeline::default(),
             output_slot: Arc::new(Mutex::new(None)),
         }
     }
@@ -944,10 +959,11 @@ impl VtDecoder {
             flags: 0,
             epoch: 0,
         };
+        let ticks = self.timeline.preview(pts_90khz)?;
         let timing = raw::CMSampleTimingInfo {
             duration: invalid,
             presentationTimeStamp: raw::CMTime {
-                value: i64::from(pts_90khz),
+                value: ticks,
                 timescale: 90_000,
                 flags: 1, // kCMTimeFlags_Valid
                 epoch: 0,
@@ -991,8 +1007,9 @@ impl VtDecoder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         submitted.map_err(|e| VtError::Codec(e.to_string()))?;
+        self.timeline.commit(ticks);
         match frame {
-            Some(frame) => finish_decode(frame, pts_90khz),
+            Some(frame) => finish_decode(frame, ticks),
             None => Ok(None),
         }
     }
@@ -1060,7 +1077,7 @@ mod tests {
         assert!(finish_decode(callback(0, CMTime::INVALID), 0).is_err());
         let wrapped = CMTime::new(i64::from(u32::MAX), 90_000);
         assert!(finish_decode(callback(0, wrapped), 0).is_err());
-        assert!(finish_decode(callback(0, wrapped), u32::MAX).is_ok());
+        assert!(finish_decode(callback(0, wrapped), i64::from(u32::MAX)).is_ok());
     }
 
     #[test]

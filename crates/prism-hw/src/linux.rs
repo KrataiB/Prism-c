@@ -132,6 +132,21 @@ struct V4l2Timeval {
     tv_usec: i64,
 }
 
+impl V4l2Timeval {
+    fn from_ticks(ticks: i64) -> Self {
+        Self {
+            tv_sec: ticks.div_euclid(90_000),
+            tv_usec: ticks.rem_euclid(90_000) * 100 / 9,
+        }
+    }
+
+    fn matches(self, flags: u32, actual: Self) -> bool {
+        flags & V4L2_TIMESTAMP_MASK == V4L2_TIMESTAMP_COPY
+            && self.tv_sec == actual.tv_sec
+            && self.tv_usec == actual.tv_usec
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 union V4l2BufferM {
@@ -206,6 +221,8 @@ fn set_control(fd: i32, id: u32, value: i32) -> Result<(), VtError> {
 }
 
 const V4L2_BUFFER_FLAG_ERROR: u32 = 0x40;
+const V4L2_TIMESTAMP_MASK: u32 = 0xe000;
+const V4L2_TIMESTAMP_COPY: u32 = 0x4000;
 
 #[allow(unsafe_code)]
 fn ioctl_fmt(fd: i32, request: u32, fmt: &mut V4l2Format) -> std::io::Result<()> {
@@ -409,6 +426,8 @@ fn discover(env: &str, want_capture_type: u32) -> Option<i32> {
 // --- V4L2 M2M engine ------------------------------------------------------
 
 struct V4l2M2m {
+    timeline: crate::timeline::Timeline,
+    require_timestamp: bool,
     fd: i32,
     output_type: u32,
     capture_type: u32,
@@ -448,6 +467,8 @@ impl V4l2M2m {
             (output_type, capture_type)
         };
         let mut me = Self {
+            timeline: crate::timeline::Timeline::default(),
+            require_timestamp: encoder_bitrate.is_some_and(|(_, interval)| interval.is_some()),
             fd,
             output_type,
             capture_type,
@@ -485,7 +506,7 @@ impl V4l2M2m {
         me.free_out = (0..out_count).collect();
         // Prime capture buffers so the driver has destinations ready before STREAMON.
         for index in 0..cap_count {
-            me.queue(capture_type, index, 0)?;
+            me.queue(capture_type, index, 0, V4l2Timeval::default())?;
         }
         ioctl_stream(me.fd, output_type, true)
             .map_err(|e| VtError::Codec(format!("STREAMON output: {e}")))?;
@@ -593,10 +614,17 @@ impl V4l2M2m {
         Ok(())
     }
 
-    fn queue(&mut self, type_: u32, index: u32, bytesused: u32) -> Result<(), VtError> {
+    fn queue(
+        &mut self,
+        type_: u32,
+        index: u32,
+        bytesused: u32,
+        timestamp: V4l2Timeval,
+    ) -> Result<(), VtError> {
         let mut buf = V4l2BufferMplane {
             index,
             type_,
+            timestamp,
             bytesused,
             memory: V4L2_MEMORY_MMAP,
             ..Default::default()
@@ -618,7 +646,7 @@ impl V4l2M2m {
     }
 
     #[allow(unsafe_code)]
-    fn dequeue(&mut self, type_: u32) -> Result<(u32, V4l2Plane, u32), VtError> {
+    fn dequeue(&mut self, type_: u32) -> Result<(u32, V4l2Plane, u32, V4l2Timeval), VtError> {
         let mut buf = V4l2BufferMplane {
             type_,
             memory: V4L2_MEMORY_MMAP,
@@ -628,7 +656,7 @@ impl V4l2M2m {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
             match ioctl_dqbuf(self.fd, &mut buf, &mut planes) {
-                Ok(()) => return Ok((buf.index, planes[0], buf.flags)),
+                Ok(()) => return Ok((buf.index, planes[0], buf.flags, buf.timestamp)),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(VtError::Codec(format!("DQBUF: {error}"))),
             }
@@ -664,13 +692,15 @@ impl V4l2M2m {
         if let Some(idx) = self.free_out.pop() {
             Ok(idx)
         } else {
-            let (idx, _, _) = self.dequeue(self.output_type)?;
+            let (idx, _, _, _) = self.dequeue(self.output_type)?;
             Ok(idx)
         }
     }
 
     #[allow(unsafe_code)]
-    fn process(&mut self, input: &[u8]) -> Result<Vec<u8>, VtError> {
+    fn process(&mut self, input: &[u8], pts: u32) -> Result<Vec<u8>, VtError> {
+        let ticks = self.timeline.preview(pts)?;
+        let submitted = V4l2Timeval::from_ticks(ticks);
         let out_index = self.next_out_index()?;
         let &(dst, capacity) = self
             .out_bufs
@@ -684,9 +714,21 @@ impl V4l2M2m {
         }
         // SAFETY: the free output mapping is writable for capacity bytes.
         unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), dst, input.len()) };
-        self.queue(self.output_type, out_index, input.len() as u32)?;
+        if let Err(error) = self.queue(self.output_type, out_index, input.len() as u32, submitted) {
+            self.free_out.push(out_index);
+            return Err(error);
+        }
+        self.timeline.commit(ticks);
 
-        let (cap_index, plane, flags) = self.dequeue(self.capture_type)?;
+        let (cap_index, plane, flags, captured) = self.dequeue(self.capture_type)?;
+        if (self.require_timestamp || flags & V4L2_TIMESTAMP_MASK == V4L2_TIMESTAMP_COPY)
+            && !submitted.matches(flags, captured)
+        {
+            self.queue(self.capture_type, cap_index, 0, V4l2Timeval::default())?;
+            return Err(VtError::Codec(
+                "missing or unexpected V4L2 capture timestamp".to_owned(),
+            ));
+        }
         let &(src, mapped) = self
             .cap_bufs
             .get(cap_index as usize)
@@ -694,14 +736,14 @@ impl V4l2M2m {
         let start = plane.data_offset as usize;
         let end = plane.bytesused as usize;
         if flags & V4L2_BUFFER_FLAG_ERROR != 0 || end <= start || end > mapped {
-            let _ = self.queue(self.capture_type, cap_index, 0);
+            let _ = self.queue(self.capture_type, cap_index, 0, V4l2Timeval::default());
             return Err(VtError::Codec(
                 "V4L2 returned invalid capture data".to_owned(),
             ));
         }
         // SAFETY: the dequeued capture mapping contains the validated range.
         let result = unsafe { std::slice::from_raw_parts(src.add(start), end - start).to_vec() };
-        self.queue(self.capture_type, cap_index, 0)?;
+        self.queue(self.capture_type, cap_index, 0, V4l2Timeval::default())?;
         Ok(result)
     }
 }
@@ -824,7 +866,7 @@ impl VtEncoder {
         if force_keyframe {
             set_control(engine.fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0)?;
         }
-        let data = engine.process(bytes)?;
+        let data = engine.process(bytes, pts_90khz)?;
         let encode_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let is_idr = crate::annexb::contains_refresh(&data, profile.is_hevc());
         Ok(EncodedUnit {
@@ -838,6 +880,7 @@ impl VtEncoder {
 
 /// V4L2 decoder.
 pub struct VtDecoder {
+    require_timestamp: bool,
     dimensions: (u16, u16),
     engine: Option<V4l2M2m>,
     profile: VtProfile,
@@ -849,6 +892,7 @@ impl VtDecoder {
     pub fn new(profile: VtProfile) -> Self {
         Self {
             engine: None,
+            require_timestamp: false,
             profile,
             dimensions: (1920, 1080),
         }
@@ -866,6 +910,11 @@ impl VtDecoder {
             dimensions: (width, height),
             ..Self::new(profile)
         })
+    }
+
+    pub(crate) fn require_timestamp_copy(mut self) -> Self {
+        self.require_timestamp = true;
+        self
     }
 
     /// Decodes one access unit into an 8-bit planar YCbCr 4:2:2 frame.
@@ -908,7 +957,8 @@ impl VtDecoder {
         let Some(engine) = self.engine.as_mut() else {
             return Ok(None);
         };
-        let raw = engine.process(annexb)?;
+        engine.require_timestamp = self.require_timestamp;
+        let raw = engine.process(annexb, pts_90khz)?;
         let (w, h) = (
             u16::try_from(engine.width)
                 .map_err(|_| VtError::InvalidConfig("decoder width overflow"))?,
@@ -930,6 +980,17 @@ use linux_raw_sys::ioctl::{
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_matches_the_copied_input_timestamp_across_wrap() {
+        let second = V4l2Timeval::from_ticks(90_000);
+        assert_eq!((second.tv_sec, second.tv_usec), (1, 0));
+        let wrapped = V4l2Timeval::from_ticks(1_i64 << 32);
+        assert_eq!((wrapped.tv_sec, wrapped.tv_usec), (47_721, 858_844));
+        assert!(wrapped.matches(0x4000, wrapped));
+        assert!(!wrapped.matches(0x4000, second));
+        assert!(!wrapped.matches(0x2000, wrapped));
+    }
 
     #[test]
     fn nv12_conversion_preserves_luma() {

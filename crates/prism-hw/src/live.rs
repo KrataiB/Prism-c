@@ -64,6 +64,7 @@ impl LiveEncoderConfig {
         #[cfg(target_os = "linux")]
         {
             VtDecoder::with_dimensions(profile, self.format().width, self.format().height)
+                .map(VtDecoder::require_timestamp_copy)
         }
         #[cfg(not(target_os = "linux"))]
         {
