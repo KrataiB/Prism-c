@@ -8,6 +8,7 @@ use prism_core::Status;
 #[derive(Clone, Copy, Default)]
 struct Bits {
     count: u16,
+    predicted: u16,
     data: u16,
     sign: u16,
 }
@@ -25,13 +26,84 @@ struct Precinct {
     costs: [BandCost; BANDS],
 }
 
-// Vertical prediction is used only for bands with identical group widths.
-// At a common truncation, every predicted width equals its predecessor.
-// Rm=0 then permits an entire significance group to omit all unary codes.
+// The first precinct in each slice has no predecessor. For repeated
+// coefficients the previous widths already contain all the required
+// information. Otherwise choose the cheaper unary stream for each band.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prediction {
+    Independent,
+    Repeated,
+    Adaptive,
+}
+
+impl Prediction {
+    fn count(self, cost: Bits) -> u16 {
+        match self {
+            Self::Independent => cost.count,
+            Self::Repeated => 0,
+            Self::Adaptive => cost.count.min(cost.predicted),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Coding<'a> {
     quant: Quantizer<'a>,
-    vertical: u32,
+    prediction: Prediction,
+}
+
+// Invert the signed mapping of Table C.13. Negative steps stop at t,
+// after which larger positive differences use consecutive symbols.
+pub(super) fn delta_symbol(above: u8, width: u8, t: u8) -> u8 {
+    let top = above.max(t);
+    let value = width.max(t);
+    if value < top {
+        2 * (top - value) - 1
+    } else {
+        (2 * (value - top)).min(value - t)
+    }
+}
+
+// Compute all 16 costs with a sweep over truncation levels. For a rising
+// width m > a, the unary ones cost min(2(m-a), max(0,m-t)). For a falling
+// width, use twice the difference of surviving bitplanes minus one.
+// Every changed group adds one terminator for each of its members.
+pub(super) fn prediction_cost(top: &[u8], current: &[u8]) -> [u16; 16] {
+    let mut slope = [0i16; 16];
+    let mut steps = [0i16; 16];
+    for (before, after) in top.chunks(8).zip(current.chunks(8)) {
+        if before == after {
+            continue;
+        }
+        let mut active = 0;
+        for (&a, &m) in before.iter().zip(after) {
+            let a = usize::from(a);
+            let m = usize::from(m);
+            if a == m {
+                continue;
+            }
+            active = active.max(a).max(m);
+            if m > a {
+                slope[m] += 1;
+                slope[(2 * a).saturating_sub(m)] -= 1;
+            } else {
+                slope[a] += 2;
+                slope[m] -= 2;
+                steps[a] -= 1;
+            }
+        }
+        steps[active] += i16::from(after.len() as u8);
+    }
+    let mut costs = [0; 16];
+    let mut planes = 0;
+    let mut bits = 0;
+    for width in (1..16).rev() {
+        planes += slope[width];
+        bits += planes + steps[width];
+        debug_assert!(bits >= 0);
+        costs[width - 1] = bits as u16;
+    }
+    costs
 }
 
 impl Precinct {
@@ -39,19 +111,17 @@ impl Precinct {
         let mut bits = Bits::default();
         for band in start..end {
             let delta = self.costs[band][usize::from(coding.quant.truncation(band))];
-            if coding.vertical & (1 << band) == 0 {
-                bits.count += delta.count;
-            }
+            bits.count += coding.prediction.count(delta);
             bits.data += delta.data;
             bits.sign += delta.sign;
         }
         bits.bytes()
     }
 
-    fn bytes(&self, rank: usize, gains: &[u8; BANDS], vertical: u32) -> usize {
+    fn bytes(&self, rank: usize, gains: &[u8; BANDS], prediction: Prediction) -> usize {
         let coding = Coding {
             quant: Quantizer::from_rank(rank, gains),
-            vertical,
+            prediction,
         };
         let mut len = PRECINCT_HEADER;
         for (start, end) in PACKETS {
@@ -129,6 +199,7 @@ fn classify(samples: &[i32], codes: &mut [[i16; 4]], widths: &mut [u8]) -> BandC
         sign += signs[i];
         costs[i - 1] = Bits {
             count: vlcs + planes,
+            predicted: 0,
             data: planes * 4,
             sign,
         };
@@ -200,7 +271,7 @@ impl Encoder {
         }
         let rows = usize::from(height) / 2;
         let fixed = HEADER + rows.div_ceil(SLICE_ROWS) * 6 + EOC.len();
-        let minimum = Precinct::default().bytes(0, gains, 0);
+        let minimum = Precinct::default().bytes(0, gains, Prediction::Independent);
         if target < fixed + rows * minimum {
             return Err(Status::BufferTooSmall);
         }
@@ -217,7 +288,7 @@ impl Encoder {
         let mut scratch = [0; WIDTH];
         let positions = [0, 2 * WIDTH, 3 * WIDTH];
         let mut sources = [0usize; 72];
-        let mut prediction = [0u32; 72];
+        let mut prediction = [Prediction::Independent; 72];
         let mut source = 0;
         let mut components = [[0usize; 3]; 72];
         let mut active = [0usize; 3];
@@ -241,9 +312,12 @@ impl Encoder {
             components[row] = active;
             if source != row {
                 if !row.is_multiple_of(SLICE_ROWS) {
-                    prediction[row] = (1 << BANDS) - 1;
+                    prediction[row] = Prediction::Repeated;
                 }
                 continue;
+            }
+            if !row.is_multiple_of(SLICE_ROWS) {
+                prediction[row] = Prediction::Adaptive;
             }
             for c in 0..3 {
                 if active[c] != row {
@@ -264,10 +338,10 @@ impl Encoder {
                 if active[c] != row {
                     // Keep each component's original groups and costs. A
                     // moving luma plane need not recompute unchanged chroma.
-                    self.rows[row].costs[b] = self.rows[active[c]].costs[b];
-                    if !row.is_multiple_of(SLICE_ROWS) {
-                        prediction[row] |= 1 << b;
-                    }
+                    self.rows[row].costs[b] = self.rows[active[c]].costs[b].map(|cost| Bits {
+                        predicted: 0,
+                        ..cost
+                    });
                     continue;
                 }
                 let pos = positions[c] + shape.pos;
@@ -277,17 +351,23 @@ impl Encoder {
                     &mut self.groups[range.clone()],
                     &mut self.widths[range.clone()],
                 );
-                if !row.is_multiple_of(SLICE_ROWS) {
-                    let above = above[c] * GROUPS;
-                    if self.widths[range] == self.widths[above + shape.start..above + shape.end] {
-                        prediction[row] |= 1 << b;
+                if prediction[row] == Prediction::Adaptive {
+                    let start = above[c] * GROUPS;
+                    let before = &self.widths[start + shape.start..start + shape.end];
+                    let current = &self.widths[range];
+                    if current != before {
+                        let differences = prediction_cost(before, current);
+                        for (cost, predicted) in self.rows[row].costs[b].iter_mut().zip(differences)
+                        {
+                            cost.predicted = predicted;
+                        }
                     }
                 }
             }
         }
         // Count repeated complete rows once, keeping independent slice heads
         // separate from rows that use their vertical predecessor.
-        let mut runs = [(0usize, 0u32, 0usize); 72];
+        let mut runs = [(0usize, Prediction::Independent, 0usize); 72];
         let mut count = 0;
         for i in 0..rows {
             if count == 0 || sources[i] != sources[i - 1] || prediction[i] != prediction[i - 1] {
@@ -325,17 +405,23 @@ impl Encoder {
             let limit = base + spare / (rows - i);
             let choice = if limit == base
                 || rank == Quantizer::MAX_RANK
-                || row.bytes(rank + 1, gains, 0) > limit
+                || row.bytes(rank + 1, gains, Prediction::Independent) > limit
             {
                 rank
             } else {
-                select_rank(rank + 1, |r| row.bytes(r, gains, 0) <= limit)
+                select_rank(rank + 1, |r| {
+                    row.bytes(r, gains, Prediction::Independent) <= limit
+                })
             };
-            let vertical = if choice == rank { prediction[i] } else { 0 };
+            let vertical = if choice == rank {
+                prediction[i]
+            } else {
+                Prediction::Independent
+            };
             let used = if choice == rank {
                 base
             } else {
-                row.bytes(choice, gains, 0)
+                row.bytes(choice, gains, Prediction::Independent)
             };
             spare -= used - base;
             let len = if i + 1 == rows { used + spare } else { used };
@@ -361,25 +447,26 @@ impl Encoder {
             // D=10 predicts from zero, D=11 from above. Keep zero-width
             // bands independent, since they have no unary codes to save.
             precinct[5..PRECINCT_HEADER].fill(0xaa);
-            let mut coding = Coding { quant: q, vertical };
+            let coding = Coding {
+                quant: q,
+                prediction: vertical,
+            };
+            let mut modes = 0u32;
             for b in 0..BANDS {
-                if vertical & (1 << b) != 0 {
-                    if row.costs[b][usize::from(q.truncation(b))].count == 0 {
-                        coding.vertical &= !(1 << b);
-                    } else {
-                        precinct[5 + b / 4] |= 1 << (6 - 2 * (b % 4));
-                    }
+                let bits = row.costs[b][usize::from(q.truncation(b))];
+                if vertical.count(bits) < bits.count {
+                    modes |= 1 << b;
+                    precinct[5 + b / 4] |= 1 << (6 - 2 * (b % 4));
                 }
             }
             let mut cursor = PRECINCT_HEADER;
             for (start, end) in PACKETS {
                 let sizes = row.packet(start, end, coding);
                 cursor += self.write_packet(
-                    components[i],
-                    start,
-                    end,
+                    [components[i.saturating_sub(1)], components[i]],
+                    (start, end),
                     sizes,
-                    coding,
+                    (q, modes),
                     &mut precinct[cursor..],
                 );
             }
@@ -392,11 +479,10 @@ impl Encoder {
 
     fn write_packet(
         &self,
-        components: [usize; 3],
-        start: usize,
-        end: usize,
+        [above, components]: [[usize; 3]; 2],
+        (start, end): (usize, usize),
         sizes: [usize; 3],
-        coding: Coding<'_>,
+        (quant, modes): (Quantizer<'_>, u32),
         out: &mut [u8],
     ) -> usize {
         let [count, data, sign] = sizes;
@@ -408,23 +494,34 @@ impl Encoder {
         let (mut values, rest) = Writer::take(rest, data);
         let (mut signs, _) = Writer::take(rest, sign);
         for (offset, shape) in LAYOUT[start..end].iter().enumerate() {
-            let t = coding.quant.truncation(start + offset);
-            let vertical = coding.vertical & (1 << (start + offset)) != 0;
-            let row = components[(start + offset) % 3];
-            let range = row * GROUPS + shape.start..row * GROUPS + shape.end;
-            for (magnitudes, groups) in self.widths[range.clone()]
+            let t = quant.truncation(start + offset);
+            let vertical = modes & (1 << (start + offset)) != 0;
+            let c = (start + offset) % 3;
+            let range = |index: usize| index * GROUPS + shape.start..index * GROUPS + shape.end;
+            let current = range(components[c]);
+            let top = &self.widths[range(above[c])];
+            for ((magnitudes, groups), before) in self.widths[current.clone()]
                 .chunks(8)
-                .zip(self.groups[range].chunks(8))
+                .zip(self.groups[current].chunks(8))
+                .zip(top.chunks(8))
             {
-                let skip = magnitudes.iter().all(|&m| m <= t);
-                sig.put(u32::from(skip || vertical), 1);
-                if skip {
+                let skip = if vertical {
+                    magnitudes
+                        .iter()
+                        .zip(before)
+                        .all(|(&m, &a)| m.max(t) == a.max(t))
+                } else {
+                    magnitudes.iter().all(|&m| m <= t)
+                };
+                sig.put(u32::from(skip), 1);
+                if skip && !vertical {
                     continue;
                 }
-                for (&m, group) in magnitudes.iter().zip(groups) {
+                for ((&m, group), &a) in magnitudes.iter().zip(groups).zip(before) {
                     let n = m.saturating_sub(t);
-                    if !vertical {
-                        counts.put((2 << n) - 2, n + 1);
+                    if !skip {
+                        let symbol = if vertical { delta_symbol(a, m, t) } else { n };
+                        counts.put((2 << symbol) - 2, symbol + 1);
                     }
                     if n == 0 {
                         continue;
@@ -471,7 +568,7 @@ fn select_rank(mut floor: usize, fits: impl Fn(usize) -> bool) -> usize {
 struct Writer<'a> {
     bytes: &'a mut [u8],
     pos: usize,
-    buffer: u32,
+    buffer: u64,
     bits: u8,
 }
 
@@ -489,7 +586,7 @@ impl<'a> Writer<'a> {
         )
     }
     fn put(&mut self, value: u32, n: u8) {
-        self.buffer = (self.buffer << n) | value;
+        self.buffer = (self.buffer << n) | u64::from(value);
         self.bits += n;
         while self.bits >= 8 {
             self.bits -= 8;

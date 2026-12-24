@@ -55,6 +55,9 @@ byte boundary, the maximum legal length and a missing terminating bit.
 The flat Y=64, Cb=Cr=128 Studio strip has 60 nonzero DC coefficients at
 11 bits. Its first precinct uses 23 bytes of unary lengths. Repeated rows
 use vertical prediction with zero length bytes until the next slice.
+Width tests cover all pairs of widths from 0 through 15 and every
+truncation, including incomplete groups. One changed DC width among
+15 groups needs nine bits for the first eight widths and zero for the rest.
 The Studio filter test puts adjacent tiles of range three and four next
 to a partial row. nv12.rs checks unequal plane padding with marker 99
 and distinct chroma rows for the full-size hardware conversion.

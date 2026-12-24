@@ -38,9 +38,13 @@ codestreams. It uses the Main 422.10 profile with five horizontal and one
 vertical decomposition levels. It overrides the fixed quantizer settings.
 The Studio encoder computes costs for every truncation during one
 wavelet transform. It chooses a strip-wide quantizer and spends remaining
-bytes on precinct refinements. Within a slice it can predict matching
-group widths from the preceding precinct. The first precinct of each slice
-always starts independently. The general JPEG XS codec handles other settings. Measure timing, quality and interoperability before deployment.
+bytes on precinct refinements. Within a slice the encoder counts the
+cost of absolute group widths and of differences from the preceding
+precinct, then selects the cheaper method per band. A set of eight
+unchanged widths needs only its significance flag. The first precinct
+of each slice always starts independently. The general JPEG XS codec
+handles other settings. Measure timing, quality and interoperability
+before deployment.
 
   Mode        Coded bytes    Data + parity    IPv4 bytes    Mbps at 60 fps
   studio225       225,000        168 + 25         272,874         130.97952

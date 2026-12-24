@@ -354,3 +354,58 @@ fn unary_lengths_stop_at_the_terminator_and_reject_missing_bits() {
     assert_eq!(short.magnitudes(1, 0), Ok([1, 0, 1, 0]));
     assert_eq!(short.magnitudes(2, 0), Err(Status::Invalid));
 }
+
+#[test]
+fn vertical_costs_match_explicit_codewords_for_all_truncations() {
+    use super::decode::relative_width;
+    use super::encode::{delta_symbol, prediction_cost};
+    for above in 0..=15 {
+        for width in 0..=15 {
+            for count in [1, 7, 8, 9, 16, 19] {
+                let top = (0..count)
+                    .map(|i| if i % 3 == 0 { above } else { width })
+                    .collect::<Vec<_>>();
+                let current = (0..count)
+                    .map(|i| if i % 4 == 0 { width } else { above })
+                    .collect::<Vec<_>>();
+                let costs = prediction_cost(&top, &current);
+                for t in 0..=15 {
+                    let mut expected = 0;
+                    for (prev, group) in top.chunks(8).zip(current.chunks(8)) {
+                        let mut bits = 0;
+                        for (&a, &m) in prev.iter().zip(group) {
+                            let symbol = delta_symbol(a, m, t);
+                            assert_eq!(relative_width(a, t, symbol), Ok(m.max(t)));
+                            bits += u16::from(symbol);
+                        }
+                        if bits != 0 {
+                            expected += bits + group.len() as u16;
+                        }
+                    }
+                    assert_eq!(
+                        costs[usize::from(t)],
+                        expected,
+                        "top={above} width={width} t={t} length={count}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nonidentical_dc_groups_can_share_a_vertical_predictor() {
+    // With 14 unchanged groups a single altered width is cheaper to
+    // signal using a delta, including the terminating bits of neighbours.
+    let mut top = [11; 15];
+    let current = top;
+    top[2] = 12;
+    let cost = super::encode::prediction_cost(&top, &current);
+    assert_eq!(cost[0], 9);
+    assert_eq!(cost[10], 9);
+    assert_eq!(cost[11], 9);
+    assert_eq!(cost[12], 0);
+    assert_eq!(super::encode::delta_symbol(15, 0, 0), 29);
+    assert_eq!(super::encode::delta_symbol(3, 11, 2), 9);
+    assert_eq!(super::encode::delta_symbol(10, 11, 2), 2);
+}
