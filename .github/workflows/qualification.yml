@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, paired, quality, rate-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, paired, quality, rate-study, high-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -68,7 +68,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","paired","quality","rate-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","paired","quality","rate-study","high-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study"]'), inputs.experiment)
     runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
@@ -112,6 +112,15 @@ jobs:
             --ignored --color never --show-output | tee "$log"
           python3 -I tools/require-tests.py < "$log" codec::studio_reference::compare_studio_gains
           grep '^trial ' "$log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare two vertical levels at both Studio budgets
+        if: inputs.experiment == 'high-study'
+        run: |
+          log=$(mktemp "$RUNNER_TEMP/high-study.XXXXXXXX")
+          trap 'rm -f -- "$log"' EXIT
+          cargo test --release --locked -p prism-sdk --features jpegxs --lib compare_high_gains -- \
+            --ignored --color never --show-output | tee "$log"
+          python3 -I tools/require-tests.py < "$log" codec::studio_reference::compare_high_gains
+          grep '^high ' "$log" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure Studio fidelity
         if: inputs.experiment == 'quality'
         run: |
@@ -147,7 +156,7 @@ jobs:
         if: inputs.experiment == 'hosted-studio'
         run: bash tools/check-studio.sh
       - name: Measure stripped executable and network performance
-        if: inputs.experiment != 'paired' && inputs.experiment != 'quality' && inputs.experiment != 'rate-study' && inputs.experiment != 'hosted-codecs' && inputs.experiment != 'hosted-studio'
+        if: inputs.experiment != 'paired' && inputs.experiment != 'quality' && inputs.experiment != 'rate-study' && inputs.experiment != 'high-study' && inputs.experiment != 'hosted-codecs' && inputs.experiment != 'hosted-studio'
         env:
           EXPERIMENT: ${{ inputs.experiment }}
           MODE: ${{ inputs.mode }}

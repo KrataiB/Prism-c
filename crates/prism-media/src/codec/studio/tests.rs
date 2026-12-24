@@ -436,3 +436,91 @@ fn nonidentical_dc_groups_can_share_a_vertical_predictor() {
     assert_eq!(super::encode::delta_symbol(3, 11, 2), 9);
     assert_eq!(super::encode::delta_symbol(10, 11, 2), 2);
 }
+
+#[test]
+fn second_vertical_level_preserves_flat_samples_and_extends_both_edges() {
+    // A four-row column [128, 130, 132, 130] scales to [0,32,64,32].
+    // First-level residuals [0,-32] update the low samples to [0,56].
+    // Level two uses an extended right edge. Thus high=56, low=28.
+    let w = 32;
+    let mut signal = vec![128; 4 * w];
+    signal[w..2 * w].fill(130);
+    signal[2 * w..3 * w].fill(132);
+    signal[3 * w..].fill(130);
+    let mut bands = vec![0; 4 * w];
+    let mut scratch = [0; super::WIDTH];
+    transform::forward_high(
+        &signal,
+        0,
+        &mut vec![0; 7 * w / 2],
+        &mut bands,
+        &mut scratch,
+    );
+    assert_eq!(bands[0], 28);
+    assert!(bands[1..w / 2].iter().all(|&v| v == 0));
+    assert_eq!(&bands[w / 2..3 * w / 4], &[56; 8]);
+    assert_eq!(&bands[3 * w..7 * w / 2], &[-32; 16]);
+}
+
+#[test]
+fn two_vertical_levels_reconstruct_all_rows_with_reused_storage() {
+    let mut scratch = [0; super::WIDTH];
+    for w in [960, 1920] {
+        let mut encoder = vec![0; 7 * w / 2];
+        let mut decoder = vec![0; 9 * w / 2];
+        let mut bands = vec![0; 4 * w];
+        for height in [144, 16, 136, 128] {
+            let input: Vec<_> = (0..w * height)
+                .map(|i| ((i * 101 + i / w * 29 + (i >> 6)) & 255) as u8)
+                .collect();
+            let mut got = vec![0; w * height];
+            for row in (0..height).step_by(4) {
+                transform::forward_high(&input, row, &mut encoder, &mut bands, &mut scratch);
+                for v in &mut bands {
+                    *v <<= 8;
+                }
+                transform::inverse_high(&mut got, row, &mut decoder, &mut bands, &mut scratch);
+            }
+            assert!(got.iter().eq(&input));
+        }
+    }
+}
+
+#[test]
+fn high_422_uses_four_row_precincts_and_keeps_the_exact_budget() {
+    use super::{Decoder, HighEncoder};
+    let mut encoder = HighEncoder::default();
+    let mut decoder = Decoder::default();
+    for height in [16_u16, 144, 136, 128] {
+        let y = vec![128; 1920 * usize::from(height)];
+        let uv = &y[..y.len() / 2];
+        let input = [y.as_slice(), uv, uv];
+        assert_eq!(
+            encoder.encode(input, height, 300),
+            Err(Status::BufferTooSmall)
+        );
+        assert_eq!(
+            encoder.encode_with_gains(input, height, 3333, &[7; 30]),
+            Err(Status::Invalid)
+        );
+        let size = usize::from(height) * 211;
+        let coded = encoder.encode(input, height, size).unwrap();
+        assert_eq!(coded.len(), size);
+        assert_eq!(&coded[16..20], &[0x4a, 0x40, 0x10, 4]);
+        assert_eq!(&coded[26..36], &[0, 4, 3, 4, 8, 20, 0x84, 0, 0x52, 0x54]);
+        assert_eq!(&coded[46..50], &[255, 20, 0, 62]);
+        assert_eq!(&coded[110..116], &[255, 32, 0, 4, 0, 0]);
+        assert_eq!(
+            &coded[121..129],
+            &[0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xa0]
+        );
+        assert_eq!(&coded[129..134], &[0; 5]);
+        let planes = decoder.decode(&coded, height).unwrap().unwrap();
+        for (p, source) in planes.iter().zip(input) {
+            assert!(p.iter().eq(source));
+        }
+        let mut malformed = coded;
+        malformed[121] = 0xff;
+        assert_eq!(decoder.decode(&malformed, height), Err(Status::Invalid));
+    }
+}

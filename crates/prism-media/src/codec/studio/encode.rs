@@ -3,6 +3,8 @@ use super::{
     WIDTHS, main_header, significance_bytes, slice_header, transform,
 };
 use prism_core::Status;
+mod high;
+pub use high::HighEncoder;
 
 // At most 482 groups in a packet and at most 15 planes per group.
 #[derive(Clone, Copy, Default)]
@@ -488,71 +490,99 @@ impl Encoder {
         (quant, modes): (Quantizer<'_>, u32),
         out: &mut [u8],
     ) -> usize {
-        let [count, data, sign] = sizes;
-        let flags = significance_bytes(&LAYOUT[start..end]);
-        let header = ((data as u64) << 24) | ((count as u64) << 11) | sign as u64;
-        out[..5].copy_from_slice(&header.to_be_bytes()[3..]);
-        let (mut sig, rest) = Writer::take(&mut out[5..], flags);
-        let (mut counts, rest) = Writer::take(rest, count);
-        let (mut values, rest) = Writer::take(rest, data);
-        let (mut signs, _) = Writer::take(rest, sign);
-        for (offset, shape) in LAYOUT[start..end].iter().enumerate() {
-            let t = quant.truncation(start + offset);
-            let vertical = modes & (1 << (start + offset)) != 0;
-            let c = (start + offset) % 3;
+        write_packet(&LAYOUT[start..end], sizes, out, |offset, shape| {
+            let band = start + offset;
+            let c = band % 3;
             let range = |index: usize| index * GROUPS + shape.start..index * GROUPS + shape.end;
             let current = range(components[c]);
-            let top = &self.widths[range(above[c])];
-            for ((magnitudes, groups), before) in self.widths[current.clone()]
-                .chunks(8)
-                .zip(self.groups[current].chunks(8))
-                .zip(top.chunks(8))
-            {
-                let skip = if vertical {
-                    magnitudes
-                        .iter()
-                        .zip(before)
-                        .all(|(&m, &a)| m.max(t) == a.max(t))
-                } else {
-                    magnitudes.iter().all(|&m| m <= t)
-                };
-                sig.put(u32::from(skip), 1);
-                if skip && !vertical {
+            PacketBand {
+                t: quant.truncation(band),
+                vertical: modes & (1 << band) != 0,
+                top: &self.widths[range(above[c])],
+                widths: &self.widths[current.clone()],
+                codes: &self.groups[current],
+            }
+        })
+    }
+}
+
+struct PacketBand<'a> {
+    t: u8,
+    vertical: bool,
+    top: &'a [u8],
+    widths: &'a [u8],
+    codes: &'a [[i16; 4]],
+}
+
+fn write_packet<'a>(
+    layout: &[super::Band],
+    sizes: [usize; 3],
+    out: &mut [u8],
+    band: impl Fn(usize, &super::Band) -> PacketBand<'a>,
+) -> usize {
+    let [count, data, sign] = sizes;
+    let flags = significance_bytes(layout);
+    let header = ((data as u64) << 24) | ((count as u64) << 11) | sign as u64;
+    out[..5].copy_from_slice(&header.to_be_bytes()[3..]);
+    let (mut sig, rest) = Writer::take(&mut out[5..], flags);
+    let (mut counts, rest) = Writer::take(rest, count);
+    let (mut values, rest) = Writer::take(rest, data);
+    let (mut signs, _) = Writer::take(rest, sign);
+    for (offset, shape) in layout.iter().enumerate() {
+        let PacketBand {
+            t,
+            vertical,
+            top,
+            widths,
+            codes,
+        } = band(offset, shape);
+        for ((magnitudes, groups), before) in
+            widths.chunks(8).zip(codes.chunks(8)).zip(top.chunks(8))
+        {
+            let skip = if vertical {
+                magnitudes
+                    .iter()
+                    .zip(before)
+                    .all(|(&m, &a)| m.max(t) == a.max(t))
+            } else {
+                magnitudes.iter().all(|&m| m <= t)
+            };
+            sig.put(u32::from(skip), 1);
+            if skip && !vertical {
+                continue;
+            }
+            for ((&m, group), &a) in magnitudes.iter().zip(groups).zip(before) {
+                let n = m.saturating_sub(t);
+                if !skip {
+                    let symbol = if vertical { delta_symbol(a, m, t) } else { n };
+                    counts.put((2 << symbol) - 2, symbol + 1);
+                }
+                if n == 0 {
                     continue;
                 }
-                for ((&m, group), &a) in magnitudes.iter().zip(groups).zip(before) {
-                    let n = m.saturating_sub(t);
-                    if !skip {
-                        let symbol = if vertical { delta_symbol(a, m, t) } else { n };
-                        counts.put((2 << symbol) - 2, symbol + 1);
-                    }
-                    if n == 0 {
-                        continue;
-                    }
-                    let v = group.map(|x| quantize(u32::from(x.unsigned_abs()), m, t));
-                    for bit in (0..n).rev() {
-                        values.put(
-                            ((v[0] >> bit & 1) << 3)
-                                | ((v[1] >> bit & 1) << 2)
-                                | ((v[2] >> bit & 1) << 1)
-                                | (v[3] >> bit & 1),
-                            4,
-                        );
-                    }
-                    for (code, &value) in v.into_iter().zip(group) {
-                        if code != 0 {
-                            signs.put(u32::from(value < 0), 1);
-                        }
+                let v = group.map(|x| quantize(u32::from(x.unsigned_abs()), m, t));
+                for bit in (0..n).rev() {
+                    values.put(
+                        ((v[0] >> bit & 1) << 3)
+                            | ((v[1] >> bit & 1) << 2)
+                            | ((v[2] >> bit & 1) << 1)
+                            | (v[3] >> bit & 1),
+                        4,
+                    );
+                }
+                for (code, &value) in v.into_iter().zip(group) {
+                    if code != 0 {
+                        signs.put(u32::from(value < 0), 1);
                     }
                 }
             }
         }
-        sig.finish();
-        counts.finish();
-        values.finish();
-        signs.finish();
-        5 + flags + count + data + sign
     }
+    sig.finish();
+    counts.finish();
+    values.finish();
+    signs.finish();
+    5 + flags + count + data + sign
 }
 
 fn select_rank(mut floor: usize, fits: impl Fn(usize) -> bool) -> usize {

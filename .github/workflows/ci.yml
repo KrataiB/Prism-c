@@ -198,6 +198,9 @@ jobs:
           cargo test --locked -p prism-media --features studio --release codec::studio:: -- --color never | tee "$RUNNER_TEMP/studio.log"
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/studio.log" \
             codec::studio::tests::five_three_lifting_uses_symmetric_edges \
+            codec::studio::tests::second_vertical_level_preserves_flat_samples_and_extends_both_edges \
+            codec::studio::tests::two_vertical_levels_reconstruct_all_rows_with_reused_storage \
+            codec::studio::tests::high_422_uses_four_row_precincts_and_keeps_the_exact_budget \
             codec::studio::tests::constant_strip_has_a_fixed_main_header_and_zero_coefficients \
             codec::studio::tests::sparse_groups_cannot_reuse_magnitudes_from_an_earlier_picture \
             codec::studio::tests::centered_strip_decodes_and_never_accepts_short_entropy_data \

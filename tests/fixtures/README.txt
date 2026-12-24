@@ -63,8 +63,8 @@ to a partial row. nv12.rs checks unequal plane padding with marker 99
 and distinct chroma rows for the full-size hardware conversion.
 The independent Studio decoder check uses bars at offset seven with a
 720-column diagonal gradient and the moving detail scene at frame three.
-SVT-JPEG-XS decodes both sets for a comparison of every Y, Cb and Cr sample at
-strip heights 16, 128, 144 and 136, covering the final partial slice.
+SVT-JPEG-XS decodes both sets in Main 422.10 and High 444.12 with 4:2:2 sampling.
+The test compares every Y, Cb and Cr sample at strip heights 16, 128, 144 and 136, covering the final partial slice.
 The Rust decoder tests also use a centered constant strip and high-entropy
 planes generated from 0x10203040 with a fixed linear congruential sequence.
 The general oxideav decoder supplies the expected bytes for those planes.
@@ -152,6 +152,12 @@ buses, per-session numbering, the shared 90 kHz timeline, 48 kHz stereo
 silence, metadata, each encoded access unit and the independent FFmpeg
 decode of the remaining program and preview. It uses acknowledgements
 between pictures and cannot establish sustained frame rate.
+
+The two-level transform uses an independent four-row vector with constant
+row values 128, 130, 132 and 130. The coarse DC and vertical residual
+are 28 and 56 with four fractional bits. Fixtures also cover the literal
+High 444.12 marker, ten packets per precinct, non-flat pictures, a
+short last slice and both component widths in reused storage.
 
 The repair schedule test uses 3,704, 29,630 and 33,333 bytes, a 1,390-byte
 fragment and interleaved G8 parity. It compares all 56 authenticated

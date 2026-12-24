@@ -1,6 +1,6 @@
 use super::{
     BANDS, EOC, GROUPS, HEADER, LAYOUT, PACKETS, PRECINCT_HEADER, Quantizer, SLICE_ROWS, WIDTH,
-    WIDTHS, main_header, significance_bytes, slice_header, transform,
+    WIDTHS, high, main_header, significance_bytes, slice_header, transform,
 };
 use prism_core::Status;
 
@@ -43,6 +43,9 @@ impl Decoder {
     ) -> Result<bool, Status> {
         if !matches!(height, 16 | 128 | 136 | 144) || !(HEADER..=250_000).contains(&bytes.len()) {
             return Ok(false);
+        }
+        if bytes[16..18] == [0x4a, 0x40] && bytes.len() >= high::HEADER {
+            return self.decode_high(bytes, height, planes);
         }
         let gains = std::array::from_fn(|i| bytes[50 + i * 2]);
         if gains.iter().any(|&g| g > 6)
@@ -144,7 +147,13 @@ impl Decoder {
                 if body.first().is_some_and(|&v| v & 0x80 != 0) {
                     return Ok(false);
                 }
-                decode_packet(&mut body, &mut self.work, start, end, q, &mut prediction)?;
+                decode_packet::<false>(
+                    &mut body,
+                    &mut self.work,
+                    start..end,
+                    |b| q.truncation(b),
+                    &mut prediction,
+                )?;
             }
             if prediction.relative {
                 last = None;
@@ -161,6 +170,90 @@ impl Decoder {
                     &mut scratch,
                 );
                 pos += 2 * w;
+            }
+        }
+        if data != EOC {
+            return Err(Status::Invalid);
+        }
+        Ok(true)
+    }
+
+    fn decode_high(
+        &mut self,
+        bytes: &[u8],
+        height: u16,
+        planes: &mut [Vec<u8>; 3],
+    ) -> Result<bool, Status> {
+        let gains = std::array::from_fn(|i| bytes[50 + 2 * i]);
+        if gains.iter().any(|&g| g > 6)
+            || bytes[..high::HEADER] != high::header(height, bytes.len(), &gains)
+        {
+            return Ok(false);
+        }
+        let mut data = &bytes[high::HEADER..];
+        if data.starts_with(&[0xff, 0x15]) {
+            return Ok(false);
+        }
+        for (plane, w) in planes.iter_mut().zip(WIDTHS) {
+            plane.resize(usize::from(height) * w, 0);
+        }
+        self.previous.resize(9 * WIDTH, 0);
+        self.work.resize(8 * WIDTH, 0);
+        self.widths.resize(high::GROUPS, 0);
+        let mut scratch = [0; WIDTH];
+        for row in 0..usize::from(height) / 4 {
+            let head = row.is_multiple_of(high::SLICE_ROWS);
+            if head && take(&mut data, 6)? != slice_header(row / high::SLICE_ROWS) {
+                return Err(Status::Invalid);
+            }
+            let header = take(&mut data, high::PRECINCT_HEADER)?;
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let (q, r) = (header[3], header[4]);
+            if len >= 1 << 20 || q > 31 || usize::from(r) >= high::BANDS || header[12] & 15 != 0 {
+                return Err(Status::Invalid);
+            }
+            for b in 0..high::BANDS {
+                let mode = (header[5 + b / 4] >> (6 - 2 * (b % 4))) & 3;
+                if mode < 2 {
+                    return Ok(false);
+                }
+                if head && mode != 2 {
+                    return Err(Status::Invalid);
+                }
+            }
+            let mut body = take(&mut data, len)?;
+            self.work.fill(0);
+            let mut prediction = Prediction {
+                modes: &header[5..],
+                widths: &mut self.widths,
+                relative: false,
+            };
+            for (start, end) in high::PACKETS {
+                if body.first().is_some_and(|&v| v & 0x80 != 0) {
+                    return Ok(false);
+                }
+                decode_packet::<true>(
+                    &mut body,
+                    &mut self.work,
+                    start..end,
+                    |b| {
+                        q.saturating_sub(gains[b] + u8::from(high::PRIORITY[b] < r))
+                            .min(15)
+                    },
+                    &mut prediction,
+                )?;
+            }
+            let (mut state, mut work) = (0, 0);
+            for (component, w) in planes.iter_mut().zip(WIDTHS) {
+                transform::inverse_high(
+                    component,
+                    4 * row,
+                    &mut self.previous[state..][..9 * w / 2],
+                    &mut self.work[work..][..4 * w],
+                    &mut scratch,
+                );
+                state += 9 * w / 2;
+                work += 4 * w;
             }
         }
         if data != EOC {
@@ -200,28 +293,33 @@ pub(super) fn relative_width(above: u8, t: u8, code: u8) -> Result<u8, Status> {
     Ok(width)
 }
 
-fn decode_packet(
+fn decode_packet<const HIGH: bool>(
     data: &mut &[u8],
     work: &mut [i32],
-    start: usize,
-    end: usize,
-    q: Quantizer<'_>,
+    lines: std::ops::Range<usize>,
+    truncation: impl Fn(usize) -> u8,
     prediction: &mut Prediction<'_>,
 ) -> Result<(), Status> {
     let header = take(data, 5)?;
     let values = usize::from(u16::from_be_bytes([header[0], header[1]]));
     let lengths = usize::from(u16::from_be_bytes([header[2], header[3]]) >> 3);
     let signs = usize::from(u16::from_be_bytes([header[3], header[4]]) & 0x7ff);
-    let mut flags = Reader::new(take(data, significance_bytes(&LAYOUT[start..end]))?);
+    let layout = if HIGH { &high::LAYOUT[..] } else { &LAYOUT[..] };
+    let mut flags = Reader::new(take(data, significance_bytes(&layout[lines.clone()]))?);
     let mut counts = Reader::new(take(data, lengths)?);
     let mut coeff = Reader::new(take(data, values)?);
     let mut sign = Reader::new(take(data, signs)?);
-    for (i, b) in LAYOUT[start..end].iter().enumerate() {
-        let band = start + i;
-        let t = q.truncation(band);
-        let pos = [0, 2 * WIDTH, 3 * WIDTH][band % 3] + b.pos;
+    for line in lines {
+        let b = layout[line];
+        let band = if HIGH { high::band(line) } else { line };
+        let t = truncation(band);
+        let stride = if HIGH { 2 } else { 1 };
+        let pos = [0, 2 * WIDTH, 3 * WIDTH][band % 3] * stride + b.pos;
         let vertical = prediction.modes[band / 4] & (1 << (6 - 2 * (band % 4))) != 0;
-        let widths = &mut prediction.widths[b.start..b.end];
+        // Both fine lines update the same predictor. The second line
+        // becomes the reference for the next precinct in this slice.
+        let predictor = layout[band];
+        let widths = &mut prediction.widths[predictor.start..predictor.end];
         for (chunk, levels) in work[pos..][..b.width]
             .chunks_mut(32)
             .zip(widths.chunks_mut(8))

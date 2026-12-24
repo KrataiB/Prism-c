@@ -149,6 +149,11 @@ workloads and lists failed gates across all five runs per profile.
   quality       Eight Studio loopback pictures across both budgets. Require
                 each Y, U and V PSNR >= 40 dB and luma SSIM >= 0.98 per
                 picture. SSIM uses 8x8 blocks and population covariance.
+  high-study    Isolated High 444.12 codestreams with 4:2:2 input at
+                two vertical levels, 16-row slices and ten packets per
+                four-row precinct. Compare both budgets, three allocations
+                and luma gains against the original samples. The normal
+                Studio sender continues to use Main 422.10.
   rate-study    Isolated Studio encoder comparison. Use the same scene
                 and metric at two motion offsets and both budgets. Compare
                 wavelet gain tables with and without luma smoothing.
@@ -170,7 +175,7 @@ workloads and lists failed gates across all five runs per profile.
   hosted-codecs Independent AVC, HEVC and preview checks on virtual macOS
                 using a hash-pinned FFmpeg wheel in temporary storage.
   hosted-studio Compare all 4:2:2 samples with SVT-JPEG-XS v0.10.0 on
-                eight synthetic strips. The macOS release job in CI also
+                eight synthetic strips per profile. The macOS release job in CI also
                 requires this test. The SDK does not ship the decoder.
   hosted-fanout One publisher and four loopback viewers of the same mode.
                 Requires Studio, Live or preview.

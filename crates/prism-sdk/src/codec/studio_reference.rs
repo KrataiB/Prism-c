@@ -37,30 +37,39 @@ fn studio_decodes_with_svt() {
             .strip_view(GeometryId::EvenRowBoundaries, id)
             .unwrap();
         let mut input = JpegXsCodec::prepare(strip).unwrap();
-        let bytes = JpegXsCodec::live_strip(&mut input, target).unwrap();
-        assert_eq!(bytes.len(), target);
-        let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
-        let source = root.join(format!("strip-{case}.jxs"));
-        let dest = root.join(format!("output-{case}.yuv"));
-        fs::write(&source, &bytes).unwrap();
-        let status = Command::new(&decoder)
-            .arg("-i")
-            .arg(source)
-            .arg("-o")
-            .arg(&dest)
-            .args(["--lp", "1"])
-            .status()
+        let high = prism::codec::studio::HighEncoder::default()
+            .encode(
+                std::array::from_fn(|i| input.planes[i].data.as_slice()),
+                geom.height,
+                target,
+            )
             .unwrap();
-        assert!(status.success(), "SVT failed on strip {id} with {status}");
-        let output = fs::read(dest).unwrap();
-        let expected = [y, u, v].concat();
-        assert_eq!(output.len(), expected.len(), "strip {id}");
-        let mismatches = output.iter().zip(&expected).filter(|(a, b)| a != b).count();
-        assert_eq!(mismatches, 0, "strip {id}");
-        eprintln!(
-            "SVT decoded {target} bytes at 1920x{} with identical pixels",
-            geom.height
-        );
+        let main = JpegXsCodec::live_strip(&mut input, target).unwrap();
+        for (profile, bytes) in [("main", main), ("high", high)] {
+            assert_eq!(bytes.len(), target);
+            let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
+            let source = root.join(format!("strip-{profile}-{case}.jxs"));
+            let dest = root.join(format!("output-{profile}-{case}.yuv"));
+            fs::write(&source, &bytes).unwrap();
+            let status = Command::new(&decoder)
+                .arg("-i")
+                .arg(source)
+                .arg("-o")
+                .arg(&dest)
+                .args(["--lp", "1"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "SVT failed on strip {id} with {status}");
+            let output = fs::read(dest).unwrap();
+            let expected = [y, u, v].concat();
+            assert_eq!(output.len(), expected.len(), "strip {id}");
+            let mismatches = output.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            assert_eq!(mismatches, 0, "strip {id}");
+            eprintln!(
+                "SVT decoded {profile} {target} bytes at 1920x{} with identical pixels",
+                geom.height
+            );
+        }
     }
 }
 
@@ -135,17 +144,27 @@ fn studio_pixels_match_general_jpegxs_decode() {
     for (id, target) in [(0, 3333), (1, 29_630), (0, 48_001)] {
         let (geom, strip) = frame.strip_view(GeometryId::EvenRowBoundaries, id).unwrap();
         let mut input = JpegXsCodec::prepare(strip).unwrap();
-        let bytes = JpegXsCodec::live_strip(&mut input, target).unwrap();
-        let general =
-            oxideav_jpegxs::decode_with(&bytes, &oxideav_jpegxs::DecodeOptions::default()).unwrap();
-        let fast = decoder.decode(&bytes, geom.height).unwrap().unwrap();
-        let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
-        for ((plane, reference), sdk) in fast.iter().zip(&general.planes).zip([y, u, v]) {
-            assert!(
-                plane == &reference.data,
-                "mismatch against oxideav on strip {id}"
-            );
-            assert!(plane == &sdk);
+        let high = prism::codec::studio::HighEncoder::default()
+            .encode(
+                std::array::from_fn(|i| input.planes[i].data.as_slice()),
+                geom.height,
+                target,
+            )
+            .unwrap();
+        let main = JpegXsCodec::live_strip(&mut input, target).unwrap();
+        for bytes in [main, high] {
+            let general =
+                oxideav_jpegxs::decode_with(&bytes, &oxideav_jpegxs::DecodeOptions::default())
+                    .unwrap();
+            let fast = decoder.decode(&bytes, geom.height).unwrap().unwrap();
+            let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
+            for ((plane, reference), sdk) in fast.iter().zip(&general.planes).zip([y, u, v]) {
+                assert!(
+                    plane == &reference.data,
+                    "mismatch against oxideav on strip {id}"
+                );
+                assert!(plane == &sdk);
+            }
         }
     }
 }
@@ -320,6 +339,82 @@ fn compare_strip_rates(source: &VideoFrame, candidates: &[(&str, [u8; 8], [u8; 8
                 }
             }
             eprintln!("curve {id} {bpp} {bytes} {best:.5?} {highest_ssim:.5}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated four-row precinct quality comparison"]
+fn compare_high_gains() {
+    use crate::studio_scene::{scene, strip_metrics};
+    use prism::codec::studio::{Decoder, HighEncoder};
+    const GEOM: GeometryId = GeometryId::EvenRowBoundaries;
+    const BASE: [u8; 10] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0];
+    let candidates = [
+        ("annex", BASE),
+        ("y1", BASE.map(|v| v + 1)),
+        ("y2", BASE.map(|v| v + 2)),
+        ("diag1", [4, 3, 3, 2, 2, 2, 2, 1, 1, 1]),
+        ("diag2", [4, 3, 3, 2, 2, 2, 3, 1, 1, 1]),
+        ("diag3", [5, 4, 4, 3, 3, 3, 4, 2, 2, 2]),
+        ("edge", [4, 3, 3, 2, 2, 2, 2, 2, 1, 1]),
+        ("low", [5, 3, 3, 2, 2, 2, 2, 1, 1, 0]),
+        ("detail", [5, 4, 3, 2, 3, 2, 3, 2, 2, 1]),
+        ("mid", [4, 3, 3, 2, 3, 2, 3, 1, 1, 1]),
+    ];
+    let mut encoder = HighEncoder::default();
+    let mut decoder = Decoder::default();
+    let mut output = VideoFrame::blank(1920, 1080, 0).unwrap();
+    for source in [scene(0), scene(3)] {
+        for size in [225_000, 250_000] {
+            let weighted = crate::sender::studio_allocation(&source, size).unwrap();
+            let uniform = std::array::from_fn(|id| {
+                let (g, _) = source.strip_view(GEOM, id as u8).unwrap();
+                size * usize::from(g.row_end) / 1080 - size * usize::from(g.row_start) / 1080
+            });
+            let mut carry = 0;
+            let mixed = std::array::from_fn(|i| {
+                let sum = weighted[i] + uniform[i] + carry;
+                carry = sum % 2;
+                sum / 2
+            });
+            for (kind, allocation) in [
+                ("weighted", weighted),
+                ("mixed", mixed),
+                ("uniform", uniform),
+            ] {
+                assert_eq!(allocation.iter().sum::<usize>(), size);
+                for (name, luma) in candidates {
+                    let gains =
+                        std::array::from_fn(|i| if i % 3 == 0 { luma[i / 3] } else { BASE[i / 3] });
+                    let mut scores = [0.0; 9];
+                    let mut score = 0.0;
+                    for (i, &bytes) in allocation.iter().enumerate() {
+                        let (geom, strip) = source.strip_view(GEOM, i as u8).unwrap();
+                        let mut image = JpegXsCodec::prepare(strip).unwrap();
+                        for plane in &mut image.planes[1..] {
+                            super::studio_filter(&mut plane.data, plane.stride);
+                        }
+                        let planes = std::array::from_fn(|i| image.planes[i].data.as_slice());
+                        let coded = encoder
+                            .encode_with_gains(planes, geom.height, bytes, &gains)
+                            .unwrap();
+                        assert_eq!(coded.len(), bytes);
+                        let [y, u, v] = decoder.decode(&coded, geom.height).unwrap().unwrap();
+                        scores[i] = strip_metrics(strip.y, &y).0;
+                        score += scores[i] * f64::from(geom.height) / 1080.0;
+                        let (_, dst) = output.strip_view_mut(GEOM, i as u8).unwrap();
+                        dst.y.copy_from_slice(&y);
+                        dst.u.copy_from_slice(&u);
+                        dst.v.copy_from_slice(&v);
+                    }
+                    let (y, u, v, _) = output.quality_against(&source);
+                    eprintln!(
+                        "high {} {size} {kind} {name} {y:.5} {u:.5} {v:.5} {score:.7} {scores:.5?}",
+                        source.pts_90khz
+                    );
+                }
+            }
         }
     }
 }

@@ -1,18 +1,20 @@
-//! JPEG XS Main 422.10 for the fixed geometry of Prism Studio.
+//! Fixed-budget JPEG XS for the 4:2:2 geometry of Prism Studio.
 //!
-//! Each strip is a complete codestream. One precinct spans two rows and
+//! Each strip is a complete codestream. In Main 422.10 one precinct spans two rows and
 //! contains four packets. The first carries the low vertical frequencies
 //! through horizontal level two. Each remaining band has its own packet
-//! with all three components in Y, Cb, Cr order.
+//! with all three components in Y, Cb, Cr order. High 444.12 with 4:2:2
+//! samples uses four rows per precinct and ten packets.
 
 mod decode;
 mod encode;
+mod high;
 #[cfg(test)]
 mod tests;
 mod transform;
 
 pub use decode::Decoder;
-pub use encode::Encoder;
+pub use encode::{Encoder, HighEncoder};
 
 const WIDTH: usize = 1920;
 const WIDTHS: [usize; 3] = [WIDTH, WIDTH / 2, WIDTH / 2];
