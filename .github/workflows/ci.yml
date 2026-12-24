@@ -204,8 +204,8 @@ jobs:
           cargo build --locked --release -p prism-sdk --example qualify
           python3 -I tools/qualify.py target/release/examples/qualify i422 --frames 30
 
-      - name: Repeat the default-budget loopback on Ubuntu debug
-        if: runner.os == 'Linux' && matrix.profile == 'debug'
+      - name: Repeat the default-budget loopback on Unix debug builds
+        if: runner.os != 'Windows' && matrix.profile == 'debug'
         shell: bash
         run: |
           case_name=software_codec_delivers_every_frame_with_the_default_budget

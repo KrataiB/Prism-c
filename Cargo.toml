@@ -36,6 +36,23 @@ oxideav-jpegxs = { version = "0.0.10", default-features = false }
 [profile.test.package.prism-media]
 opt-level = 1
 
+# The same timing tests protect every datagram with the default AES-GCM
+# suite. Keep debug checks enabled throughout the packet path.
+[profile.test.package.prism-crypto]
+opt-level = 1
+
+[profile.test.package.aes]
+opt-level = 1
+
+[profile.test.package.aes-gcm]
+opt-level = 1
+
+[profile.test.package.ghash]
+opt-level = 1
+
+[profile.test.package.polyval]
+opt-level = 1
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
