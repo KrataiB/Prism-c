@@ -138,6 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         start_cpu = cpu_time_us();
         let coarse = env::var_os("PRISM_COARSE_TIMING").is_some();
+        let spin = env::var_os("PRISM_SPIN_TIMING").is_some();
         let start = Instant::now();
         for id in 0..count {
             if id == 120 {
@@ -145,7 +146,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 warm_cpu = cpu_time_us();
             }
             let due = start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / 60);
-            if coarse {
+            let busy = due.elapsed().as_nanos();
+            if spin {
+                // Diagnostic upper bound on timer accuracy. Charge all CPU time.
+                while Instant::now() < due {
+                    std::hint::spin_loop();
+                }
+            } else if coarse {
                 thread::sleep(due.saturating_duration_since(Instant::now()));
             } else {
                 prism_platform::clock::wait_until(due);
@@ -161,7 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(report.frame_id, id);
             writeln!(
                 trace,
-                "T {id} {at} {late} {bytes} {} {} {}",
+                "T {id} {at} {late} {bytes} {} {} {} {busy}",
                 report.encode_ns,
                 report.packets_dropped,
                 sender.stats().last_jitter_us

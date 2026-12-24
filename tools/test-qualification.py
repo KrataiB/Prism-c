@@ -26,7 +26,7 @@ class Measurements(unittest.TestCase):
         with (self.root / "tx.trace").open("w") as output:
             for index in range(123):
                 at = index * 1_000_000_000 // 60
-                print("T", index, at, 0, 300000, 500000, 0, 20, file=output)
+                print("T", index, at, 0, 300000, 500000, 0, 20, 0, file=output)
             print("S 20000 20000000 20000000", file=output)
 
     def measure(self, records):
@@ -65,16 +65,34 @@ class Measurements(unittest.TestCase):
 
     def test_late_start_is_separate_from_sdk_latency(self):
         path = self.root / "tx.trace"
-        path.write_text(path.read_text().replace("T 120 2000000000 0 ", "T 120 2000000000 16000000 "))
+        path.write_text(path.read_text().replace(
+            "T 121 2016666666 0 300000 500000 0 20 0",
+            "T 121 2032666666 16000000 300000 500000 0 20 4000000"))
         self.args.gate = False
         result, failures = self.measure(
-            "R 120 2002000000 500000 0\nR 121 2020666666 500000 1\nR 122 2039333333 500000 0\n"
+            "R 120 2002000000 500000 0\nR 121 2036666666 500000 1\nR 122 2039333333 500000 0\n"
         )
         self.assertEqual(result["start_lag_us"], [0, 16000, 16000])
+        self.assertEqual(result["busy_lag_us"], [0, 4000, 4000])
+        self.assertEqual(result["wake_lag_us"], [0, 12000, 12000])
         self.assertEqual(result["sdk_us"], [4100, 6100, 6100])
-        self.assertEqual(result["scheduled_p99_us"], 18100)
+        self.assertEqual(result["scheduled_p99_us"], 20100)
         self.assertEqual(result["failed_gates"], ["deadlines"])
         self.assertEqual(failures, [])
+
+    def test_delivery_duration_includes_slow_receiver_and_backlog(self):
+        result, failures = self.measure(
+            "R 120 2002000000 1 0\nR 121 2020666666 1 0\nR 122 2099900000 1 0\n"
+        )
+        self.assertAlmostEqual(result["delivered_fps"], 30)
+        self.assertIn("throughput", failures)
+        path = self.root / "tx.trace"
+        path.write_text(path.read_text().replace("T 120 2000000000 0 ", "T 120 2000000000 50000000 "))
+        result, failures = self.measure(
+            "R 120 2002000000 1 0\nR 121 2020666666 1 0\nR 122 2099900000 1 0\n"
+        )
+        self.assertAlmostEqual(result["delivered_fps"], 20)
+        self.assertIn("throughput", failures)
 
     def test_external_transport_excludes_codec_intervals(self):
         self.args.mode = "avc"

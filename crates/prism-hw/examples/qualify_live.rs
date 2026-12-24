@@ -140,13 +140,20 @@ impl Trial {
         let mut cpu = 0;
         let mut rss = 0;
         let coarse = env::var_os("PRISM_COARSE_TIMING").is_some();
+        let spin = env::var_os("PRISM_SPIN_TIMING").is_some();
         let start = Instant::now();
         let mut last_bytes = 0;
         let mut last_drops = 0;
         for id in 0..self.count {
             let due =
                 start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / u64::from(self.fps));
-            if coarse {
+            let busy = due.elapsed().as_nanos();
+            if spin {
+                // Diagnostic upper bound on timer accuracy. Charge all CPU time.
+                while Instant::now() < due {
+                    std::hint::spin_loop();
+                }
+            } else if coarse {
                 thread::sleep(due.saturating_duration_since(Instant::now()));
             } else {
                 prism_platform::clock::wait_until(due);
@@ -206,7 +213,7 @@ impl Trial {
                 .unwrap();
             writeln!(
                 trace,
-                "T {id} {at} {late} {} {encode} {} {jitter}",
+                "T {id} {at} {late} {} {encode} {} {jitter} {busy}",
                 bytes - last_bytes,
                 stats.packets_dropped - last_drops
             )?;

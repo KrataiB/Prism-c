@@ -90,9 +90,10 @@ A missing job or failed gate leaves the affected capability unqualified.
   quality       Eight Studio loopback pictures across both budgets. Require
                 each Y, U and V PSNR >= 40 dB and luma SSIM >= 0.98 per
                 picture. SSIM uses 8x8 blocks and population covariance.
-  timing        Same performance build with standard sleeps, two absolute
-                frame timer trials, then standard sleeps. The absolute
-                trials request user-initiated scheduling on macOS.
+  timing        Standard sleep, absolute deadline and busy wait, then the
+                same three in reverse order. Absolute and busy waits request
+                user-initiated scheduling on macOS. Busy waiting is a
+                diagnostic option and its CPU time counts in the result.
   sample        One performance trial reporting all failed gates.
   gate          Like sample, with a nonzero exit on any failed clean gate.
   hosted-codecs Independent AVC, HEVC and preview checks on virtual macOS
@@ -148,6 +149,12 @@ for the display deadline. Include absent pictures as misses. Percentiles
 use nearest ranks of delivered pictures in microseconds rounded up and
 saturate at one second. Parallel decode time sums individual strip times.
 start_lag_us measures time from scheduled capture to the actual start.
+busy_lag_us measures how late the source was before waiting for capture.
+wake_lag_us measures the rest, including scheduling and capture setup.
+Each percentile is calculated separately. Delivery fps counts received
+pictures over the longest of the nominal interval, the actual sender
+interval and the time from first scheduled capture to last decoded output
+including clock uncertainty.
 between_codecs_us subtracts encode and decode from elapsed SDK time for
 serial whole-picture codecs. This includes queues, packetization, transit
 and feedback. Strip codecs have overlapping stages and omit this metric.

@@ -109,9 +109,10 @@ jobs:
               --frames "$FRAMES" --loss "$2" | tee -a "$results"
           }
           if [[ "$EXPERIMENT" == timing ]]; then
-            for timer in coarse absolute absolute coarse; do
-              unset PRISM_COARSE_TIMING
+            for timer in coarse absolute spin spin absolute coarse; do
+              unset PRISM_COARSE_TIMING PRISM_SPIN_TIMING
               if [[ "$timer" == coarse ]]; then export PRISM_COARSE_TIMING=1; fi
+              if [[ "$timer" == spin ]]; then export PRISM_SPIN_TIMING=1; fi
               trial performance 0
             done
             cat "$results" >> "$GITHUB_STEP_SUMMARY"
@@ -139,7 +140,7 @@ jobs:
               *) exit 2 ;;
             esac
             python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
-              --frames "$FRAMES" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+              --frames "$FRAMES" ${args[@]+"${args[@]}"} | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
   hardware:

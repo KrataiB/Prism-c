@@ -59,9 +59,10 @@ def summarize(folder, options):
     current = next(received, None)
     sent = matched = late = repaired = total = dropped = jitter = 0
     sdk, scheduled, enc, dec, start_lag, between = (Counter() for _ in range(6))
-    first = last = None
+    busy_lag, wake_lag = Counter(), Counter()
+    first = last = schedule_start = last_output = None
     max_bucket = 1_000_000  # Saturate at one second to bound histogram memory.
-    for index, at, lag, size, encode, drops, delay in rows(folder / "tx.trace", "T", summary):
+    for index, at, lag, size, encode, drops, delay, busy in rows(folder / "tx.trace", "T", summary):
         require(index == sent, "incomplete send trace")
         sent += 1
         result = None
@@ -72,6 +73,7 @@ def summarize(folder, options):
             continue
         if first is None:
             first = at
+            schedule_start = at - lag
         require(last is None or at >= last, "sender clock moved backwards")
         last = at
         total += size
@@ -79,8 +81,13 @@ def summarize(folder, options):
         jitter = max(jitter, delay)
         enc[min(max_bucket, (encode + 999) // 1000)] += 1
         start_lag[min(max_bucket, (lag + 999) // 1000)] += 1
+        require(0 <= busy <= lag, "inconsistent capture timing")
+        busy_lag[min(max_bucket, (busy + 999) // 1000)] += 1
+        wake_lag[min(max_bucket, (lag - busy + 999) // 1000)] += 1
         if result is not None:
             _, end, decode, repairs, *timing = result
+            require(last_output is None or end >= last_output, "receiver clock moved backwards")
+            last_output = end
             if live:
                 require(len(timing) == 1, "missing audio trace")
                 if timing[0] < 0:
@@ -116,6 +123,10 @@ def summarize(folder, options):
     cpu, initial, peak = [sum(v) for v in zip(summary["T"], summary["R"], strict=True)]
     expired, evicted, hits, rekeys = summary["L"]
     duration = (last - first) / 1e9 + 1/fps
+    # A burst catching up after warmup cannot deliver faster than capture.
+    # Include backlog that remains at the last decoded frame in throughput.
+    delivery = max(options.frames / fps, duration,
+                   (last_output + options.skew_us * 1000 - schedule_start) / 1e9)
     missed = late + options.frames - matched
     metrics = dict(revision=os.environ["GITHUB_SHA"], mode=options.mode,
                    profile=options.profile, streams=options.streams, viewers=options.viewers, loss=options.loss,
@@ -125,7 +136,7 @@ def summarize(folder, options):
                    path="loopback" if options.role == "both" else "lan",
                    clock_error_us=options.skew_us, stream=folder.name,
                    frames=options.frames, received=matched, missed=missed,
-                   delivered_fps=matched/duration, expired=expired, evicted=evicted,
+                   delivered_fps=matched/delivery, expired=expired, evicted=evicted,
                    repaired_strips=repaired, recycled=hits, rekeys=rekeys,
                    injected_drops=dropped, max_jitter_us=jitter,
                    media_mbps=total * 8 * fps / options.frames / 1e6,
@@ -139,12 +150,15 @@ def summarize(folder, options):
                    sdk_us=[percentile(sdk, p) for p in (50, 95, 99)],
                    scheduled_p99_us=percentile(scheduled, 99),
                    start_lag_us=[percentile(start_lag, p) for p in (50, 95, 99)],
+                   busy_lag_us=[percentile(busy_lag, p) for p in (50, 95, 99)],
+                   wake_lag_us=[percentile(wake_lag, p) for p in (50, 95, 99)],
                    between_codecs_us=[percentile(between, p) for p in (50, 95, 99)] if between else None,
-                   timer="coarse" if "PRISM_COARSE_TIMING" in os.environ else "absolute",
+                   timer="spin" if "PRISM_SPIN_TIMING" in os.environ else
+                         "coarse" if "PRISM_COARSE_TIMING" in os.environ else "absolute",
                    encode_p50_us=percentile(enc, 50), decode_p50_us=percentile(dec, 50),
                    encode_p95_us=percentile(enc, 95), decode_p95_us=percentile(dec, 95))
     checks = {
-        "throughput": matched == options.frames and matched/duration >= fps*0.999,
+        "throughput": matched == options.frames and matched/delivery >= fps*0.999,
         "deadlines": missed * 1000 < options.frames,
         "sdk_latency": all(x <= y for x, y in zip(metrics["sdk_us"], (8000,12000,16667))),
         "bandwidth": not live or 0 < metrics["media_mbps"] <= WIRE_LIMIT[options.mode],

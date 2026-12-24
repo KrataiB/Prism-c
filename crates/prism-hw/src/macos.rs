@@ -17,7 +17,7 @@ use prism_sdk::{
 use videotoolbox::compression::{
     CompressionSession, FrameProperties, HardwareAcceleration, ProfileLevel,
 };
-use videotoolbox::decompression::DecompressionSession;
+use videotoolbox::decompression::{DecodedFrame, DecompressionSession};
 use videotoolbox::session::Codec;
 
 use crate::annexb::{annexb_to_length_prefixed, try_to_annexb};
@@ -794,6 +794,26 @@ impl VtEncoder {
     }
 }
 
+fn finish_decode(frame: DecodedFrame, pts: u32) -> Result<Option<CVPixelBuffer>, VtError> {
+    if frame.status != 0 {
+        return Err(VtError::Codec(format!(
+            "decoder callback failed: {}",
+            frame.status
+        )));
+    }
+    let time = frame.presentation_time;
+    if !time.is_numeric()
+        || time.epoch != 0
+        || time.timescale <= 0
+        || i128::from(time.value) * 90_000 != i128::from(pts) * i128::from(time.timescale)
+    {
+        return Err(VtError::Codec(
+            "decoder returned an unexpected PTS".to_owned(),
+        ));
+    }
+    Ok(frame.image_buffer)
+}
+
 /// Hardware `VideoToolbox` decoder converting Annex B H.264/HEVC access units back
 /// into 8-bit planar YCbCr 4:2:2 [`VideoFrame`]s.
 pub struct VtDecoder {
@@ -802,7 +822,7 @@ pub struct VtDecoder {
     session: Option<DecompressionSession>,
     format_desc: Option<CMFormatDescription>,
     last_param_sets: Vec<Vec<u8>>,
-    output_slot: Arc<Mutex<Option<CVPixelBuffer>>>,
+    output_slot: Arc<Mutex<Option<DecodedFrame>>>,
 }
 
 impl VtDecoder {
@@ -874,17 +894,14 @@ impl VtDecoder {
                 &fmt,
                 Some(&dest_attrs),
                 move |decoded| {
-                    if decoded.status != 0 {
-                        return;
-                    }
-                    if let Some(pb) = decoded.image_buffer
-                        && let Ok(mut slot) = out_slot.lock()
-                    {
-                        *slot = Some(pb);
-                    }
+                    *out_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decoded);
                 },
             )
             .map_err(|e| VtError::Codec(e.to_string()))?;
+            // Older decoders may reject the optional scheduling hint.
+            let _ = session.set_real_time(true);
             self.session = Some(session);
             self.format_desc = Some(fmt);
             self.last_param_sets = param_sets;
@@ -937,12 +954,20 @@ impl VtDecoder {
         // ownership of a +1 retained `CMSampleBufferRef`.
         let sb = unsafe { CMSampleBuffer::from_raw(sb_ptr.cast()) }
             .ok_or_else(|| VtError::Codec("null CMSampleBuffer".to_owned()))?;
-        session
-            .decode(&sb)
-            .map_err(|e| VtError::Codec(e.to_string()))?;
-        let _ = session.wait_for_async_frames();
-        let frame = self.output_slot.lock().ok().and_then(|mut g| g.take());
-        Ok(frame)
+        // decode() passes zero flags. With neither asynchronous nor temporal
+        // processing enabled, VideoToolbox finishes the callback before it
+        // returns. Always consume the slot, including a failed submission.
+        let submitted = session.decode(&sb);
+        let frame = self
+            .output_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        submitted.map_err(|e| VtError::Codec(e.to_string()))?;
+        match frame {
+            Some(frame) => finish_decode(frame, pts_90khz),
+            None => Ok(None),
+        }
     }
 }
 
@@ -991,6 +1016,25 @@ fn build_format_description(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_completion_checks_driver_status_and_the_original_time() {
+        let callback = |status, presentation_time| DecodedFrame {
+            status,
+            presentation_time,
+            image_buffer: None,
+            duration: CMTime::INVALID,
+            info_flags: 0,
+        };
+        let same = CMTime::new(1, 60);
+        assert!(finish_decode(callback(0, same), 1500).unwrap().is_none());
+        assert!(finish_decode(callback(-1, same), 1500).is_err());
+        assert!(finish_decode(callback(0, same), 3000).is_err());
+        assert!(finish_decode(callback(0, CMTime::INVALID), 0).is_err());
+        let wrapped = CMTime::new(i64::from(u32::MAX), 90_000);
+        assert!(finish_decode(callback(0, wrapped), 0).is_err());
+        assert!(finish_decode(callback(0, wrapped), u32::MAX).is_ok());
+    }
 
     #[test]
     fn hevc_422_10bit_hardware_round_trip_and_force_keyframe() {
