@@ -399,6 +399,71 @@ fn external_access_unit_round_trip_after_receiver_pauses() {
 }
 
 #[test]
+fn restart_ignores_old_control_and_delivers_media_that_confirms_the_handshake() {
+    use prism::protocol::{MsgType, P2_HEADER_SIZE};
+    use prism_sdk::{CodecProfile, GeometryId, PixelFormat};
+    let (tx, tx_pub, rx, rx_pub) = identities();
+    let kind = CodecKind::External {
+        profile: CodecProfile::Avc422,
+        geometry_id: GeometryId::EvenRowBoundaries,
+        pixel_format: PixelFormat::Nv12,
+        max_unit_bytes: 16_384,
+    };
+    let bound =
+        Receiver::bind(StreamConfig::default_1080p60(loopback(0), rx, tx_pub, kind)).unwrap();
+    let addr = loopback(bound.local_port().unwrap());
+    let relay = std::net::UdpSocket::bind(loopback(0)).unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut cfg = StreamConfig::default_1080p60(loopback(0), tx, rx_pub, kind);
+    cfg.peer_addr = Some(relay.local_addr().unwrap());
+    cfg.handshake_timeout_ms = 3000;
+    // A late control can reach a newly rebound port, before any HELLO.
+    let mut old = [0; P2_HEADER_SIZE + 16];
+    old[..3].copy_from_slice(b"P2\x66");
+    relay.send_to(&old, addr).unwrap();
+    let receiver = thread::spawn(move || {
+        let mut rx = bound.accept().unwrap();
+        rx.recv_access_unit(1500)
+            .unwrap()
+            .expect("lost first picture")
+    });
+    let forward = thread::spawn(move || {
+        let mut packet = [0; 2048];
+        let mut source = None;
+        let mut dropped = 0;
+        for _ in 0..32 {
+            let (n, from) = relay.recv_from(&mut packet).unwrap();
+            if from == addr {
+                relay.send_to(&packet[..n], source.unwrap()).unwrap();
+                continue;
+            }
+            source = Some(from);
+            match MsgType(packet[2] >> 4) {
+                MsgType::CONTROL => dropped += 1,
+                MsgType::DATA => {
+                    // Forward only the data packet. A repair must not mask loss.
+                    relay.send_to(&packet[..n], addr).unwrap();
+                    return dropped;
+                }
+                _ => {
+                    relay.send_to(&packet[..n], addr).unwrap();
+                }
+            }
+        }
+        panic!("no picture");
+    });
+    let mut sender = Sender::connect(cfg).unwrap();
+    sender.send_access_unit(b"picture", 2345, true).unwrap();
+    assert!(forward.join().unwrap() > 0);
+    let au = receiver.join().unwrap();
+    assert_eq!((au.frame_id, au.pts_90khz, au.is_idr), (0, 2345, true));
+    assert_eq!(au.payload, b"picture");
+    assert!(!au.repaired);
+}
+
+#[test]
 fn external_session_survives_idle_then_times_out_and_can_reconnect() {
     use prism_sdk::{CodecProfile, FecMode, GeometryId, PixelFormat, SdkError};
     use std::time::Instant;

@@ -28,6 +28,10 @@ The workflow at ../../.github/workflows/ci.yml runs the workspace tests and
 the independent verifier. Change expected bytes only for a deliberate format
 change or an update to the independent reference.
 
+The SDK restart test queues a synthetic P2 control header on a fresh port.
+Its loopback relay discards the confirmation and forwards only the first
+data packet. The receiver must deliver the original picture without repair.
+
 Studio uses deterministic moving 1080p bars with diagonal luma detail,
 seeded low-amplitude noise and a high-contrast grid in
 ../../crates/prism-sdk/tests/studio_quality.rs. Constant black and white

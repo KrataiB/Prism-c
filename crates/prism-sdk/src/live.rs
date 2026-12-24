@@ -22,6 +22,8 @@ pub(crate) struct Connection {
     pub sock: udp::Socket,
     pub peer_addr: udp::Address,
     pub session: prism::session::Session,
+    pub first_media_len: Option<usize>,
+    pub live_control: Control,
     pub admission: Option<Admission>,
     pub audio: bool,
     pub handshake_duration: Duration,

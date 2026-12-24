@@ -129,6 +129,7 @@ jobs:
             tests::efficient_limits_bitrate_and_requires_hardware \
             live_receiver_reuses_i422_storage_across_rekey \
             negotiated_audio_follows_video_timestamp_wrap \
+            restart_ignores_old_control_and_delivers_media_that_confirms_the_handshake \
             cancelled_handshakes_release_the_bound_port \
             key_identity_save_load_and_debug_redacts_secrets \
             codec::lossless::tests::native_codec_fixture_streams_match_literal_bytes \

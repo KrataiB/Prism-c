@@ -180,6 +180,7 @@ pub struct Receiver {
     format: VideoFormat,
     mtu_width: u16,
     rx_batch: udp::ReceiveBatch,
+    first_media: Option<Vec<u8>>,
     reply_buf: Vec<u8>,
     next_control_tick: Instant,
     fb_seq: u32,
@@ -282,9 +283,11 @@ impl BoundReceiver {
         let deadline = hs_t0 + Duration::from_millis(u64::from(cfg.handshake_timeout_ms));
         let mut buf = vec![0u8; protocol::P2_MAX_PACKET];
         let mut reply = vec![0u8; protocol::P2_MAX_PACKET];
-        let peer_addr: Option<udp::Address>;
+        let mut confirming = None;
+        let mut live_control = crate::live::Control::default();
+        let mut first_media_len = None;
 
-        loop {
+        let peer_addr = loop {
             crate::error::check_handshake_cancelled(cancelled)?;
             let rem = deadline
                 .checked_duration_since(Instant::now())
@@ -313,47 +316,58 @@ impl BoundReceiver {
                 }
             };
             let now_ns = clock::monotonic_ns();
-            if resp_s.state() != session::State::Established {
-                if mlen >= 5 && &buf[..2] == b"P2" && (buf[2] >> 4) == MsgType::HELLO.0 {
-                    match resp_s.on_hello_init(
-                        &mut rng,
-                        &buf[..mlen],
-                        &from.peer(),
-                        &adm,
-                        now_ns,
-                        &mut reply,
-                    )? {
-                        session::HelloInitOutcome::Retry(n)
-                        | session::HelloInitOutcome::Resp(n) => {
-                            sock.send(from, &reply[..n])?;
-                        }
-                    }
-                } else if mlen >= media_wire::HEADER_SIZE
-                    && &buf[..2] == b"P2"
-                    && (buf[2] >> 4) == MsgType::CONTROL.0
-                {
-                    let n =
-                        control::on_control(&mut resp_s, &buf[..mlen], now_ns, Some(&mut reply))?;
-                    if n > 0 {
-                        sock.send(from, &reply[..n])?;
-                    }
-                    if resp_s.state() == session::State::Established {
-                        peer_addr = Some(from);
-                        break;
-                    }
-                } else if resp_s.state() == session::State::Confirming
-                    && mlen >= media_wire::HEADER_SIZE
-                    && &buf[..2] == b"P2"
-                    && control::on_media(&mut resp_s, &buf[..mlen], now_ns).is_ok()
-                    && resp_s.state() == session::State::Established
-                {
-                    peer_addr = Some(from);
-                    break;
-                }
+            if mlen < 5 || &buf[..2] != b"P2" || confirming.is_some_and(|addr| addr != from) {
+                continue;
             }
-        }
+            let kind = MsgType(buf[2] >> 4);
+            if kind == MsgType::HELLO && buf[4] == protocol::HsType::HelloInit as u8 {
+                let len = match resp_s.on_hello_init(
+                    &mut rng,
+                    &buf[..mlen],
+                    &from.peer(),
+                    &adm,
+                    now_ns,
+                    &mut reply,
+                )? {
+                    session::HelloInitOutcome::Retry(n) => n,
+                    session::HelloInitOutcome::Resp(n) => {
+                        confirming = Some(from);
+                        n
+                    }
+                };
+                sock.send(from, &reply[..len])?;
+                continue;
+            }
+            // A reused port can still receive a CLOSE from the old session.
+            // Only the authenticated HELLO peer can confirm the new one.
+            if resp_s.state() != session::State::Confirming || mlen < media_wire::HEADER_SIZE {
+                continue;
+            }
+            if kind == MsgType::CONTROL {
+                let len = match control::on_control_event(
+                    &mut resp_s,
+                    &buf[..mlen],
+                    now_ns,
+                    Some(&mut reply),
+                    |kind, seq, body| live_control.accept(kind, seq, body),
+                ) {
+                    Ok(len) => len,
+                    Err(_) if resp_s.state() == session::State::Confirming => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if len > 0 {
+                    sock.send(from, &reply[..len])?;
+                }
+            } else if control::on_media(&mut resp_s, &buf[..mlen], now_ns).is_ok() {
+                // Authentication can confirm a lost HELLO_CONFIRM. Keep that
+                // datagram for the normal audio/video depacketizer.
+                first_media_len = Some(mlen);
+            }
+            if resp_s.state() == session::State::Established {
+                break from;
+            }
+        };
 
-        let peer_addr = peer_addr.ok_or(SdkError::Handshake("missing peer address"))?;
         let handshake_duration = hs_t0.elapsed();
 
         Ok(crate::live::Connection {
@@ -362,6 +376,8 @@ impl BoundReceiver {
             sock,
             peer_addr,
             session: resp_s,
+            first_media_len,
+            live_control,
             admission: Some(adm),
             audio,
             handshake_duration,
@@ -379,10 +395,12 @@ impl Receiver {
             sock,
             peer_addr,
             session: mut resp_s,
+            first_media_len,
+            live_control,
             admission: adm,
             audio,
             handshake_duration,
-            buf,
+            mut buf,
             reply,
         } = connection;
         let sid = resp_s.media()?.session_id();
@@ -429,7 +447,7 @@ impl Receiver {
             negotiated,
             session: resp_s,
             admission: adm,
-            live_control: crate::live::Control::default(),
+            live_control,
             media_rx: p2rx,
             audio_rx: if audio && agreed_caps & protocol::capability::AUDIO != 0 && agreed_audio {
                 Some(audio::AudioReceiver::new(sid, true, 65_536)?)
@@ -443,6 +461,10 @@ impl Receiver {
             format,
             mtu_width: agreed_mtu,
             rx_batch: udp::ReceiveBatch::new(buf.len())?,
+            first_media: first_media_len.map(|len| {
+                buf.truncate(len);
+                buf
+            }),
             reply_buf: reply,
             next_control_tick: Instant::now() + CONTROL_TICK_INTERVAL,
             fb_seq: 0,
@@ -770,7 +792,7 @@ impl Receiver {
                 }
             };
             polled = true;
-            if self.rx_batch.peek().is_none() {
+            if self.first_media.is_none() && self.rx_batch.peek().is_none() {
                 self.sock.fill_batch(&mut self.rx_batch, wait_ms)?;
             }
             if matches!(
@@ -780,24 +802,32 @@ impl Receiver {
             {
                 return Ok(None);
             }
-            let packet = match self.rx_batch.pop() {
-                Some((udp::RecvOutcome::Datagram { from, .. }, packet))
-                    if from == self.peer_addr =>
-                {
-                    packet
-                }
-                Some((udp::RecvOutcome::Datagram { .. } | udp::RecvOutcome::Empty { .. }, _)) => {
-                    continue;
-                }
-                Some((udp::RecvOutcome::Truncated { full_len, .. }, _)) => {
-                    return Err(SdkError::TruncatedDatagram { full_len });
-                }
-                None | Some((udp::RecvOutcome::Timeout, _)) => {
-                    self.tick_session(Instant::now())?;
-                    if timeout_ms == 0 {
-                        return Ok(None);
+            let first = self.first_media.take();
+            let packet = if let Some(packet) = first.as_deref() {
+                packet
+            } else {
+                match self.rx_batch.pop() {
+                    Some((udp::RecvOutcome::Datagram { from, .. }, packet))
+                        if from == self.peer_addr =>
+                    {
+                        packet
                     }
-                    continue;
+                    Some((
+                        udp::RecvOutcome::Datagram { .. } | udp::RecvOutcome::Empty { .. },
+                        _,
+                    )) => {
+                        continue;
+                    }
+                    Some((udp::RecvOutcome::Truncated { full_len, .. }, _)) => {
+                        return Err(SdkError::TruncatedDatagram { full_len });
+                    }
+                    None | Some((udp::RecvOutcome::Timeout, _)) => {
+                        self.tick_session(Instant::now())?;
+                        if timeout_ms == 0 {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
                 }
             };
             self.stats.datagrams_received += 1;
