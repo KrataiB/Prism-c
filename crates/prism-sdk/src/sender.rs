@@ -143,6 +143,35 @@ fn studio_bytes(total: usize, id: u8) -> Result<usize> {
     Ok(total * usize::from(g.row_end) / height - total * usize::from(g.row_start) / height)
 }
 
+// Estimate horizontal detail on sampled rows. Bound the weight of
+// isolated edges and reserve a base allocation for every row, including
+// flat luma with complex chroma. Round cumulative totals exactly once.
+#[cfg(feature = "jpegxs")]
+fn studio_allocation(frame: &VideoFrame, size: usize) -> Result<[usize; 9]> {
+    let mut weights = [0u64; 9];
+    for id in 0..STRIPS {
+        let (_, strip) = frame.strip_view(GeometryId::EvenRowBoundaries, id)?;
+        let mut weight = u64::from(strip.height) * 1920;
+        for (plane, width) in [(strip.y, 1920), (strip.u, 960), (strip.v, 960)] {
+            for row in plane.chunks_exact(width).step_by(8) {
+                for samples in row.as_chunks::<4>().0 {
+                    weight += u64::from(samples[0].abs_diff(samples[1]).min(32)) * 8;
+                }
+            }
+        }
+        weights[usize::from(id)] = weight;
+    }
+    let total = weights.iter().sum::<u64>();
+    let (mut allocated, mut cumulative) = (0, 0);
+    Ok(weights.map(|weight| {
+        cumulative += weight;
+        let next = (cumulative * size as u64 / total) as usize;
+        let bytes = next - allocated;
+        allocated = next;
+        bytes
+    }))
+}
+
 #[cfg(feature = "jpegxs")]
 pub(crate) fn shared_studio(
     pool: &crate::workers::Workers,
@@ -155,6 +184,7 @@ pub(crate) fn shared_studio(
         return Err(SdkError::InvalidConfig("invalid Studio budget"));
     }
     let codec = crate::JpegXsCodec::new(crate::JpegXsConfig::default())?;
+    let allocation = studio_allocation(frame, size)?;
     let mut strips = Vec::with_capacity(9);
     send_ready_strips(
         pool,
@@ -163,7 +193,7 @@ pub(crate) fn shared_studio(
             let image = crate::JpegXsCodec::prepare(
                 frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1,
             )?;
-            let budget = studio_bytes(size, id)?;
+            let budget = allocation[usize::from(id)];
             let hints = Arc::clone(hints);
             Ok(move || codec.live_strip(&image, budget, &hints[usize::from(id)]))
         },
@@ -595,7 +625,16 @@ impl Sender {
         pts: u32,
         total: usize,
     ) -> Result<()> {
-        self.check_studio_budget(total, self.base_fec)?;
+        let mut wire = 0;
+        for (_, data) in strips {
+            wire += media_tx::strip_wire_bytes(
+                &self.tx_cfg,
+                data.len(),
+                self.fec,
+                self.ip_udp_overhead,
+            )?;
+        }
+        self.check_studio_wire(wire)?;
         let fid = self.frame_id;
         self.frame_id = fid.wrapping_add(1);
         for (pos, (id, bytes)) in strips.iter().enumerate() {
@@ -767,6 +806,11 @@ impl Sender {
                 self.ip_udp_overhead,
             )?;
         }
+        self.check_studio_wire(bytes)
+    }
+
+    #[cfg(feature = "jpegxs")]
+    fn check_studio_wire(&self, bytes: usize) -> Result<()> {
         let cap = self.pacing_mbps.unwrap_or(150).min(150);
         if bytes as u64 * 480 > u64::from(cap) * 1_000_000 {
             return Err(SdkError::InvalidConfig(
@@ -1506,6 +1550,20 @@ fn _status_anchor(_: Status) {}
 #[cfg(test)]
 mod tests {
     use super::negotiated_rate_mbps;
+
+    #[cfg(feature = "jpegxs")]
+    #[test]
+    fn studio_allocates_more_bytes_for_detail_without_changing_the_total() {
+        let mut frame = crate::VideoFrame::blank(1920, 1080, 0).unwrap();
+        let uniform = super::studio_allocation(&frame, 225_000).unwrap();
+        for (i, value) in frame.y[..1920 * 16].iter_mut().enumerate() {
+            *value = if i % 2 == 0 { 0 } else { 235 };
+        }
+        let detail = super::studio_allocation(&frame, 225_000).unwrap();
+        assert!(detail[0] > uniform[0]);
+        assert_eq!(detail.iter().sum::<usize>(), 225_000);
+        assert_eq!(uniform.iter().sum::<usize>(), 225_000);
+    }
 
     #[test]
     fn ready_strip_is_emitted_before_a_blocked_sibling() {

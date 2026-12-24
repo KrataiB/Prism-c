@@ -466,14 +466,16 @@ impl VtEncoder {
     /// # Errors
     /// Returns [`VtError`] on invalid dimensions/fps or if the hardware profile is unavailable.
     pub fn new(cfg: VtEncoderConfig) -> Result<Self, VtError> {
-        Self::create(cfg, false)
+        Self::create(cfg, false, true)
     }
 
     pub(crate) fn new_live(cfg: VtEncoderConfig) -> Result<Self, VtError> {
-        Self::create(cfg, true)
+        // Some hardware encoders reject CBR in conferencing mode. Retry
+        // with real-time, no reordering and the same strict hardware CBR.
+        Self::create(cfg, true, true).or_else(|_| Self::create(cfg, true, false))
     }
 
-    fn create(cfg: VtEncoderConfig, constant: bool) -> Result<Self, VtError> {
+    fn create(cfg: VtEncoderConfig, constant: bool, conferencing: bool) -> Result<Self, VtError> {
         crate::validate_encoder_config(&cfg)?;
         let width_i32 =
             i32::try_from(cfg.width).map_err(|_| VtError::InvalidConfig("width exceeds i32"))?;
@@ -503,7 +505,7 @@ impl VtEncoder {
             builder = builder.with_allow_frame_reordering(false);
             // VideoToolbox's low-latency rate-control mode silently downgrades
             // HEVC Main 4:2:2 10-bit to Main 4:2:0; keep it for 4:2:0 profiles.
-            if !matches!(cfg.profile, VtProfile::HevcMain42210) {
+            if conferencing && !matches!(cfg.profile, VtProfile::HevcMain42210) {
                 builder = builder.with_low_latency_rate_control(true);
             }
             if cfg.bitrate_bps > 0 && !constant {

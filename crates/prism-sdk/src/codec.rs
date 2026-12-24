@@ -474,11 +474,12 @@ impl JpegXsCodec {
         use std::sync::atomic::Ordering;
         let profile = Profile::Main422_10;
         let previous = hint.load(Ordering::Relaxed);
-        let start = if previous == 0 { 3 } else { previous };
+        let start = if previous == 0 { 2 } else { previous };
         // A Main 422 slice covers 16 rows, or 8 precinct rows at NLy=1.
         let options = EncodeOptions::default()
             .with_levels(Some(5), Some(1))
             .with_slice_height(Some(8))
+            .with_sign_packet(true)
             .with_weights(Weights::AnnexH)
             .with_quantizer(Quantizer::Uniform);
         for q in start..=6 {

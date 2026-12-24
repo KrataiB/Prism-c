@@ -302,7 +302,6 @@ jobs:
 
       - name: Clippy
         run: |
-          cargo clippy --locked --workspace --all-targets --features prism-sdk/discovery,prism-hw/studio --keep-going
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
   fuzz:

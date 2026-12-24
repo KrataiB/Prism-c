@@ -160,7 +160,7 @@ fn pictures(mode: Mode, stream: &[u8]) -> Vec<&[u8]> {
         units.push(unit);
     }
     assert_eq!(units.len(), COUNT);
-    assert!(rest.is_empty());
+    assert_eq!(rest.len(), 0);
     units
 }
 
