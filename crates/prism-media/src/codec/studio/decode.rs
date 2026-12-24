@@ -1,6 +1,6 @@
 use super::{
-    BANDS, EOC, HEADER, LAYOUT, PACKETS, PRECINCT_HEADER, Quantizer, SLICE_ROWS, WIDTH, WIDTHS,
-    main_header, significance_bytes, slice_header, transform,
+    BANDS, EOC, GROUPS, HEADER, LAYOUT, PACKETS, PRECINCT_HEADER, Quantizer, SLICE_ROWS, WIDTH,
+    WIDTHS, main_header, significance_bytes, slice_header, transform,
 };
 use prism_core::Status;
 
@@ -9,6 +9,8 @@ use prism_core::Status;
 pub struct Decoder {
     previous: Vec<i32>,
     work: Vec<i32>,
+    // Per-group magnitude width after truncation, including zero groups.
+    widths: Vec<u8>,
 }
 
 impl Decoder {
@@ -57,6 +59,7 @@ impl Decoder {
         }
         self.previous.resize(WIDTH * 4, 0);
         self.work.resize(WIDTH * 4, 0);
+        self.widths.resize(GROUPS, 0);
         let mut scratch = [0; WIDTH];
         let mut last = None;
         let mut run = 0;
@@ -76,14 +79,17 @@ impl Decoder {
             if size >= 1 << 20 || q.q > 31 || usize::from(q.r) >= BANDS {
                 return Err(Status::Invalid);
             }
-            if header[5..] != [0xaa; 6] {
+            if header[5..].iter().any(|&v| v & 0xaa != 0xaa) {
                 return Ok(false);
             }
+            if row.is_multiple_of(SLICE_ROWS) && header[5..] != [0xaa; 6] {
+                return Err(Status::Invalid);
+            }
             let mut body = take(&mut data, size)?;
-            // D=10 has no dependency on the previous entropy state. With
-            // four identical precincts, the two current inverse 5/3 outputs
-            // have the same neighbours as the previous pair. The retained
-            // even row and detail are already current.
+            // D=10 replaces the previous widths. D=11 with only skipped
+            // groups raises them to max(previous, t), which is idempotent.
+            // With four equal precincts the inverse lifting neighbourhood
+            // also repeats. Explicit vertical deltas invalidate this shortcut.
             let coded = (header, body);
             if last == Some(coded) {
                 run += 1;
@@ -102,11 +108,19 @@ impl Decoder {
                 continue;
             }
             self.work.fill(0);
+            let mut prediction = Prediction {
+                modes: &header[5..],
+                widths: &mut self.widths,
+                relative: false,
+            };
             for (start, end) in PACKETS {
                 if body.first().is_some_and(|&v| v & 0x80 != 0) {
                     return Ok(false);
                 }
-                decode_packet(&mut body, &mut self.work, start, end, q)?;
+                decode_packet(&mut body, &mut self.work, start, end, q, &mut prediction)?;
+            }
+            if prediction.relative {
+                last = None;
             }
             // Lprc includes any remaining filler bytes.
             let mut pos = 0;
@@ -133,12 +147,39 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8], Status> {
     bytes.split_off(..n).ok_or(Status::Invalid)
 }
 
+struct Prediction<'a> {
+    modes: &'a [u8],
+    widths: &'a mut [u8],
+    relative: bool,
+}
+
+// Table C.13. Negative deltas stop at the current truncation. Symbols
+// beyond that point describe increasing positive deltas without gaps.
+pub(super) fn relative_width(above: u8, t: u8, code: u8) -> Result<u8, Status> {
+    let top = above.max(t);
+    if top > 15 || code > 30 {
+        return Err(Status::Invalid);
+    }
+    let width = if code > 2 * (top - t) {
+        t + code
+    } else if code.is_multiple_of(2) {
+        top + code / 2
+    } else {
+        top - code.div_ceil(2)
+    };
+    if width > 15 {
+        return Err(Status::Invalid);
+    }
+    Ok(width)
+}
+
 fn decode_packet(
     data: &mut &[u8],
     work: &mut [i32],
     start: usize,
     end: usize,
     q: Quantizer<'_>,
+    prediction: &mut Prediction<'_>,
 ) -> Result<(), Status> {
     let header = take(data, 5)?;
     let values = usize::from(u16::from_be_bytes([header[0], header[1]]));
@@ -152,18 +193,36 @@ fn decode_packet(
         let band = start + i;
         let t = q.truncation(band);
         let pos = [0, 2 * WIDTH, 3 * WIDTH][band % 3] + b.pos;
-        for chunk in work[pos..][..b.width].chunks_mut(32) {
-            if flags.read(1)? != 0 {
+        let vertical = prediction.modes[band / 4] & (1 << (6 - 2 * (band % 4))) != 0;
+        let widths = &mut prediction.widths[b.start..b.end];
+        for (chunk, levels) in work[pos..][..b.width]
+            .chunks_mut(32)
+            .zip(widths.chunks_mut(8))
+        {
+            let skip = flags.read(1)? != 0;
+            if skip && !vertical {
+                levels.fill(t);
                 continue;
             }
-            for group in chunk.chunks_mut(4) {
-                let mut n = 0;
-                while counts.read(1)? != 0 {
-                    n += 1;
-                    if n + t > 15 {
-                        return Err(Status::Invalid);
+            prediction.relative |= vertical && !skip;
+            for (group, width) in chunk.chunks_mut(4).zip(levels) {
+                let mut symbol = 0;
+                if !skip {
+                    while counts.read(1)? != 0 {
+                        symbol += 1;
+                        if symbol > 30 {
+                            return Err(Status::Invalid);
+                        }
                     }
                 }
+                *width = if vertical {
+                    relative_width(*width, t, symbol)?
+                } else if t + symbol <= 15 {
+                    t + symbol
+                } else {
+                    return Err(Status::Invalid);
+                };
+                let n = *width - t;
                 if n == 0 {
                     continue;
                 }

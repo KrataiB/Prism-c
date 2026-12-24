@@ -10,6 +10,59 @@ fn five_three_lifting_uses_symmetric_edges() {
 }
 
 #[test]
+fn dc_widths_are_predicted_only_within_the_current_slice() {
+    let y = vec![64; 1920 * 128];
+    let c = vec![128; 960 * 128];
+    let mut bytes = Encoder::default()
+        .encode([&y, &c, &c], 128, 29_630)
+        .unwrap();
+    let mut pos = 98;
+    for row in 0..64 {
+        let start = row % 8 == 0;
+        if start {
+            assert_eq!(&bytes[pos..pos + 4], &[255, 32, 0, 4]);
+            pos += 6;
+        }
+        // 60 DC samples of -1024, 15 groups with 11 magnitude bits.
+        // Each unpredicted width uses 12 bits. Only Y DC needs codes.
+        assert_eq!(bytes[pos + 5], if start { 0xaa } else { 0xea });
+        assert_eq!(&bytes[pos + 6..pos + 11], &[0xaa; 5]);
+        assert_eq!(&bytes[pos + 11..pos + 13], &[0, 83]);
+        assert_eq!(
+            &bytes[pos + 13..pos + 16],
+            if start { &[0, 184, 8] } else { &[0, 0, 8] }
+        );
+        pos += 11 + usize::from(u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]));
+    }
+    assert_eq!(pos, bytes.len() - 2);
+    let mut decoder = super::Decoder::default();
+    assert_eq!(
+        decoder.decode(&bytes, 128).unwrap().unwrap(),
+        [y, c.clone(), c]
+    );
+    bytes[109] = 0xea;
+    assert_eq!(decoder.decode(&bytes, 128), Err(Status::Invalid));
+}
+
+#[test]
+fn bounded_vertical_delta_codes_use_the_effective_predecessor() {
+    use super::decode::relative_width;
+    // Starting at 7 with minimum 4, alternate down and up until the
+    // minimum is reached. Further symbols only increase the width.
+    for (code, width) in [7, 6, 8, 5, 9, 4, 10, 11, 12, 13, 14, 15]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(relative_width(7, 4, code as u8), Ok(width));
+    }
+    assert_eq!(relative_width(7, 4, 12), Err(Status::Invalid));
+    assert_eq!(relative_width(3, 8, 0), Ok(8));
+    assert_eq!(relative_width(3, 8, 1), Ok(9));
+    assert_eq!(relative_width(15, 0, 29), Ok(0));
+    assert_eq!(relative_width(15, 0, 30), Err(Status::Invalid));
+}
+
+#[test]
 fn custom_weights_are_signalled_and_checked_before_encoding() {
     let mut codec = Encoder::default();
     let y = vec![19; 1920 * 16];

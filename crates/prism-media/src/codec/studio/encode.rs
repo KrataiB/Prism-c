@@ -25,23 +25,37 @@ struct Precinct {
     costs: [BandCost; BANDS],
 }
 
+// Vertical prediction is used only for bands with identical group widths.
+// At a common truncation, every predicted width equals its predecessor.
+// Rm=0 then permits an entire significance group to omit all unary codes.
+#[derive(Clone, Copy)]
+struct Coding<'a> {
+    quant: Quantizer<'a>,
+    vertical: u32,
+}
+
 impl Precinct {
-    fn packet(&self, start: usize, end: usize, quant: Quantizer<'_>) -> [usize; 3] {
+    fn packet(&self, start: usize, end: usize, coding: Coding<'_>) -> [usize; 3] {
         let mut bits = Bits::default();
         for band in start..end {
-            let delta = self.costs[band][usize::from(quant.truncation(band))];
-            bits.count += delta.count;
+            let delta = self.costs[band][usize::from(coding.quant.truncation(band))];
+            if coding.vertical & (1 << band) == 0 {
+                bits.count += delta.count;
+            }
             bits.data += delta.data;
             bits.sign += delta.sign;
         }
         bits.bytes()
     }
 
-    fn bytes(&self, rank: usize, gains: &[u8; BANDS]) -> usize {
-        let q = Quantizer::from_rank(rank, gains);
+    fn bytes(&self, rank: usize, gains: &[u8; BANDS], vertical: u32) -> usize {
+        let coding = Coding {
+            quant: Quantizer::from_rank(rank, gains),
+            vertical,
+        };
         let mut len = PRECINCT_HEADER;
         for (start, end) in PACKETS {
-            let [count, data, sign] = self.packet(start, end, q);
+            let [count, data, sign] = self.packet(start, end, coding);
             len += 5 + significance_bytes(&LAYOUT[start..end]) + count + data + sign;
         }
         len
@@ -186,7 +200,7 @@ impl Encoder {
         }
         let rows = usize::from(height) / 2;
         let fixed = HEADER + rows.div_ceil(SLICE_ROWS) * 6 + EOC.len();
-        let minimum = Precinct::default().bytes(0, gains);
+        let minimum = Precinct::default().bytes(0, gains, 0);
         if target < fixed + rows * minimum {
             return Err(Status::BufferTooSmall);
         }
@@ -203,7 +217,7 @@ impl Encoder {
         let mut scratch = [0; WIDTH];
         let positions = [0, 2 * WIDTH, 3 * WIDTH];
         let mut sources = [0usize; 72];
-        let mut runs = [0usize; 72];
+        let mut prediction = [0u32; 72];
         let mut source = 0;
         for (row, cost) in self.rows[..rows].iter_mut().enumerate() {
             // The vertical 5/3 transform depends on rows r-2 through r+2.
@@ -220,8 +234,10 @@ impl Encoder {
                 source = row;
             }
             sources[row] = source;
-            runs[source] += 1;
             if repeated {
+                if !row.is_multiple_of(SLICE_ROWS) {
+                    prediction[row] = (1 << BANDS) - 1;
+                }
                 continue;
             }
             for c in 0..3 {
@@ -241,17 +257,35 @@ impl Encoder {
                 cost.costs[b] = classify(
                     &self.work[pos..][..shape.width],
                     &mut self.groups[range.clone()],
-                    &mut self.widths[range],
+                    &mut self.widths[range.clone()],
                 );
+                if !row.is_multiple_of(SLICE_ROWS) {
+                    let above = sources[row - 1] * GROUPS;
+                    if self.widths[range] == self.widths[above + shape.start..above + shape.end] {
+                        prediction[row] |= 1 << b;
+                    }
+                }
+            }
+        }
+        // Count repeated complete rows once, keeping independent slice heads
+        // separate from rows that use their vertical predecessor.
+        let mut runs = [(0usize, 0u32, 0usize); 72];
+        let mut count = 0;
+        for i in 0..rows {
+            if count == 0 || sources[i] != sources[i - 1] || prediction[i] != prediction[i - 1] {
+                runs[count] = (sources[i], prediction[i], 1);
+                count += 1;
+            } else {
+                runs[count - 1].2 += 1;
             }
         }
         let budget = target - fixed;
         let cost = |rank| {
-            self.rows[..rows]
+            runs[..count]
                 .iter()
-                .zip(&runs)
-                .filter(|(_, count)| **count != 0)
-                .map(|(p, &count)| p.bytes(rank, gains) * count)
+                .map(|&(source, vertical, len)| {
+                    self.rows[source].bytes(rank, gains, vertical) * len
+                })
                 .sum::<usize>()
         };
         let rank = select_rank(0, |r| cost(r) <= budget);
@@ -266,29 +300,33 @@ impl Encoder {
                 out[position..position + 6].copy_from_slice(&slice_header(i / SLICE_ROWS));
                 position += 6;
             }
-            let base = row.bytes(rank, gains);
+            // A refined predecessor always carries at least the base
+            // precision. A refinement of this row is costed independently,
+            // so it never relies on bits its predecessor may have discarded.
+            let base = row.bytes(rank, gains, prediction[i]);
             let limit = base + spare / (rows - i);
             let choice = if limit == base
                 || rank == Quantizer::MAX_RANK
-                || row.bytes(rank + 1, gains) > limit
+                || row.bytes(rank + 1, gains, 0) > limit
             {
                 rank
             } else {
-                select_rank(rank + 1, |r| row.bytes(r, gains) <= limit)
+                select_rank(rank + 1, |r| row.bytes(r, gains, 0) <= limit)
             };
+            let vertical = if choice == rank { prediction[i] } else { 0 };
             let used = if choice == rank {
                 base
             } else {
-                row.bytes(choice, gains)
+                row.bytes(choice, gains, 0)
             };
             spare -= used - base;
             let len = if i + 1 == rows { used + spare } else { used };
-            // These packets have no vertical entropy predictor. Equal
-            // coefficients and Q/R give byte-identical payloads, even at
-            // a slice boundary. The final length may include filler.
-            if let Some((previous, old_choice, start)) = last
+            // Copy only identical coefficients with matching Q/R and
+            // prediction modes. The final length may include filler.
+            if let Some((previous, old_choice, old_vertical, start)) = last
                 && previous == source
                 && old_choice == choice
+                && old_vertical == vertical
             {
                 out.copy_within(start..start + used, position);
                 out[position..position + 3]
@@ -296,18 +334,30 @@ impl Encoder {
                 position += len;
                 continue;
             }
-            last = Some((source, choice, position));
+            last = Some((source, choice, vertical, position));
             let precinct = &mut out[position..][..len];
             precinct[..3].copy_from_slice(&((len - PRECINCT_HEADER) as u32).to_be_bytes()[1..]);
             let q = Quantizer::from_rank(choice, gains);
             precinct[3] = q.q;
             precinct[4] = q.r;
-            // D=10 in each band. Significance groups, no vertical prediction.
+            // D=10 predicts from zero, D=11 from above. Keep zero-width
+            // bands independent, since they have no unary codes to save.
             precinct[5..PRECINCT_HEADER].fill(0xaa);
+            let mut coding = Coding { quant: q, vertical };
+            for b in 0..BANDS {
+                if vertical & (1 << b) != 0 {
+                    if row.costs[b][usize::from(q.truncation(b))].count == 0 {
+                        coding.vertical &= !(1 << b);
+                    } else {
+                        precinct[5 + b / 4] |= 1 << (6 - 2 * (b % 4));
+                    }
+                }
+            }
             let mut cursor = PRECINCT_HEADER;
             for (start, end) in PACKETS {
-                let sizes = row.packet(start, end, q);
-                cursor += self.write_packet(source, start, end, sizes, q, &mut precinct[cursor..]);
+                let sizes = row.packet(start, end, coding);
+                cursor +=
+                    self.write_packet(source, start, end, sizes, coding, &mut precinct[cursor..]);
             }
             debug_assert_eq!(cursor, used);
             position += len;
@@ -322,7 +372,7 @@ impl Encoder {
         start: usize,
         end: usize,
         sizes: [usize; 3],
-        q: Quantizer<'_>,
+        coding: Coding<'_>,
         out: &mut [u8],
     ) -> usize {
         let [count, data, sign] = sizes;
@@ -334,20 +384,23 @@ impl Encoder {
         let (mut values, rest) = Writer::take(rest, data);
         let (mut signs, _) = Writer::take(rest, sign);
         for (offset, shape) in LAYOUT[start..end].iter().enumerate() {
-            let t = q.truncation(start + offset);
+            let t = coding.quant.truncation(start + offset);
+            let vertical = coding.vertical & (1 << (start + offset)) != 0;
             let range = row * GROUPS + shape.start..row * GROUPS + shape.end;
             for (magnitudes, groups) in self.widths[range.clone()]
                 .chunks(8)
                 .zip(self.groups[range].chunks(8))
             {
                 let skip = magnitudes.iter().all(|&m| m <= t);
-                sig.put(u32::from(skip), 1);
+                sig.put(u32::from(skip || vertical), 1);
                 if skip {
                     continue;
                 }
                 for (&m, group) in magnitudes.iter().zip(groups) {
                     let n = m.saturating_sub(t);
-                    counts.put((2 << n) - 2, n + 1);
+                    if !vertical {
+                        counts.put((2 << n) - 2, n + 1);
+                    }
                     if n == 0 {
                         continue;
                     }

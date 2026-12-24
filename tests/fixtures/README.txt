@@ -45,6 +45,9 @@ the rate study use the same generator. Both use the scoring code in
 timing source reuses the generator at offsets 0 and 1. Constant black and white
 images give independent metric checks. sdk_integration.rs uses two literal
 G8 packet counts and a fragmented silent LPCM16 block near PTS wrap.
+The flat Y=64, Cb=Cr=128 Studio strip has 60 nonzero DC coefficients at
+11 bits. Its first precinct uses 23 bytes of unary lengths. Repeated rows
+use vertical prediction with zero length bytes until the next slice.
 The Studio filter test puts adjacent tiles of range three and four next
 to a partial row. nv12.rs checks unequal plane padding with marker 99
 and distinct chroma rows for the full-size hardware conversion.
