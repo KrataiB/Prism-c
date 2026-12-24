@@ -35,7 +35,10 @@ fn unrelated_datagrams_do_not_interrupt_paired_video_or_feedback() {
         sub.receiver().local_port().unwrap(),
     ] {
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        other.send_to(&[0; 12_000], peer).unwrap();
+        // One byte past the Prism buffer, below the macOS send limit.
+        other
+            .send_to(&[0; prism::protocol::P2_MAX_PACKET + 1], peer)
+            .unwrap();
         other.send_to(&[], peer).unwrap();
     }
     tx.poll_feedback().unwrap();

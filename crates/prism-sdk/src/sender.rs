@@ -1424,9 +1424,8 @@ impl Sender {
         for _ in 0..256 {
             let len = match self.sock.receive_timeout(&mut self.rx_buf, Some(0))? {
                 udp::RecvOutcome::Datagram { len, from } if from == self.peer_addr => len,
-                udp::RecvOutcome::Datagram { .. } => continue,
+                udp::RecvOutcome::Datagram { .. } | udp::RecvOutcome::Empty { .. } => continue,
                 udp::RecvOutcome::Timeout => break,
-                udp::RecvOutcome::Empty { .. } => continue,
                 udp::RecvOutcome::Truncated { from, .. } if from != self.peer_addr => continue,
                 udp::RecvOutcome::Truncated { full_len, .. } => {
                     return Err(SdkError::TruncatedDatagram { full_len });
