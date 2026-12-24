@@ -391,7 +391,7 @@ impl Encoder {
                 })
                 .sum::<usize>()
         };
-        let rank = select_rank(0, |r| cost(r) <= budget);
+        let rank = select_rank(0, Quantizer::MAX_RANK, |r| cost(r) <= budget);
         let mut spare = budget - cost(rank);
         let mut out = vec![0; target];
         out[..HEADER].copy_from_slice(&main_header(height, target, gains));
@@ -414,7 +414,7 @@ impl Encoder {
             {
                 rank
             } else {
-                select_rank(rank + 1, |r| {
+                select_rank(rank + 1, Quantizer::MAX_RANK, |r| {
                     row.bytes(r, gains, Prediction::Independent) <= limit
                 })
             };
@@ -585,8 +585,8 @@ fn write_packet<'a>(
     5 + flags + count + data + sign
 }
 
-fn select_rank(mut floor: usize, fits: impl Fn(usize) -> bool) -> usize {
-    let mut top = Quantizer::MAX_RANK + 1;
+fn select_rank(mut floor: usize, max: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let mut top = max + 1;
     while floor + 1 < top {
         let mid = usize::midpoint(floor, top);
         if fits(mid) {

@@ -45,7 +45,7 @@ impl Decoder {
             return Ok(false);
         }
         if bytes[16..18] == [0x4a, 0x40] && bytes.len() >= high::HEADER {
-            return self.decode_high(bytes, height, planes);
+            return self.decode_high::<true>(bytes, height, planes);
         }
         let gains = std::array::from_fn(|i| bytes[50 + i * 2]);
         if gains.iter().any(|&g| g > 6)
@@ -178,7 +178,7 @@ impl Decoder {
         Ok(true)
     }
 
-    fn decode_high(
+    pub(super) fn decode_high<const REUSE: bool>(
         &mut self,
         bytes: &[u8],
         height: u16,
@@ -201,10 +201,39 @@ impl Decoder {
         self.work.resize(8 * WIDTH, 0);
         self.widths.resize(high::GROUPS, 0);
         let mut scratch = [0; WIDTH];
-        for row in 0..usize::from(height) / 4 {
+        let mut skip_to = 0;
+        let mut slice_start = data;
+        let mut prior = None;
+        let rows = usize::from(height) / 4;
+        for row in 0..rows {
+            if row < skip_to {
+                continue;
+            }
             let head = row.is_multiple_of(high::SLICE_ROWS);
-            if head && take(&mut data, 6)? != slice_header(row / high::SLICE_ROWS) {
-                return Err(Status::Invalid);
+            if head {
+                let previous = &slice_start[..slice_start.len() - data.len()];
+                let stable = prior == Some(previous);
+                prior = Some(previous);
+                if take(&mut data, 6)? != slice_header(row / high::SLICE_ROWS) {
+                    return Err(Status::Invalid);
+                }
+                slice_start = data;
+                // Each full slice restarts the entropy predictor. Two equal
+                // slices also restore the same lifting state. Three output
+                // lines await the even neighbour from the next slice.
+                if REUSE
+                    && stable
+                    && row + high::SLICE_ROWS < rows
+                    && let Some(tail) = data.strip_prefix(previous)
+                {
+                    for (plane, w) in planes.iter_mut().zip(WIDTHS) {
+                        let pos = (4 * row - 3) * w;
+                        plane.copy_within(pos - 4 * high::SLICE_ROWS * w..pos, pos);
+                    }
+                    data = tail;
+                    skip_to = row + high::SLICE_ROWS;
+                    continue;
+                }
             }
             let header = take(&mut data, high::PRECINCT_HEADER)?;
             let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;

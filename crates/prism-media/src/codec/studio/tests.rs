@@ -524,3 +524,43 @@ fn high_422_uses_four_row_precincts_and_keeps_the_exact_budget() {
         assert_eq!(decoder.decode(&malformed, height), Err(Status::Invalid));
     }
 }
+
+#[test]
+fn high_component_and_slice_reuse_preserves_changes_at_both_filter_edges() {
+    use super::{Decoder, HighEncoder, WIDTHS};
+    let mut full = HighEncoder::default();
+    let mut fast = HighEncoder::default();
+    let mut decoder = Decoder::default();
+    for height in [16_usize, 136, 144, 128] {
+        let mut planes = WIDTHS.map(|w| {
+            (0..height * w)
+                .map(|i| (((i / w) % 4) * 47 + (i % w) % 91) as u8)
+                .collect::<Vec<_>>()
+        });
+        for (c, line) in [
+            (0, 0),
+            (2, 6),
+            (1, 10),
+            (0, height / 2),
+            (1, height - 6),
+            (2, height - 1),
+        ] {
+            planes[c][line * WIDTHS[c] + 93] ^= 235;
+            let input = planes.each_ref().map(Vec::as_slice);
+            let budget = 222 * height + 5;
+            let expected = full
+                .encode_inner::<false>(input, height as u16, budget, &super::high::GAIN)
+                .unwrap();
+            let coded = fast.encode(input, height as u16, budget).unwrap();
+            assert!(expected.iter().eq(&coded), "component {c} line {line}");
+            let mut plain = [const { Vec::new() }; 3];
+            assert!(
+                decoder
+                    .decode_high::<false>(&coded, height as u16, &mut plain)
+                    .unwrap()
+            );
+            let output = decoder.decode(&coded, height as u16).unwrap().unwrap();
+            assert!(output.iter().eq(&plain), "component {c} line {line}");
+        }
+    }
+}

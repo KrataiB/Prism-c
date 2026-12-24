@@ -157,7 +157,10 @@ The two-level transform uses an independent four-row vector with constant
 row values 128, 130, 132 and 130. The coarse DC and vertical residual
 are 28 and 56 with four fractional bits. Fixtures also cover the literal
 High 444.12 marker, ten packets per precinct, non-flat pictures, a
-short last slice and both component widths in reused storage.
+short last slice and both component widths in reused storage. Alternating
+four-row inputs change one sample near each vertical lifting boundary.
+Encoding with reuse must match full transform bytes, and decoding with
+slice reuse must match full inverse lifting through the last line.
 
 The repair schedule test uses 3,704, 29,630 and 33,333 bytes, a 1,390-byte
 fragment and interleaved G8 parity. It compares all 56 authenticated

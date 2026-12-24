@@ -7,7 +7,7 @@ use super::super::{
     },
     significance_bytes, slice_header, transform,
 };
-use super::{BandCost, Bits, PacketBand, classify, prediction_cost, write_packet};
+use super::{BandCost, Bits, PacketBand, classify, prediction_cost, select_rank, write_packet};
 use prism_core::Status;
 use std::ops::Range;
 
@@ -98,27 +98,12 @@ fn groups(row: usize, line: usize) -> Range<usize> {
     row * GROUPS + band.start..row * GROUPS + band.end
 }
 
-fn previous(row: usize, line: usize) -> Range<usize> {
+fn previous(current: usize, above: usize, line: usize) -> Range<usize> {
     if line >= BANDS {
-        groups(row, line - 9)
-    } else if row == 0 {
-        groups(0, line)
+        groups(current, line - 9)
     } else {
-        groups(row - 1, if line >= 21 { line + 9 } else { line })
+        groups(above, if line >= 21 { line + 9 } else { line })
     }
-}
-
-fn select_rank(mut floor: usize, fits: impl Fn(usize) -> bool) -> usize {
-    let mut top = MAX_RANK + 1;
-    while top > floor + 1 {
-        let mid = usize::midpoint(floor, top);
-        if fits(mid) {
-            floor = mid;
-        } else {
-            top = mid;
-        }
-    }
-    floor
 }
 
 /// Reusable fixed-budget High 444.12 encoder for 8-bit planar 4:2:2.
@@ -162,6 +147,16 @@ impl HighEncoder {
         target: usize,
         gains: &[u8; BANDS],
     ) -> Result<Vec<u8>, Status> {
+        self.encode_inner::<true>(planes, height, target, gains)
+    }
+
+    pub(in super::super) fn encode_inner<const REUSE: bool>(
+        &mut self,
+        planes: [&[u8]; 3],
+        height: u16,
+        target: usize,
+        gains: &[u8; BANDS],
+    ) -> Result<Vec<u8>, Status> {
         if !matches!(height, 16 | 128 | 136 | 144)
             || target > 250_000
             || gains.iter().any(|&v| v > 6)
@@ -189,31 +184,51 @@ impl HighEncoder {
         self.state.resize(7 * WIDTH, 0);
         self.work.resize(4 * WIDTH, 0);
         let mut scratch = [0; WIDTH];
-        for row in 0..rows {
+        let mut origins = [[0usize; 3]; 36];
+        let mut current = [0; 3];
+        for (row, origin) in origins[..rows].iter_mut().enumerate() {
             let mut offset = 0;
+            let above = current;
+            let y = 4 * row;
             for (c, (&plane, w)) in planes.iter().zip(WIDTHS).enumerate() {
-                transform::forward_high(
-                    plane,
-                    4 * row,
-                    &mut self.state[offset..][..7 * w / 2],
-                    &mut self.work[..4 * w],
-                    &mut scratch,
-                );
+                // Output and both levels of lifting state use rows
+                // y-6 through y+6. Match the entire window four rows
+                // earlier. Recompute boundaries with their own extension.
+                let repeated = REUSE
+                    && y >= 10
+                    && y + 6 < usize::from(height)
+                    && plane[(y - 10) * w..(y + 3) * w] == plane[(y - 6) * w..(y + 7) * w];
+                if !repeated {
+                    current[c] = row;
+                    transform::forward_high(
+                        plane,
+                        y,
+                        &mut self.state[offset..][..7 * w / 2],
+                        &mut self.work[..4 * w],
+                        &mut scratch,
+                    );
+                }
                 offset += 7 * w / 2;
                 for line in (c..LINES).step_by(3) {
                     let shape = LAYOUT[line];
-                    let current = groups(row, line);
-                    let mut costs = classify(
-                        &self.work[shape.pos..][..shape.width],
-                        &mut self.groups[current.clone()],
-                        &mut self.widths[current.clone()],
-                    );
+                    let range = groups(current[c], line);
+                    let mut costs = if repeated {
+                        self.rows[current[c]].costs[line].map(|cost| Bits {
+                            predicted: 0,
+                            ..cost
+                        })
+                    } else {
+                        classify(
+                            &self.work[shape.pos..][..shape.width],
+                            &mut self.groups[range.clone()],
+                            &mut self.widths[range.clone()],
+                        )
+                    };
                     if !row.is_multiple_of(SLICE_ROWS) {
-                        let above = &self.widths[previous(row, line)];
-                        let widths = &self.widths[current];
-                        if above != widths {
-                            for (bits, count) in
-                                costs.iter_mut().zip(prediction_cost(above, widths))
+                        let top = &self.widths[previous(current[c], above[c], line)];
+                        let widths = &self.widths[range];
+                        if top != widths {
+                            for (bits, count) in costs.iter_mut().zip(prediction_cost(top, widths))
                             {
                                 bits.predicted = count;
                             }
@@ -222,6 +237,7 @@ impl HighEncoder {
                     self.rows[row].costs[line] = costs;
                 }
             }
+            *origin = current;
         }
         let budget = target - fixed;
         let costs = |precision: &Precision| {
@@ -236,7 +252,7 @@ impl HighEncoder {
                 })
                 .sum::<usize>()
         };
-        let base = select_rank(0, |r| costs(&Precision::new(r, gains)) <= budget);
+        let base = select_rank(0, MAX_RANK, |r| costs(&Precision::new(r, gains)) <= budget);
         let floor = Precision::new(base, gains);
         let mut spare = budget - costs(&floor);
         let mut position = HEADER;
@@ -254,7 +270,7 @@ impl HighEncoder {
             let choice = if base < MAX_RANK
                 && row.bytes(&Precision::new(base + 1, gains), prior.as_ref()) <= limit
             {
-                select_rank(base + 1, |r| {
+                select_rank(base + 1, MAX_RANK, |r| {
                     row.bytes(&Precision::new(r, gains), prior.as_ref()) <= limit
                 })
             } else {
@@ -280,11 +296,13 @@ impl HighEncoder {
                 at += write_packet(&LAYOUT[start..end], sizes, &mut bytes[at..], |j, _| {
                     let line = start + j;
                     let b = band(line);
-                    let current = groups(i, line);
+                    let source = origins[i][line % 3];
+                    let above = origins[i.saturating_sub(1)][line % 3];
+                    let current = groups(source, line);
                     PacketBand {
                         t: precision.levels[b],
                         vertical: modes & (1 << b) != 0,
-                        top: &self.widths[previous(i, line)],
+                        top: &self.widths[previous(source, above, line)],
                         widths: &self.widths[current.clone()],
                         codes: &self.groups[current],
                     }
