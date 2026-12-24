@@ -233,15 +233,7 @@ fn decode_packet(
             }
             prediction.relative |= vertical && !skip;
             for (group, width) in chunk.chunks_mut(4).zip(levels) {
-                let mut symbol = 0;
-                if !skip {
-                    while counts.read(1)? != 0 {
-                        symbol += 1;
-                        if symbol > 30 {
-                            return Err(Status::Invalid);
-                        }
-                    }
-                }
+                let symbol = if skip { 0 } else { counts.unary()? };
                 *width = if vertical {
                     relative_width(*width, t, symbol)?
                 } else if t + symbol <= 15 {
@@ -253,24 +245,12 @@ fn decode_packet(
                 if n == 0 {
                     continue;
                 }
-                let mut codes = [0i32; 4];
-                for _ in 0..n {
-                    let bits = coeff.read(4)?;
-                    for (j, code) in codes.iter_mut().enumerate() {
-                        *code = (*code << 1) | i32::from((bits >> (3 - j)) & 1);
-                    }
-                }
                 // The rightmost group can have two padding coefficients.
                 // Read all four signs even when a sample is outside the plane.
-                for (j, code) in codes.into_iter().enumerate() {
-                    if code == 0 {
+                let values = coeff.magnitudes(n, t)?;
+                for (j, mut value) in values.into_iter().enumerate() {
+                    if value == 0 {
                         continue;
-                    }
-                    let mut value = code << t;
-                    let mut term = value >> (n + 1);
-                    while term != 0 {
-                        value += term;
-                        term >>= n + 1;
                     }
                     if sign.read(1)? != 0 {
                         value = -value;
@@ -288,14 +268,27 @@ fn decode_packet(
     sign.finish()
 }
 
-struct Reader<'a> {
+// Bit 3 of a nibble is the first coefficient in a group. Expanding each
+// plane this way transposes all four codes without four serial bit loops.
+const EXPAND: [u64; 16] = {
+    let mut table = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        let x = i as u64;
+        table[i] = ((x & 8) >> 3) | ((x & 4) << 14) | ((x & 2) << 31) | ((x & 1) << 48);
+        i += 1;
+    }
+    table
+};
+
+pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     byte: u8,
     bits: u8,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
             byte: 0,
@@ -318,6 +311,63 @@ impl<'a> Reader<'a> {
         let value = self.byte >> (8 - n);
         self.byte <<= n;
         Ok(value)
+    }
+
+    pub(super) fn unary(&mut self) -> Result<u8, Status> {
+        let mut ones = 0;
+        loop {
+            if self.bits == 0 {
+                self.byte = self
+                    .bytes
+                    .split_off_first()
+                    .copied()
+                    .ok_or(Status::Invalid)?;
+                self.bits = 8;
+            }
+            // Consumed bits were shifted out and zero-filled at the bottom.
+            let run = self.byte.leading_ones() as u8;
+            ones += run;
+            if ones > 30 {
+                return Err(Status::Invalid);
+            }
+            if run < self.bits {
+                self.bits -= run + 1;
+                self.byte = (u16::from(self.byte) << (run + 1)) as u8;
+                return Ok(ones);
+            }
+            self.bits = 0;
+        }
+    }
+
+    pub(super) fn magnitudes(&mut self, n: u8, t: u8) -> Result<[i32; 4], Status> {
+        debug_assert!(n > 0 && n + t <= 15);
+        let mut lanes = 0;
+        for _ in 0..n {
+            lanes = (lanes << 1) | EXPAND[usize::from(self.read(4)?)];
+        }
+        // Inverse uniform quantization is a geometric sum of right shifts
+        // by n+1. Each term stays within the original 15 magnitude bits.
+        // Mask at every shift so adjacent 16-bit lanes remain independent.
+        if n == 1 {
+            // A one-bit code reconstructs as zero or 2^t + 2^(t-2) + ...
+            lanes *= 0x5555 >> (14 - t);
+        } else {
+            lanes <<= t;
+            if t > 1 {
+                let mask = (0xffff_u64 >> (n + 1)) * 0x0001_0001_0001_0001;
+                let mut term = lanes;
+                loop {
+                    term = (term >> (n + 1)) & mask;
+                    if term == 0 {
+                        break;
+                    }
+                    lanes += term;
+                }
+            }
+        }
+        Ok(std::array::from_fn(|i| {
+            i32::from((lanes >> (16 * i)) as u16)
+        }))
     }
 
     fn finish(self) -> Result<(), Status> {

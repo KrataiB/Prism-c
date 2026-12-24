@@ -181,6 +181,8 @@ jobs:
             codec::studio::tests::independent_component_reuse_never_changes_the_coded_picture \
             codec::studio::tests::bounded_vertical_delta_codes_use_the_effective_predecessor \
             codec::studio::tests::dc_widths_are_predicted_only_within_the_current_slice \
+            codec::studio::tests::unary_lengths_stop_at_the_terminator_and_reject_missing_bits \
+            codec::studio::tests::packed_magnitudes_match_independent_scalar_inverse_quantization \
             codec::studio::tests::encoded_sign_cost_matches_uniform_quantization
           cargo clippy --locked -p prism-media --features studio --all-targets -- -D warnings
           cargo clippy --locked -p prism-sdk --features discovery,jpegxs --all-targets -- -D warnings

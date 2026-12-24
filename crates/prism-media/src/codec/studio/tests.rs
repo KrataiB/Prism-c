@@ -300,3 +300,57 @@ fn inverse_lifting_uses_the_next_even_sample_and_extends_the_edges() {
     transform::join(&mut samples, &mut [0; 4]);
     assert_eq!(samples, [2, 2, 6, 10]);
 }
+
+#[test]
+fn packed_magnitudes_match_independent_scalar_inverse_quantization() {
+    // Each bitplane is a nibble. Its most significant bit belongs to
+    // the first sample. Reconstruct each scalar using the finite sum.
+    for n in 1u8..=15 {
+        for code in 0u32..1 << n {
+            let max = (1 << n) - 1;
+            let values = [code, max - code, max, 0];
+            let mut bytes = [0u8; 8];
+            for bit in 0..n {
+                let plane = values.into_iter().fold(0, |plane, x| {
+                    (plane << 1) | ((x >> (n - bit - 1)) & 1) as u8
+                });
+                bytes[usize::from(bit / 2)] |= plane << (4 * (1 - bit % 2));
+            }
+            for t in 0..=15 - n {
+                let expected = values.map(|x| {
+                    let sample = i32::try_from(x << t).unwrap();
+                    (0..15)
+                        .step_by(usize::from(n + 1))
+                        .map(|shift| sample >> shift)
+                        .sum::<i32>()
+                });
+                let mut reader = super::decode::Reader::new(&bytes);
+                assert_eq!(
+                    reader.magnitudes(n, t).unwrap(),
+                    expected,
+                    "n={n} t={t} code={code}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unary_lengths_stop_at_the_terminator_and_reject_missing_bits() {
+    use super::decode::Reader;
+    // 0, 1111111110, 10, 0, 0, 0. The nine ones cross the byte boundary.
+    let mut counts = Reader::new(&[0x7f, 0xd0]);
+    for count in [0, 9, 1, 0, 0, 0] {
+        assert_eq!(counts.unary(), Ok(count));
+    }
+    assert_eq!(counts.unary(), Err(Status::Invalid));
+    assert_eq!(Reader::new(&[255, 255, 255, 252]).unary(), Ok(30));
+    assert_eq!(
+        Reader::new(&[255, 255, 255, 254]).unary(),
+        Err(Status::Invalid)
+    );
+    assert_eq!(Reader::new(&[255]).unary(), Err(Status::Invalid));
+    let mut short = Reader::new(&[0xa7]);
+    assert_eq!(short.magnitudes(1, 0), Ok([1, 0, 1, 0]));
+    assert_eq!(short.magnitudes(2, 0), Err(Status::Invalid));
+}

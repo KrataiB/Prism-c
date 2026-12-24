@@ -27,7 +27,7 @@ fn studio_decodes_with_svt() {
         (&frame, 8, 28_334),
         (&detail, 0, 3704),
         (&detail, 3, 30_000),
-        (&detail, 4, 33_333),
+        (&detail, 5, 33_333),
         (&detail, 8, 31_482),
     ]
     .into_iter()

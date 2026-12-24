@@ -48,6 +48,10 @@ G8 packet counts and two fragmented LPCM16 payloads delivered out of
 presentation order across PTS wrap. The media tests interleave four
 sequences across sequence wrap, repeat fragments, and check that malformed
 input cannot evict a valid partial frame.
+The packed inverse quantizer test uses a code, its complement, the
+largest code and zero for each width and truncation. It compares all
+four lanes with an independent finite sum. Fixed unary codes exercise a
+byte boundary, the maximum legal length and a missing terminating bit.
 The flat Y=64, Cb=Cr=128 Studio strip has 60 nonzero DC coefficients at
 11 bits. Its first precinct uses 23 bytes of unary lengths. Repeated rows
 use vertical prediction with zero length bytes until the next slice.
