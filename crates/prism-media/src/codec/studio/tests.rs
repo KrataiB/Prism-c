@@ -205,6 +205,34 @@ fn repeated_rows_preserve_coded_bytes_around_transitions_and_edges() {
 }
 
 #[test]
+fn independent_component_reuse_never_changes_the_coded_picture() {
+    let mut fast = Encoder::default();
+    let mut full = Encoder::default();
+    for moving in 0..3 {
+        let mut planes = super::WIDTHS.map(|w| vec![36; 144 * w]);
+        for (c, plane) in planes.iter_mut().enumerate() {
+            let width = super::WIDTHS[c];
+            for (row, line) in plane.chunks_exact_mut(width).enumerate() {
+                let shift = if c == moving || row == 79 {
+                    row
+                } else {
+                    row % 2
+                };
+                for (column, sample) in line.iter_mut().enumerate() {
+                    *sample = ((column / 12 + shift * 5) % 243) as u8;
+                }
+            }
+        }
+        let input = planes.each_ref().map(Vec::as_slice);
+        let actual = fast.encode(input, 144, 30_021).unwrap();
+        let expected = full
+            .encode_inner::<false>(input, 144, 30_021, &super::GAIN)
+            .unwrap();
+        assert!(actual == expected, "moving component {moving}");
+    }
+}
+
+#[test]
 fn decode_reuses_allocations_and_replaces_every_plane() {
     let mut encoder = Encoder::default();
     let mut decoder = super::Decoder::default();

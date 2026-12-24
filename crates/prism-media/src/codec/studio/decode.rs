@@ -63,11 +63,38 @@ impl Decoder {
         let mut scratch = [0; WIDTH];
         let mut last = None;
         let mut run = 0;
-        for row in 0..usize::from(height) / 2 {
-            if row.is_multiple_of(SLICE_ROWS)
-                && take(&mut data, 6)? != slice_header(row / SLICE_ROWS)
-            {
-                return Err(Status::Invalid);
+        let rows = usize::from(height) / 2;
+        let mut skip_to = 0;
+        let mut slice_start = data;
+        let mut prior = None;
+        for row in 0..rows {
+            if row < skip_to {
+                continue;
+            }
+            if row.is_multiple_of(SLICE_ROWS) {
+                let previous = &slice_start[..slice_start.len() - data.len()];
+                let stable = prior == Some(previous);
+                prior = Some(previous);
+                if take(&mut data, 6)? != slice_header(row / SLICE_ROWS) {
+                    return Err(Status::Invalid);
+                }
+                slice_start = data;
+                // Every slice restarts entropy prediction. After two equal
+                // slices, the preceding pair for inverse lifting also agrees.
+                // Keep the final slice on the normal bottom-extension path.
+                if stable
+                    && row + SLICE_ROWS < rows
+                    && let Some(tail) = data.strip_prefix(previous)
+                {
+                    for (plane, w) in planes.iter_mut().zip(WIDTHS) {
+                        let pos = (2 * row - 1) * w;
+                        plane.copy_within(pos - 2 * SLICE_ROWS * w..pos, pos);
+                    }
+                    data = tail;
+                    skip_to = row + SLICE_ROWS;
+                    last = None;
+                    continue;
+                }
             }
             let header = take(&mut data, PRECINCT_HEADER)?;
             let size = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;

@@ -81,6 +81,29 @@ fn studio_repeated_precincts_match_independent_inverse_lifting() {
 }
 
 #[test]
+fn studio_repeated_slices_match_independent_inverse_lifting() {
+    let mut encoder = prism::codec::studio::Encoder::default();
+    let mut decoder = prism::codec::studio::Decoder::default();
+    let mut planes = [1920, 960, 960].map(|w| {
+        (0..144 * w)
+            .map(|i| ((i / w % 16) * 11 + (i % w) / 32) as u8)
+            .collect::<Vec<_>>()
+    });
+    for row in [127, 81, 29] {
+        planes[0][row * 1920 + 14] ^= 255;
+        let bytes = encoder
+            .encode(planes.each_ref().map(Vec::as_slice), 144, 35_000)
+            .unwrap();
+        let reference =
+            oxideav_jpegxs::decode_with(&bytes, &oxideav_jpegxs::DecodeOptions::default()).unwrap();
+        let actual = decoder.decode(&bytes, 144).unwrap().unwrap();
+        for (decoded, expected) in actual.iter().zip(&reference.planes) {
+            assert!(decoded == &expected.data, "slice transition at {row}");
+        }
+    }
+}
+
+#[test]
 fn studio_pixels_match_general_jpegxs_decode() {
     let codec = JpegXsCodec::new(crate::JpegXsConfig::default()).unwrap();
     let mut frame = VideoFrame::synthetic_1080p(3);

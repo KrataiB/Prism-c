@@ -453,7 +453,16 @@ impl JpegXsCodec {
 // Only private, tightly packed 8-bit planes from prepare() enter this filter.
 #[cfg(feature = "jpegxs")]
 fn studio_filter(samples: &mut [u8], width: usize) {
-    for rows in samples.chunks_exact_mut(width * 4) {
+    let mut remaining = samples;
+    while remaining.len() >= 4 * width {
+        let (rows, tail) = remaining.split_at_mut(4 * width);
+        // Compare the original samples before replacing any low-contrast tile.
+        let span = tail
+            .chunks_exact(4 * width)
+            .take_while(|block| *block == &*rows)
+            .count();
+        let (copies, next) = tail.split_at_mut(span * 4 * width);
+        remaining = next;
         for x in (0..width / 4 * 4).step_by(4) {
             let (mut low, mut high, mut sum) = (u8::MAX, u8::MIN, 0_u16);
             for row in rows.chunks_exact(width) {
@@ -469,6 +478,9 @@ fn studio_filter(samples: &mut [u8], width: usize) {
                     row[x..x + 4].fill(mean);
                 }
             }
+        }
+        for copy in copies.chunks_exact_mut(4 * width) {
+            copy.copy_from_slice(rows);
         }
     }
 }
@@ -671,6 +683,21 @@ pub(crate) fn validate_frame(frame: &VideoFrame, width: u16, height: u16) -> Res
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "jpegxs"))]
+#[test]
+fn studio_filter_repeated_tiles_do_not_cross_a_changed_row() {
+    let mut plane = Vec::new();
+    for i in 0..24 {
+        plane.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, if i == 11 { 8 } else { 7 }]);
+    }
+    let mut expected = plane.clone();
+    for tile in expected.as_chunks_mut::<32>().0 {
+        studio_filter(tile, 8);
+    }
+    studio_filter(&mut plane, 8);
+    assert_eq!(plane, expected);
 }
 
 #[cfg(all(test, feature = "jpegxs"))]

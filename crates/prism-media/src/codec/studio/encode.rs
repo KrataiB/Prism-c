@@ -219,28 +219,36 @@ impl Encoder {
         let mut sources = [0usize; 72];
         let mut prediction = [0u32; 72];
         let mut source = 0;
-        for (row, cost) in self.rows[..rows].iter_mut().enumerate() {
+        let mut components = [[0usize; 3]; 72];
+        let mut active = [0usize; 3];
+        for (row, source_slot) in sources[..rows].iter_mut().enumerate() {
             // The vertical 5/3 transform depends on rows r-2 through r+2.
             // If that whole neighbourhood repeats at distance two, its high
             // row (the state for the next transform) is unchanged too.
-            let repeated = REUSE
-                && row > 0
-                && planes.iter().zip(WIDTHS).all(|(&plane, w)| {
+            let above = active;
+            for (c, (&plane, w)) in planes.iter().zip(WIDTHS).enumerate() {
+                if REUSE && row > 0 {
                     let start = (2 * row).saturating_sub(4) * w;
                     let end = ((2 * row + 3) * w).min(plane.len());
-                    plane[start..end - 2 * w] == plane[start + 2 * w..end]
-                });
-            if !repeated {
+                    if plane[start..end - 2 * w] == plane[start + 2 * w..end] {
+                        continue;
+                    }
+                }
+                active[c] = row;
                 source = row;
             }
-            sources[row] = source;
-            if repeated {
+            *source_slot = source;
+            components[row] = active;
+            if source != row {
                 if !row.is_multiple_of(SLICE_ROWS) {
                     prediction[row] = (1 << BANDS) - 1;
                 }
                 continue;
             }
             for c in 0..3 {
+                if active[c] != row {
+                    continue;
+                }
                 let w = WIDTHS[c];
                 let offset = positions[c];
                 transform::forward(
@@ -252,15 +260,25 @@ impl Encoder {
                 );
             }
             for (b, shape) in LAYOUT.iter().enumerate() {
-                let pos = positions[b % 3] + shape.pos;
+                let c = b % 3;
+                if active[c] != row {
+                    // Keep each component's original groups and costs. A
+                    // moving luma plane need not recompute unchanged chroma.
+                    self.rows[row].costs[b] = self.rows[active[c]].costs[b];
+                    if !row.is_multiple_of(SLICE_ROWS) {
+                        prediction[row] |= 1 << b;
+                    }
+                    continue;
+                }
+                let pos = positions[c] + shape.pos;
                 let range = row * GROUPS + shape.start..row * GROUPS + shape.end;
-                cost.costs[b] = classify(
+                self.rows[row].costs[b] = classify(
                     &self.work[pos..][..shape.width],
                     &mut self.groups[range.clone()],
                     &mut self.widths[range.clone()],
                 );
                 if !row.is_multiple_of(SLICE_ROWS) {
-                    let above = sources[row - 1] * GROUPS;
+                    let above = above[c] * GROUPS;
                     if self.widths[range] == self.widths[above + shape.start..above + shape.end] {
                         prediction[row] |= 1 << b;
                     }
@@ -356,8 +374,14 @@ impl Encoder {
             let mut cursor = PRECINCT_HEADER;
             for (start, end) in PACKETS {
                 let sizes = row.packet(start, end, coding);
-                cursor +=
-                    self.write_packet(source, start, end, sizes, coding, &mut precinct[cursor..]);
+                cursor += self.write_packet(
+                    components[i],
+                    start,
+                    end,
+                    sizes,
+                    coding,
+                    &mut precinct[cursor..],
+                );
             }
             debug_assert_eq!(cursor, used);
             position += len;
@@ -368,7 +392,7 @@ impl Encoder {
 
     fn write_packet(
         &self,
-        row: usize,
+        components: [usize; 3],
         start: usize,
         end: usize,
         sizes: [usize; 3],
@@ -386,6 +410,7 @@ impl Encoder {
         for (offset, shape) in LAYOUT[start..end].iter().enumerate() {
             let t = coding.quant.truncation(start + offset);
             let vertical = coding.vertical & (1 << (start + offset)) != 0;
+            let row = components[(start + offset) % 3];
             let range = row * GROUPS + shape.start..row * GROUPS + shape.end;
             for (magnitudes, groups) in self.widths[range.clone()]
                 .chunks(8)
