@@ -146,6 +146,33 @@ where
     Ok(u64::try_from(last_ready.duration_since(started).as_nanos()).unwrap_or(u64::MAX))
 }
 
+// Keep one repair mode for the entire picture. Every candidate must fit
+// the actual per-strip wire cost for this viewer, including authentication.
+#[cfg(feature = "jpegxs")]
+fn select_studio_fec(
+    base: FecMode,
+    allow_stronger: bool,
+    loss: u16,
+    jitter_us: u16,
+    feedback_age: Option<Duration>,
+    check: impl Fn(FecMode) -> Result<()>,
+) -> Result<FecMode> {
+    let stronger = FecMode::BurstXor {
+        group_size: protocol::BurstGroupSize::G4,
+        interleaved: true,
+    };
+    if allow_stronger
+        && loss >= 10
+        && jitter_us < 8_333
+        && feedback_age.is_some_and(|age| age <= Duration::from_millis(250))
+        && check(stronger).is_ok()
+    {
+        return Ok(stronger);
+    }
+    check(base)?;
+    Ok(base)
+}
+
 #[cfg(feature = "jpegxs")]
 fn studio_bytes(total: usize, id: u8) -> Result<usize> {
     let g = geometry::strip_geom(GeometryId::EvenRowBoundaries, id)?;
@@ -376,6 +403,8 @@ pub struct Sender {
     studio_target: Option<usize>,
     #[cfg(feature = "jpegxs")]
     studio_window: Option<media_tx::BurstWindow>,
+    #[cfg(feature = "jpegxs")]
+    studio_backoff: bool,
     #[cfg(feature = "jpegxs")]
     fps: (u16, u16),
     fec: FecMode,
@@ -708,6 +737,8 @@ impl Sender {
             #[cfg(feature = "jpegxs")]
             studio_window: None,
             #[cfg(feature = "jpegxs")]
+            studio_backoff: false,
+            #[cfg(feature = "jpegxs")]
             fps: (cfg.fps_num, cfg.fps_den),
             fec: effective_fec(cfg.fec, agreed_caps),
             base_fec: effective_fec(cfg.fec, agreed_caps),
@@ -815,11 +846,13 @@ impl Sender {
 
     #[cfg(feature = "jpegxs")]
     pub(crate) fn emit_studio(&mut self, picture: &StudioPicture, pts: u32) -> Result<bool> {
-        let mut wire = 0;
-        for &size in &picture.sizes {
-            wire += media_tx::strip_wire_bytes(&self.tx_cfg, size, self.fec, self.ip_udp_overhead)?;
-        }
-        self.check_studio_wire(wire)?;
+        self.fec = self.studio_fec(|fec| {
+            let mut wire = 0;
+            for &size in &picture.sizes {
+                wire += media_tx::strip_wire_bytes(&self.tx_cfg, size, fec, self.ip_udp_overhead)?;
+            }
+            self.check_studio_wire(wire)
+        })?;
         let fid = self.frame_id;
         self.frame_id = fid.wrapping_add(1);
         // For a single five-datagram burst, target six columns even in
@@ -1035,6 +1068,18 @@ impl Sender {
         self.check_studio_budget(bytes_per_frame, self.base_fec)?;
         self.studio_target = Some(bytes_per_frame);
         Ok(())
+    }
+
+    #[cfg(feature = "jpegxs")]
+    fn studio_fec(&self, check: impl Fn(FecMode) -> Result<()>) -> Result<FecMode> {
+        select_studio_fec(
+            self.base_fec,
+            self.burst_fec_negotiated && !self.studio_backoff,
+            self.stats.last_loss_permille,
+            self.stats.last_jitter_us,
+            self.feedback_at.map(|when| when.elapsed()),
+            check,
+        )
     }
 
     #[cfg(feature = "jpegxs")]
@@ -1307,20 +1352,7 @@ impl Sender {
         }
         #[cfg(feature = "jpegxs")]
         if let Some(target) = self.studio_target {
-            let stronger = FecMode::BurstXor {
-                group_size: protocol::BurstGroupSize::G4,
-                interleaved: true,
-            };
-            self.fec = if self.burst_fec_negotiated
-                && self.stats.last_loss_permille >= 10
-                && self.stats.last_jitter_us < 8_333
-                && self.check_studio_budget(target, stronger).is_ok()
-            {
-                stronger
-            } else {
-                self.base_fec
-            };
-            self.check_studio_budget(target, self.fec)?;
+            self.fec = self.studio_fec(|mode| self.check_studio_budget(target, mode))?;
         }
         let fid = self.frame_id;
         // Never reuse a wire picture ID after a partial send.
@@ -1781,6 +1813,10 @@ impl Sender {
             self.repaired_strips = fb.repaired_mask.count_ones();
             self.stats.last_loss_permille = fb.loss_permille;
             self.stats.last_jitter_us = fb.rx_jitter_us;
+            #[cfg(feature = "jpegxs")]
+            {
+                self.studio_backoff = fb.fec_hint == protocol::FecHint::Backoff as u8;
+            }
             // An XOR hint never downgrades the configured repair mode.
             if fb.fec_hint == protocol::FecHint::BurstInterleaved as u8
                 && self.burst_fec_negotiated
@@ -1850,6 +1886,62 @@ fn _status_anchor(_: Status) {}
 #[cfg(test)]
 mod tests {
     use super::negotiated_rate_mbps;
+
+    #[cfg(feature = "jpegxs")]
+    #[test]
+    fn studio_feedback_respects_actual_strip_sizes_age_and_link_budget() {
+        use super::{FecMode, Sender, media_tx, protocol, select_studio_fec, studio_bytes};
+        use std::time::Duration;
+        let g4 = FecMode::BurstXor {
+            group_size: protocol::BurstGroupSize::G4,
+            interleaved: true,
+        };
+        let g8 = FecMode::BurstXor {
+            group_size: protocol::BurstGroupSize::G8,
+            interleaved: true,
+        };
+        let cfg = media_tx::Config {
+            profile: protocol::CodecProfile::JpegXs422 as u8,
+            strip_count: 9,
+            flags: protocol::flags::AUTH | protocol::flags::ENCRYPTED,
+            ..Default::default()
+        };
+        let low: [usize; 9] = std::array::from_fn(|i| studio_bytes(225_000, i as u8).unwrap());
+        let high: [usize; 9] = std::array::from_fn(|i| studio_bytes(250_000, i as u8).unwrap());
+        let choose = |sizes: [usize; 9], limit, allowed, loss, jitter, age| {
+            select_studio_fec(g8, allowed, loss, jitter, age, |mode| {
+                let mut wire = 0;
+                for size in sizes {
+                    wire += media_tx::strip_wire_bytes(&cfg, size, mode, 28)?;
+                }
+                Sender::check_studio_rate(wire, Some(limit))
+            })
+        };
+        let fresh = Some(Duration::from_millis(250));
+        assert_eq!(choose(low, 150, true, 10, 8332, fresh).unwrap(), g4);
+        assert_eq!(choose(low, 140, true, 10, 8332, fresh).unwrap(), g8);
+        assert!(choose(low, 130, true, 10, 8332, fresh).is_err());
+        assert_eq!(choose(high, 150, true, 10, 8332, fresh).unwrap(), g8);
+        assert_eq!(choose(low, 150, false, 10, 8332, fresh).unwrap(), g8);
+        assert_eq!(choose(low, 150, true, 9, 8332, fresh).unwrap(), g8);
+        assert_eq!(choose(low, 150, true, 10, 8333, fresh).unwrap(), g8);
+        assert_eq!(choose(low, 150, true, 10, 1, None).unwrap(), g8);
+        assert_eq!(
+            choose(low, 150, true, 10, 1, Some(Duration::from_millis(251))).unwrap(),
+            g8
+        );
+        // The same payload can occupy more packets at a strip boundary.
+        let mut split = low;
+        split[0] += 2400;
+        split[1] -= 2400;
+        let rate = |sizes: [usize; 9]| {
+            sizes
+                .iter()
+                .map(|&n| media_tx::strip_wire_bytes(&cfg, n, g4, 28).unwrap())
+                .sum::<usize>()
+        };
+        assert_ne!(rate(low), rate(split));
+    }
 
     #[test]
     fn packet_wakes_never_advance_the_wire_schedule() {

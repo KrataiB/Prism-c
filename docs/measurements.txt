@@ -224,6 +224,87 @@ The eight-picture UDP fidelity gate remains a separate requirement.
   https://github.com/KrataiB/Prism-c/actions/runs/51554464094
   https://github.com/KrataiB/Prism-c/actions/runs/51554455218
 
+Native row reuse, same-runner comparisons
+-----------------------------------------
+
+Baseline  65642a9b0d9bf0b8cc5fe69f20c97b3f84584d3a
+Candidate fd61e0ade346f7360da428c206dcd330d920e1bd
+
+On 10,800 measured pictures at baseline with default 1,390-byte fragments
+and 2,500 Mbps pacing, i422 delivered 10,671 with 348 misses and NV12
+delivered 10,697 with 335 misses. Both failed TDL on moving bars.
+
+  i422  https://github.com/KrataiB/Prism-c/actions/runs/51555154496
+  NV12  https://github.com/KrataiB/Prism-c/actions/runs/51555149208
+
+Separate paired runs used the same default fragment size and pacing.
+Each job ran eight pairs of 600 frames in alternating order. The two
+binaries each measured 669,552 bytes after strip. Every picture delivered
+was compared byte for byte with its original. The following are medians
+of each revision's eight trials, with delivery summed over 4,800 frames.
+
+  Format     Scene    Build   Received    p50     p95     p99   CPU   MiB
+  i422       bars     base        4717  7.087  13.647  15.642  .782  57.86
+                      new         4787  4.889  10.267  12.123  .559  56.56
+  i422       detail   base        4543  9.773  15.479  16.761 1.018  58.80
+                      new         4737  7.843  13.426  16.176  .842  58.57
+  NV12       bars     base        4728  6.777  12.762  15.322  .715  46.56
+                      new         4793  5.049   9.583  11.034  .563  43.95
+  NV12       detail   base        4659  7.769  14.249  16.664  .868  47.98
+                      new         4737  6.031  12.914  15.484  .662  46.77
+
+  Format / scene   Lower p99  Lower CPU  Lower RSS    Failed T/D/L trials
+                                                      base       new
+  i422 bars            8/8        8/8       3/8       8/8/8      5/8/0
+  i422 detail          6/8        8/8       4/8       8/8/8      8/8/8
+  NV12 bars            8/8        8/8       5/8       8/8/7      4/7/0
+  NV12 detail          5/8        8/8       5/8       8/8/7      8/8/5
+
+  i422 bars    https://github.com/KrataiB/Prism-c/actions/runs/51556209701
+  i422 detail  https://github.com/KrataiB/Prism-c/actions/runs/51556222195
+  NV12 bars    https://github.com/KrataiB/Prism-c/actions/runs/51556227705
+  NV12 detail  https://github.com/KrataiB/Prism-c/actions/runs/51556216170
+
+The candidate failed a Clippy check on the test's iterator syntax.
+75bf2cd2bc4d519f1f03328af4be8cae2dab7e60 fixed that check. The
+latter revision ran a 600-frame loopback width sweep in both orders.
+
+  Width    i422 bars              NV12 detail
+           Received   Failures    Received   Failures
+   1390    598 / 599   TD / TD    599 / 599   TD / TD
+   1432    600 / 599    D / TD    598 / 600   TD / pass
+   4028    600 / 600    D / D     597 / 598   TD / TD
+   8932    599 / 600   TD / D     598 / 598   TD / TD
+
+At 1,390 bytes, combined CPU on i422 bars measured 0.511 and 0.434
+cores. At 4,028 it measured 0.253 and 0.263. The latter setting still
+missed four scheduled deadlines across the two trials. No physical
+MTU, sustainable LAN rate or benefit on arbitrary inputs was established.
+
+  i422 bars    https://github.com/KrataiB/Prism-c/actions/runs/51556672008
+  NV12 detail  https://github.com/KrataiB/Prism-c/actions/runs/51556677548
+
+Studio High through the SDK
+---------------------------
+
+Revision 7fa797e8f7686f182d4583c946f34430f4879d63 passed independent
+SVT pixel comparisons on all 24 codestreams. The separate UDP test used
+four moving detail frames per budget. PSNR passed and SSIM-Y failed.
+
+  Coded bytes   Minimum PSNR Y / U / V dB   Minimum SSIM-Y
+      225,000         43.65  43.13  42.54         0.974689
+      250,000         44.14  43.64  43.11         0.976479
+
+Two 600-picture timing diagnostics failed TDL. The 225,000-byte bars
+trial delivered 599 with 12 misses and p50/p95/p99 of 6.215/9.918/18.935.
+The 250,000-byte detail trial delivered 598 with 12 misses and
+8.810/11.831/15.049. They used different inputs and budgets.
+
+  SVT       https://github.com/KrataiB/Prism-c/actions/runs/51557328470
+  Fidelity  https://github.com/KrataiB/Prism-c/actions/runs/51557341683
+  Bars      https://github.com/KrataiB/Prism-c/actions/runs/51557354183
+  Detail    https://github.com/KrataiB/Prism-c/actions/runs/51557347187
+
 Record for the next decision
 -----------------------------
 

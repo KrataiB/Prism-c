@@ -85,6 +85,12 @@ than the synthetic scenes on the intended cameras before deployment.
 Publisher::send_studio estimates detail on sampled rows and redistributes
 the same total coded bytes across strips. This can change the fragment and
 parity counts above. Each session checks its actual wire cost before sending.
+Studio checks the cost of G4 interleaved XOR independently for each
+viewer when burst support is negotiated. It requires feedback at most
+250 ms old, loss of at least 10 per thousand, jitter below 8,333 us and
+no backoff request. It uses the base mode if the stronger repair cannot
+fit the smaller of the session pacing rate and 150 Mbps. The mode stays
+fixed for one picture. Compare the observed rate during loss trials.
 The publisher replaces a 4x4 block with its rounded mean only when all
 samples are within three code values of each other. This lossy step applies
 to private copies of all three planes in Main. High filters only chroma,

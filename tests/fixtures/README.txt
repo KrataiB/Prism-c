@@ -182,3 +182,8 @@ Both the sizing pass and emitted bytes must match the full block codec.
 The T4 fixture repeats identical samples with decimal and predictive
 tags before an ineligible decimal run. Identical two-bit residual bytes
 in a second vector must increment each row's samples from 1 through 6.
+
+Studio feedback tests hold the G8 base constant and exercise G4 selection
+at the 250 ms age, 10 per thousand loss and 8,333 us jitter boundaries.
+Moving 2,400 bytes across a strip boundary changes the repair cost with
+the same total. The larger profile must respect the same 150 Mbps cap.

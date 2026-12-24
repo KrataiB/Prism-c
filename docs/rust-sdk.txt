@@ -103,6 +103,11 @@ Publish program and preview
    Shorter pictures have less protection. Multiple losses in one XOR
    group can still prevent recovery. The default remains off.
 
+   Independently, both push and subscription Studio senders can increase
+   the repair rate to G4 for one picture after recent loss feedback.
+   Each viewer must have negotiated burst support and have enough link
+   budget for the extra datagrams. See production.txt for the thresholds.
+
 3. For Live, choose prism_hw::LiveEncoderConfig::Avc, Hevc or Preview.
    Use preset.codec() and copy width, height, fps_num and fps_den from
    preset.format() to both configs. The format is limited-range BT.709

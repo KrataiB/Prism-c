@@ -176,6 +176,7 @@ jobs:
             codec::studio_reference::studio_repeated_slices_match_independent_inverse_lifting \
             workers::tests::blocked_jobs_wake_distinct_workers_and_shutdown_drains_the_queue \
             sender::tests::studio_starts_long_jobs_early_and_keeps_the_top_strip_first \
+            sender::tests::studio_feedback_respects_actual_strip_sizes_age_and_link_budget \
             sender::tests::studio_input_storage_is_reused_without_mutating_the_source \
             sender::tests::viewers_share_ready_strips_and_wake_on_an_aborted_picture \
             tests::sdk_end_to_end_jpegxs_parallel_loopback \
