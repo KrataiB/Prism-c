@@ -6,7 +6,7 @@ use super::{
     pictures, reference, split_pictures, thread, tool,
 };
 use prism_platform::discovery::{SourceBrowser, advertise_source_on_interface};
-use prism_sdk::{AudioCodec, Tally};
+use prism_sdk::{AudioCodec, FrameTiming, MediaCadence, Tally};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -125,8 +125,16 @@ fn wait_tally(publisher: &Publisher, expected: Tally) {
     }
 }
 
-fn send(publisher: &mut Publisher, viewers: &mut [Monitor], mode: Mode, bytes: &[u8], pts: u32) {
-    let audio: Arc<[u8]> = vec![0; if mode == Mode::Preview { 6400 } else { 3200 }].into();
+fn send(
+    publisher: &mut Publisher,
+    viewers: &mut [Monitor],
+    mode: Mode,
+    bytes: &[u8],
+    timing: FrameTiming,
+) {
+    let pts = timing.pts_90khz;
+    let audio: Arc<[u8]> = vec![0; timing.audio_frames as usize * 4].into();
+    assert_eq!(audio.len(), if mode == Mode::Preview { 6400 } else { 3200 });
     let idr = annexb::inspect_live(bytes, mode == Mode::Hevc).unwrap();
     if viewers.iter().any(|v| v.count == 0) {
         assert!(idr);
@@ -205,6 +213,10 @@ fn discovered_program_and_preview_survive_a_live_viewer_change() {
     )];
     wait_tally(&main, PROGRAM);
     wait_tally(&preview, PREVIEW);
+    // The 90 kHz clock wraps exactly as the backup goes on air.
+    let origin = u32::MAX - 44_999;
+    let high_clock = MediaCadence::new(60, 1, 48_000, origin).unwrap();
+    let low_clock = MediaCadence::new(30, 1, 48_000, origin).unwrap();
     for (index, &bytes) in main_units.iter().enumerate() {
         if index == 20 {
             // Join on the second independent GOP without stopping either feed.
@@ -233,15 +245,22 @@ fn discovered_program_and_preview_survive_a_live_viewer_change() {
             assert_eq!(main.tally(), PROGRAM);
             assert_eq!(preview.tally(), PREVIEW);
         }
-        let pts = (index as u32) * 1500;
-        send(&mut main, &mut program, Mode::Hevc, bytes, pts);
+        let high = high_clock.at(index as u64).unwrap();
+        if index == 30 {
+            assert_eq!(high.pts_90khz, 0);
+            assert_eq!(high.audio_start, 24_000);
+        }
+        send(&mut main, &mut program, Mode::Hevc, bytes, high);
         if index.is_multiple_of(2) {
+            let low = low_clock.at((index / 2) as u64).unwrap();
+            assert_eq!(low.pts_90khz, high.pts_90khz);
+            assert_eq!(low.audio_start, high.audio_start);
             send(
                 &mut preview,
                 &mut monitor,
                 Mode::Preview,
                 low_units[index / 2],
-                pts,
+                low,
             );
         }
     }

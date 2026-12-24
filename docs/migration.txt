@@ -86,6 +86,12 @@ source. Existing bars remain available through synthetic_1080p. The timing
 workflow records scene, link_mbps and pacing_mbps on every trial. Keep
 older trace summaries separate from the expanded comparison format.
 
+MediaCadence::new(fps_num, fps_den, sample_rate, start_pts) is optional.
+Call at(capture_index) for a FrameTiming with offset, pts_90khz, audio_start
+and audio_frames. Existing send and receive methods keep explicit PTS.
+Use the source index including skipped captures. The helper does not change
+negotiation or add fractional frame rates to fixed-rate presets.
+
 A continuous codec session can span a 32-bit PTS wrap. VideoToolbox and
 Media Foundation encoders now check the returned sample time. Linux Live
 requires copied V4L2 capture timestamps for both directions. Run the

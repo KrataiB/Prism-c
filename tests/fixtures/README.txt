@@ -159,7 +159,11 @@ The Ubuntu switcher test derives a 640x360p30 preview from even frames
 of the 41-picture 1080p60 input. It publishes x265 program and x264 preview
 on separate loopback listeners and resolves each with mDNS. A backup
 monitor subscribes at program frame 20, takes program at frame 30 and
-continues after the first subscriber closes. The test checks both Tally
+continues after the first subscriber closes. The origin is 2^32 - 45000
+ticks. Both renditions wrap to zero at the takeover, with audio sample
+frame 24000. The cadence tests check the first five intervals at 60000/1001
+fps and positions at 1001 seconds and 72 hours using integer arithmetic.
+The test checks both Tally
 buses, per-session numbering, the shared 90 kHz timeline, 48 kHz stereo
 silence, metadata, each encoded access unit and the independent FFmpeg
 decode of the remaining program and preview. It uses acknowledgements

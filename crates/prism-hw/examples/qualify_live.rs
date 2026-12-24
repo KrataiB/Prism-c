@@ -3,8 +3,8 @@
 use prism_hw::{LiveEncoder, LiveEncoderConfig as Mode};
 use prism_platform::process::{cpu_time_us, peak_rss_bytes};
 use prism_sdk::{
-    AudioCodec, CodecKind, FrameBuffer, KeyIdentity, Publisher, SdkError, StreamConfig,
-    Subscription, Tally, VideoFrame, parse_public_key_hex,
+    AudioCodec, CodecKind, FrameBuffer, KeyIdentity, MediaCadence, Publisher, SdkError,
+    StreamConfig, Subscription, Tally, VideoFrame, parse_public_key_hex,
 };
 use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
@@ -47,6 +47,7 @@ struct Trial {
     mode: Option<Mode>,
     codec: CodecKind,
     fps: u32,
+    cadence: MediaCadence,
     count: u32,
     address: SocketAddr,
     loss: f64,
@@ -96,10 +97,6 @@ impl Trial {
             }
         }
         Ok(cfg)
-    }
-
-    fn pts(self, id: u32) -> u32 {
-        id.wrapping_mul(90_000 / self.fps)
     }
 
     fn send(self, root: &Path, viewers: usize, trace: &mut impl Write) -> Result<()> {
@@ -187,7 +184,7 @@ impl Trial {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(publisher.send_metadata(b"prism-live")?, viewers);
-        let silence: Arc<[u8]> = vec![0; 192_000 / self.fps as usize].into();
+        let silence: Arc<[u8]> = vec![0; self.cadence.at(0)?.audio_frames as usize * 4].into();
         let mut cpu = 0;
         let mut rss = 0;
         let coarse = env::var_os("PRISM_COARSE_TIMING").is_some();
@@ -195,8 +192,8 @@ impl Trial {
         let start = Instant::now();
         let mut previous = vec![(0, 0, 0); viewers];
         for id in 0..self.count {
-            let due =
-                start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / u64::from(self.fps));
+            let timing = self.cadence.at(u64::from(id))?;
+            let due = start + timing.offset;
             let busy = due.elapsed().as_nanos();
             if spin {
                 // Diagnostic upper bound on timer accuracy. Charge all CPU time.
@@ -214,7 +211,7 @@ impl Trial {
             }
             let late = due.elapsed().as_nanos();
             let at = timestamp();
-            let pts = self.pts(id);
+            let pts = timing.pts_90khz;
             let slot = id as usize % 2;
             let t0 = Instant::now();
             let encode = if let Some(enc) = &mut encoder {
@@ -377,7 +374,8 @@ impl Trial {
             let video_ready = Instant::now();
             let at = timestamp();
             assert!(id < self.count);
-            assert_eq!(pts, self.pts(id));
+            let expected = self.cadence.at(u64::from(id))?;
+            assert_eq!(pts, expected.pts_90khz);
             let sound = if audio_wait_ms == 0 {
                 rx.pop_timed_audio_for(pts, 0)
             } else {
@@ -395,7 +393,7 @@ impl Trial {
                 |(audio, ready)| {
                     assert_eq!(audio.pts_90khz, pts);
                     assert_eq!(audio.codec, AudioCodec::Lpcm16);
-                    assert_eq!(audio.data.len(), 192_000 / self.fps as usize);
+                    assert_eq!(audio.data.len(), expected.audio_frames as usize * 4);
                     assert!(audio.data.iter().all(|&sample| sample == 0));
                     if ready > video_ready {
                         let late =
@@ -464,10 +462,12 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "studio"))]
         None => unreachable!(),
     };
+    let fps = mode.map_or(60, |v| v.format().fps_num);
     let trial = Trial {
         mode,
         codec,
-        fps: mode.map_or(60, |v| u32::from(v.format().fps_num)),
+        fps: u32::from(fps),
+        cadence: MediaCadence::new(fps, 1, 48_000, 0)?,
         count: count.parse()?,
         address: addr.parse()?,
         loss: loss.parse()?,

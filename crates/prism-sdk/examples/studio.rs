@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use prism_sdk::{
-    AudioCodec, CodecKind, FramePolicy, JpegXsConfig, KeyIdentity, Publisher, StreamConfig,
-    Subscription, Tally, VideoFrame,
+    AudioCodec, CodecKind, FramePolicy, JpegXsConfig, KeyIdentity, MediaCadence, Publisher,
+    StreamConfig, Subscription, Tally, VideoFrame,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -73,9 +73,12 @@ fn main() -> Result<()> {
         thread::sleep(Duration::from_millis(2));
     }
 
-    let picture = VideoFrame::synthetic_1080p(1);
+    let clock = MediaCadence::new(60, 1, 48_000, 0)?;
+    let timing = clock.at(1)?;
+    let mut picture = VideoFrame::synthetic_1080p(1);
+    picture.pts_90khz = timing.pts_90khz;
     // At 60 fps one picture spans 800 stereo samples at 48 kHz.
-    let silence: Arc<[u8]> = vec![0; 800 * 2 * 2].into();
+    let silence: Arc<[u8]> = vec![0; timing.audio_frames as usize * 2 * 2].into();
     let count = viewers.len();
     if publisher.send_metadata(b"Camera 1")? != count
         || publisher.send_audio(AudioCodec::Lpcm16, picture.pts_90khz, silence)? != count

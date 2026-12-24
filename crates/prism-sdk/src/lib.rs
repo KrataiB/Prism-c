@@ -45,6 +45,7 @@
 #[path = "../tests/support/studio_scene.rs"]
 mod studio_scene;
 
+mod cadence;
 pub mod codec;
 #[cfg(feature = "discovery")]
 pub use prism_platform::discovery;
@@ -62,6 +63,7 @@ pub mod sender;
 #[cfg(any(feature = "jpegxs", test))]
 mod workers;
 
+pub use cadence::{FrameTiming, MediaCadence};
 #[cfg(feature = "jpegxs")]
 pub use codec::JpegXsCodec;
 pub use codec::{ExternalCodec, LosslessAdapter, RawCodec, VideoCodec};
