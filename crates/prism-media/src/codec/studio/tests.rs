@@ -564,3 +564,26 @@ fn high_component_and_slice_reuse_preserves_changes_at_both_filter_edges() {
         }
     }
 }
+
+#[test]
+fn high_trial_observes_every_precinct_without_changing_default_bytes() {
+    use super::HighEncoder;
+    let mut encoder = HighEncoder::default();
+    let y: Vec<_> = (0..1920 * 128).map(|i| (i % 1920 / 64) as u8).collect();
+    let uv = vec![128; 960 * 128];
+    let input: [&[u8]; 3] = [&y, &uv, &uv];
+    let original = encoder.encode(input, 128, 27_000).unwrap();
+    let mut seen = [[0; 30]; 32];
+    let trial = encoder
+        .encode_trial(input, 128, 27_000, &super::high::GAIN, |row, band, line| {
+            seen[row][band] += line.len();
+        })
+        .unwrap();
+    assert_eq!(trial, original);
+    // 4 source rows x 1920 luma + two half-width chroma components.
+    assert!(seen.iter().all(|row| row.iter().sum::<usize>() == 15_360));
+    assert!(
+        seen.iter()
+            .all(|row| row[0] == 60 && row[1] == 30 && row[27] == 1920)
+    );
+}

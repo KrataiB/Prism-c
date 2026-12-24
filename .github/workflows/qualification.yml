@@ -123,10 +123,11 @@ jobs:
         run: |
           log=$(mktemp "$RUNNER_TEMP/high-study.XXXXXXXX")
           trap 'rm -f -- "$log"' EXIT
-          cargo test --release --locked -p prism-sdk --features jpegxs --lib compare_high_gains -- \
-            --ignored --color never --show-output | tee "$log"
-          python3 -I tools/require-tests.py < "$log" codec::studio_reference::compare_high_gains
-          grep '^high ' "$log" >> "$GITHUB_STEP_SUMMARY"
+          cargo test --release --locked -p prism-sdk --features jpegxs --lib compare_high_ -- \
+            --ignored --color never --show-output --test-threads=1 | tee "$log"
+          python3 -I tools/require-tests.py < "$log" codec::studio_reference::compare_high_gains \
+            codec::studio_reference::conditioning::compare_high_conditioning
+          grep -E '^(high|tune) ' "$log" >> "$GITHUB_STEP_SUMMARY"
       - name: Compare optional VideoToolbox scheduling and coding properties
         if: inputs.experiment == 'vt-study'
         env:

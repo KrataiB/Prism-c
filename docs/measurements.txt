@@ -305,6 +305,83 @@ The 250,000-byte detail trial delivered 598 with 12 misses and
   Bars      https://github.com/KrataiB/Prism-c/actions/runs/51557354183
   Detail    https://github.com/KrataiB/Prism-c/actions/runs/51557347187
 
+Per-viewer repair and packet accounting
+---------------------------------------
+
+Revision 50636052bd52b0f25317c6f152d7a7f1f362a50a
+Studio225 bars, 600 pictures per row, 1,390-byte fragments. First block
+used the loss sweep. Second block alternated clean and burst trials on
+one host. Affected counts sender drops after warmup or packets changed
+by the relay including warmup. Fixed repairs are interleaved G8. Fresh
+feedback can select G4 if it fits. Spread reorders packets across strips.
+
+  Trial          Order   Affected Recv  Miss Repair IP Mbps  Fail
+  clean          normal      0   600      3      0  130.98    D
+  0.1%           normal     86   600     17     79  131.00    DL
+  0.5%           normal    550   589     20    434  131.47    TDM
+  1.0%           normal   1128   564     40    819  133.17    TDM
+  3.0%           normal   3714   427    178   1534  143.23    TDM
+  5.0%           normal   6206   253    349   1265  144.28    TDM
+  burst          normal   1400   392    228     29  131.62    TDLM
+  reorder        normal   7631   598      9   4156  144.28    TD
+  jitter         normal  144698   598     15    396  136.61    TDL
+  audio-reorder  normal    720   598     11      0  131.07    TD
+  audio-jitter   normal     72   600      4      0  130.98    DA
+
+  clean          normal      0   600      0      0  130.98    -
+  burst          normal   1405   388    276     35  132.09    TDLAM
+  clean          spread      0   598     32      0  131.07    TDL
+  burst          spread   1435   598     21    507  134.97    TDL
+  clean          spread      0   599     27      0  131.09    TDL
+  burst          spread   1435   598      8    510  135.17    TD
+  clean          normal      0   600     12      0  130.98    DL
+  burst          normal   1395   386    222     20  131.42    TDLM
+
+During the burst runs, spreading delivered 1,196 of 1,200 pictures versus
+774 of 1,200 in the ordinary order. All four impaired runs still missed
+deadlines. Reordering alone triggered extra repairs. The 22 ms audio
+delay left 60 blocks unavailable within the wait window.
+
+  Loss     https://github.com/KrataiB/Prism-c/actions/runs/51558010108
+  Burst    https://github.com/KrataiB/Prism-c/actions/runs/51558016648
+
+On the same revision a 10,800-picture Native i422 bars gate with 4,028-byte
+fragments delivered 10,763 at 59.793 fps. The SDK measured 4.795/7.101/11.327
+ms with 0.437 cores and 59.06 MiB peak. Scheduled p99 reached 17.470 ms.
+157 pictures missed their deadline. Throughput and deadlines failed.
+
+  i422     https://github.com/KrataiB/Prism-c/actions/runs/51558023480
+
+Revision b1741a7e4d115fca1b415432e4a1352e4e97093b
+The first eight rows are four simultaneous subscriptions to each main
+rendition. The final three rows are one-to-one diagnostics. All use 600
+bars pictures and 1,390-byte fragments. Path IDs start at zero. Jitter
+is the maximum per path in microseconds. The aggregate IP rates are
+524.3 Mbps for the Studio publisher and 247.3 Mbps for the AVC publisher.
+
+  Mode       Buffer  ID Recv Miss  Pkts  Jitr   Mbps   p50   p95   p99 Fail
+  studio225  packed   0  598   33 115857  2789 131.05 10.74 15.76 21.33 TDL
+  studio225  packed   1  597   33 115876  2682 131.07 10.84 15.83 20.47 TDL
+  studio225  packed   2  596   29 115914  2791 131.11 10.72 15.11 20.45 TDL
+  studio225  packed   3  598   31 115876  2692 131.07 10.87 15.71 20.89 TDL
+  avc        packed   0  599  600  53088 11275  61.81 20.78 40.08 56.02 TDLA
+  avc        packed   1  599  600  53088 11501  61.81 21.26 41.81 60.90 TDLA
+  avc        packed   2  599  600  53088 11461  61.81 21.70 42.98 61.70 TDLA
+  avc        packed   3  599  600  53088 11512  61.81 23.02 45.51 60.47 TDLA
+  avc        packed   0  600  107  53040  4988  61.76 14.21 19.84 26.88 DL
+  avc        surface  0  600  417  53040  5454  61.76 18.18 21.59 25.63 DL
+  hevc       packed   0  600   40  39000  5544  45.46 10.72 15.75 29.00 DL
+
+The single-viewer AVC surface sample used 0.15 cores and 65.5 MiB versus
+0.21 cores and 78.7 MiB for packed input and output. Encoding took longer
+in the surface run on a different machine. No causal conclusion follows.
+
+  Studio x4   https://github.com/KrataiB/Prism-c/actions/runs/51558976749
+  AVC x4      https://github.com/KrataiB/Prism-c/actions/runs/51558982031
+  AVC         https://github.com/KrataiB/Prism-c/actions/runs/51558987756
+  Surface     https://github.com/KrataiB/Prism-c/actions/runs/51558992694
+  HEVC        https://github.com/KrataiB/Prism-c/actions/runs/51558999084
+
 Record for the next decision
 -----------------------------
 

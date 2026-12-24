@@ -24,5 +24,9 @@ prism-platform.workspace = true
 zeroize.workspace = true
 oxideav-jpegxs = { workspace = true, optional = true }
 
+[dev-dependencies]
+# The isolated Studio quality study adjusts wavelet lines before packing.
+prism = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

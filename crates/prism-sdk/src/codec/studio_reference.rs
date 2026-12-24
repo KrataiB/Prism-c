@@ -1,3 +1,5 @@
+mod conditioning;
+
 use super::{GeometryId, JpegXsCodec, VideoCodec, VideoFrame};
 use std::fs;
 use std::path::PathBuf;

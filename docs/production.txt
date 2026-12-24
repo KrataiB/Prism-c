@@ -179,6 +179,10 @@ workloads and lists failed gates across all five runs per profile.
                 Studio sender continues to use Main 422.10. Frontier lines
                 in the log explore gains on individual strips over a range
                 of bits per pixel. This diagnostic search is offline only.
+                The tune rows compare unchanged coefficients, clipping
+                near a bit-plane boundary and a two-pass search that
+                charges for magnitude and sign bits. These diagnostic
+                adjustments run in tests only.
   rate-study    Isolated Studio encoder comparison. Use the same scene
                 and metric at two motion offsets and both budgets. Compare
                 wavelet gain tables with and without luma smoothing.

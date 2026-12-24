@@ -157,6 +157,35 @@ impl HighEncoder {
         target: usize,
         gains: &[u8; BANDS],
     ) -> Result<Vec<u8>, Status> {
+        self.run::<REUSE>(planes, height, target, gains, |_, _, _| {})
+    }
+
+    /// Apply a test-only adjustment to one transformed line at a time.
+    /// Repeated rows are recomputed so every precinct reaches the callback.
+    ///
+    /// # Errors
+    /// Uses the same validation and budget bounds as [`Self::encode_with_gains`].
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn encode_trial(
+        &mut self,
+        planes: [&[u8]; 3],
+        height: u16,
+        target: usize,
+        gains: &[u8; BANDS],
+        adjust: impl FnMut(usize, usize, &mut [i32]),
+    ) -> Result<Vec<u8>, Status> {
+        self.run::<false>(planes, height, target, gains, adjust)
+    }
+
+    fn run<const REUSE: bool>(
+        &mut self,
+        planes: [&[u8]; 3],
+        height: u16,
+        target: usize,
+        gains: &[u8; BANDS],
+        mut adjust: impl FnMut(usize, usize, &mut [i32]),
+    ) -> Result<Vec<u8>, Status> {
         if !matches!(height, 16 | 128 | 136 | 144)
             || target > 250_000
             || gains.iter().any(|&v| v > 6)
@@ -218,8 +247,10 @@ impl HighEncoder {
                             ..cost
                         })
                     } else {
+                        let samples = &mut self.work[shape.pos..][..shape.width];
+                        adjust(row, band(line), samples);
                         classify(
-                            &self.work[shape.pos..][..shape.width],
+                            samples,
                             &mut self.groups[range.clone()],
                             &mut self.widths[range.clone()],
                         )

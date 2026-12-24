@@ -88,6 +88,11 @@ is 592.8 Mbps and their counters must remain separate.
 The paired comparison test uses eight alternating pairs with p50 lower
 by 1 ms, p95 unchanged and p99 higher by 1 ms. It also changes one
 workload field at a time and rejects missing or swapped runs.
+The High wavelet study scores frames zero and three against the original.
+A 128-row gradient in the media tests checks that every four-row precinct
+is visited and a no-op adjustment produces identical bytes. Groups
+[21,-21,21,-21] and [16,0,0,0] have different costs at truncation four.
+
 The macOS VideoToolbox hint study reuses the first two synthetic luma
 planes clamped to 16..235 with constant 128 chroma and consecutive PTS
 multiples of 1500. It submits 220 frames in each trial at 60 fps.
