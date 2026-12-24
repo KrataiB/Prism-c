@@ -209,6 +209,17 @@ workloads and lists failed gates across all five runs per profile.
                 same three in reverse order. Absolute and busy waits request
                 user-initiated scheduling on macOS. Busy waiting is a
                 diagnostic option and its CPU time counts in the result.
+  rollover      One clean Studio, Live or preview loopback. Start at a PTS
+                that wraps halfway through measurement. Request rekeys
+                after the first and third quarters, without pausing capture.
+                Require two confirmed transitions, matching audio at each
+                transition and at all three frames around wrap, and program
+                Tally at the end. Decode the first Live IDR after each
+                change with a fresh decoder. Report the request and first
+                decoded frame IDs (including warmup) and elapsed microseconds.
+                Apply the 80 ms recovery target to each transition. This job
+                enforces the rollover checks and reports normal timing gates
+                separately. It cannot qualify automatic rotation or a soak.
   sample        One performance trial reporting all failed gates.
   gate          Like sample, with a nonzero exit on any failed clean gate.
   hosted-codecs Independent AVC, HEVC and preview checks on virtual macOS
@@ -261,7 +272,7 @@ workloads and lists failed gates across all five runs per profile.
   soak-72h      One session, 15,552,000 main or 7,776,000 preview pictures.
 
 The hosted trials use the performance build unless comparing build profiles.
-The diagnostic trials report failed gates without failing the job. Only
+The diagnostic trials report failed timing gates without failing the job. Only
 gate and the dedicated lab enforce every clean timing threshold. The
 hosted-codecs, hosted-studio and quality experiments enforce their own
 media checks. See ../.github/workflows/qualification.yml for all inputs.

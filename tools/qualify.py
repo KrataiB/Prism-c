@@ -85,6 +85,12 @@ def rows(path, tag, summary, viewers=1, viewer=0):
             elif key == "S":
                 require(len(numbers) == 3, "invalid resource summary")
                 summary[tag] = numbers
+            elif key == "K":
+                events = summary.setdefault("K", [])
+                require(tag == "R" and "L" not in summary and len(events) < 2
+                        and len(numbers) == 3 and 0 <= numbers[0] < numbers[1] == previous
+                        and numbers[2] > 0, "invalid rotation record")
+                events.append(numbers)
             elif key == "L":
                 require(tag == "R" and key not in summary and len(numbers) == 4 and min(numbers) >= 0,
                         "invalid receiver counters")
@@ -115,6 +121,8 @@ def summarize(folder, options, *, viewer=0, source=None):
     sent = matched = late = repaired = total = dropped = jitter = 0
     publisher_bytes = 0
     media_packets = None
+    wrap = 120 + options.frames // 2
+    wrap_audio = 0
     sdk, scheduled, enc, dec, start_lag, between = (Counter() for _ in range(6))
     busy_lag, wake_lag = Counter(), Counter()
     first = last = schedule_start = last_video = last_output = None
@@ -160,6 +168,8 @@ def summarize(folder, options, *, viewer=0, source=None):
                 else:
                     audio[min(max_bucket, timing[0])] += 1
                     audio_lag[min(max_bucket, audio_wait)] += 1
+                    if options.rollover and abs(index - wrap) <= 1 and audio_wait == 0:
+                        wrap_audio += 1
             last_output = max(last_output or 0, end + audio_wait * 1000)
             elapsed = end - at
             require(elapsed >= -options.skew_us * 1000, "invalid clock alignment")
@@ -177,11 +187,13 @@ def summarize(folder, options, *, viewer=0, source=None):
             matched += 1
             late += int(playout * fps > 1_000_000_000)
     require(current is None and sent == options.frames + 120, "inconsistent endpoint traces")
+    require(options.rollover or "K" not in summary, "unexpected rotation record")
     require(last > first, "invalid trial duration")
     link, pacing = budget(options)
     metrics = dict(revision=getattr(options, "revision", os.environ["GITHUB_SHA"]), mode=options.mode,
                    profile=options.profile, streams=options.streams, viewers=options.viewers,
                    scene=options.scene, frame_path=options.frame_path, studio_interleaving=options.studio_interleaving,
+                   rollover=options.rollover,
                    fragment_bytes=options.fragment_bytes, link_mbps=link, pacing_mbps=pacing, loss=options.loss,
                    impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
                    path="loopback" if options.role == "both" else "lan",
@@ -239,9 +251,21 @@ def summarize(folder, options, *, viewer=0, source=None):
         "cpu": 0 < metrics["cpu_cores"] <= 1.5,
         "rotation": options.frames <= 24*3600*fps or rekeys > 0,
     }
+    if options.rollover:
+        events = summary.get("K", [])
+        metrics.update(rotation_us=[e[2] for e in events], rotation_frames=[e[:2] for e in events],
+                       wrap_audio_frames=wrap_audio)
+        checks["rollover"] = (
+            rekeys == len(events) == 2 and wrap_audio == 3
+            and 120 + options.frames // 4 <= events[0][0] < events[0][1] < wrap
+            and 120 + 3 * options.frames // 4 <= events[1][0] < events[1][1] < sent
+            and all(e[2] < 80_000 for e in events)
+        )
     metrics["failed_gates"] = [key for key, passed in checks.items() if not passed]
     print(json.dumps(metrics, sort_keys=True), flush=True)
-    return metrics["failed_gates"] if options.gate else []
+    if options.gate:
+        return metrics["failed_gates"]
+    return ["rollover"] if not checks.get("rollover", True) else []
 
 
 def wait(path, timeout=600):
@@ -333,6 +357,7 @@ def run(args, base, temp):
     env["PRISM_FRAME_PATH"] = args.frame_path
     env["PRISM_FRAGMENT_BYTES"] = str(args.fragment_bytes)
     env["PRISM_INTERLEAVE"] = "1" if args.studio_interleaving else "0"
+    env["PRISM_ROLLOVER"] = "1" if args.rollover else "0"
     relay = Impairment(args.impairment) if args.impairment else None
     if relay:
         env["PRISM_TEST_RELAY"] = str(relay.sock.getsockname()[1])
@@ -397,6 +422,7 @@ if __name__ == "__main__":
     parser.add_argument("--frame-path", choices=("packed", "surface"),
                         default=os.environ.get("PRISM_FRAME_PATH", "packed"))
     parser.add_argument("--studio-interleaving", action="store_true")
+    parser.add_argument("--rollover", action="store_true")
     parser.add_argument("--scene", choices=("bars", "detail"), default=os.environ.get("PRISM_SCENE", "bars"))
     parser.add_argument("--role",choices=("rx","tx","both"),default="both")
     parser.add_argument("--frames",type=int,default=10800)
@@ -415,6 +441,11 @@ if __name__ == "__main__":
             ["git", "-C", str(args.built_from), "rev-parse", "HEAD"], text=True
         ).strip()
     validate_frame_path(args, sys.platform)
+    require(not args.rollover or (
+        args.role == "both" and args.mode in WIRE_LIMIT and args.viewers == args.streams == 1
+        and not args.loss and not args.impairment and args.built_from is None
+        and args.frames in (600, 10800)
+    ), "rollover requires a single clean Studio or Live loopback trial")
     require(args.scene in ("bars", "detail") and args.link in LINKS, "invalid scene or link")
     require(not args.impairment or (args.role=="both" and args.viewers==args.streams==1 and not args.gate and not args.loss),
             "impairments run only in a diagnostic loopback trial")

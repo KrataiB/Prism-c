@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, paired, quality, rate-study, high-study, vt-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, mtu-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, paired, quality, rate-study, high-study, vt-study, timing, rollover, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, mtu-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -74,7 +74,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","paired","quality","rate-study","high-study","vt-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study","mtu-study"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","paired","quality","rate-study","high-study","vt-study","timing","rollover","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study","mtu-study"]'), inputs.experiment)
     runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
@@ -247,6 +247,7 @@ jobs:
             case "$EXPERIMENT" in
               sample) ;;
               gate) args=(--gate) ;;
+              rollover) args=(--rollover) ;;
               hosted-fanout) args=(--viewers 4) ;;
               hosted-streams) args=(--streams 4) ;;
               *) exit 2 ;;

@@ -163,11 +163,16 @@ continues after the first subscriber closes. The origin is 2^32 - 45000
 ticks. Both renditions wrap to zero at the takeover, with audio sample
 frame 24000. The cadence tests check the first five intervals at 60000/1001
 fps and positions at 1001 seconds and 72 hours using integer arithmetic.
-The test checks both Tally
-buses, per-session numbering, the shared 90 kHz timeline, 48 kHz stereo
+The switcher test checks both Tally buses, per-session numbering, the shared 90 kHz timeline, 48 kHz stereo
 silence, metadata, each encoded access unit and the independent FFmpeg
 decode of the remaining program and preview. It uses acknowledgements
 between pictures and cannot establish sustained frame rate.
+
+The hosted rollover test requests two rotations and crosses a 32-bit PTS
+wrap halfway through the trial. A 12-frame synthetic timing trace requests
+after frames 123 and 129. Both complete on the next picture in 16 ms.
+The parser checks the three audio blocks around frame 126, rejects missing
+transitions and fails recovery at exactly 80 ms.
 
 The two-level transform uses an independent four-row vector with constant
 row values 128, 130, 132 and 130. The coarse DC and vertical residual

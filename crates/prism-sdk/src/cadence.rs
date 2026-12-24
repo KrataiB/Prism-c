@@ -132,7 +132,7 @@ mod tests {
         let last = program.at(15_552_000).unwrap();
         assert_eq!(last.pts_90khz, 1_853_160_520);
         assert_eq!(last.audio_start, 12_441_600_000);
-        assert_eq!(last.offset, Duration::from_secs(259_200));
+        assert_eq!(last.offset, Duration::from_hours(72));
     }
 
     #[test]

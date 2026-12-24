@@ -23,7 +23,7 @@ class Measurements(unittest.TestCase):
         self.root = Path(private.name)
         self.args = SimpleNamespace(
             binary=Path(__file__), frames=3, streams=1, loss=0, skew_us=100,
-            mode="studio", viewers=1, profile="performance", role="rx", gate=True,
+            mode="studio", viewers=1, profile="performance", role="rx", gate=True, rollover=False,
             link="default", scene="bars", frame_path="packed", studio_interleaving=False, fragment_bytes=1390,
         )
         with (self.root / "tx.trace").open("w") as output:
@@ -140,6 +140,48 @@ class Measurements(unittest.TestCase):
         self.assertEqual(result["frame_path"], "packed")
         self.assertFalse(result["studio_interleaving"])
         self.assertEqual(result["fragment_bytes"], 1390)
+
+    def test_rollover_requires_both_completed_transitions_and_audio_at_wrap(self):
+        self.args.rollover = True
+        self.args.frames = 12
+        self.args.gate = False
+        folder = self.root
+        with (folder / "tx.trace").open("w") as tx:
+            for index in range(132):
+                print("T", index, index * 1_000_000_000 // 60, 0, 300000, 500000, 0, 20, 0, file=tx)
+            print("S 20000 20000000 20000000", file=tx)
+        records = []
+        for index in range(120, 132):
+            at = index * 1_000_000_000 // 60 + 4000000
+            records.append(f"R {index} {at} 500000 0 1000 0")
+            if index in (124, 130):
+                records.append(f"K {index - 1} {index} 16000")
+        original = "\n".join([*records, "L 0 0 12 2", "S 10000 20000000 20000000", ""])
+
+        def trial(trace):
+            (folder / "rx.trace").write_text(trace)
+            with redirect_stdout(StringIO()) as out:
+                errors = summarize(folder, self.args)
+            return json.loads(out.getvalue()), errors
+
+        result, errors = trial(original)
+        self.assertEqual(errors, [])
+        self.assertEqual(result["rotation_us"], [16000, 16000])
+        self.assertEqual(result["wrap_audio_frames"], 3)
+        self.assertEqual(result["rekeys"], 2)
+        for before, after in [
+            ("K 123 124 16000\n", ""), ("K 129 130 16000", "K 129 130 80000"),
+            ("L 0 0 12 2", "L 0 0 12 1"), ("K 129 130", "K 122 130"),
+            ("R 126 2104000000 500000 0 1000", "R 126 2104000000 500000 0 -1"),
+        ]:
+            with self.subTest(before=before):
+                self.assertIn("rollover", trial(original.replace(before, after))[1])
+        for bad in ["K 129 131 21", "K 129 130 -1", "K 130 130 2000", "K 1"]:
+            with self.assertRaises(RuntimeError):
+                trial(original.replace("K 129 130 16000", bad))
+        self.args.rollover = False
+        with self.assertRaises(RuntimeError):
+            trial(original)
 
     def test_fragment_width_is_bound_to_the_workload(self):
         validate = summarize.__globals__["validate_frame_path"]
@@ -259,7 +301,7 @@ class Measurements(unittest.TestCase):
             compare(trials)
         self.assertIn("-10.00%", out.getvalue())
         self.assertIn("throughput (5/5)", out.getvalue())
-        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"), ("frame_path", "surface"), ("studio_interleaving", True), ("fragment_bytes", 8932),
+        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"), ("frame_path", "surface"), ("rollover", True), ("studio_interleaving", True), ("fragment_bytes", 8932),
                             ("link_mbps", 2500), ("impairment", "burst"), ("clock_error_us", 200)]:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 compare([dict(trials[0], **{name: value}), *trials[1:]])

@@ -48,6 +48,7 @@ struct Trial {
     codec: CodecKind,
     fps: u32,
     cadence: MediaCadence,
+    rollover: bool,
     count: u32,
     address: SocketAddr,
     loss: f64,
@@ -284,6 +285,12 @@ impl Trial {
             }
             writeln!(trace)?;
         }
+        if self.rollover {
+            assert!(
+                publisher.tally().program,
+                "missing program Tally after rotation"
+            );
+        }
         writeln!(
             trace,
             "S {} {rss} {}",
@@ -308,12 +315,21 @@ impl Trial {
             program: true,
             preview: false,
         })?;
+        if self.rollover {
+            sub.set_tally_refresh(Some(Duration::from_millis(100)))?;
+        }
         sub.receiver()
             .set_live_deadline(Duration::from_nanos(1_000_000_000 / u64::from(self.fps)))?;
         let mut cpu = None;
         let mut rss = 0;
         let mut metadata = false;
         let mut waiting_idr = false;
+        let mut rotated = 0_u64;
+        let mut pending = None;
+        let measured = self.count - 120;
+        let mut triggers = [120 + measured / 4, 120 + 3 * measured / 4]
+            .into_iter()
+            .peekable();
         let audio_wait_ms =
             env::var("PRISM_AUDIO_WAIT_MS").map_or(Ok(0), |ms| ms.parse::<u32>())?;
         #[cfg(target_os = "macos")]
@@ -330,7 +346,13 @@ impl Trial {
                 let (id, pts) = (unit.frame_id, unit.pts_90khz);
                 let t0 = Instant::now();
                 let fmt = self.mode.unwrap().format();
-                let skipped = waiting_idr && !unit.is_idr;
+                let changed = self.rollover && rotated < rx.live_stats().rekeys;
+                let skipped = (waiting_idr || changed) && !unit.is_idr;
+                if changed && unit.is_idr {
+                    // Require the first picture of the new session to be
+                    // decodable without earlier reference pictures.
+                    *dec = self.mode.unwrap().decoder()?;
+                }
                 #[cfg(target_os = "macos")]
                 let good = !skipped
                     && if native {
@@ -348,7 +370,10 @@ impl Trial {
                 rx.finish_access_unit(unit, good)?;
                 waiting_idr = !good;
                 if !good {
-                    if self.loss == 0.0 && env::var_os("PRISM_TEST_RELAY").is_none() {
+                    if !(self.rollover && skipped)
+                        && self.loss == 0.0
+                        && env::var_os("PRISM_TEST_RELAY").is_none()
+                    {
                         return Err("no matching synchronous decode".into());
                     }
                     continue;
@@ -376,6 +401,11 @@ impl Trial {
             assert!(id < self.count);
             let expected = self.cadence.at(u64::from(id))?;
             assert_eq!(pts, expected.pts_90khz);
+            if self.rollover {
+                let from_wrap = id.wrapping_sub(120 + measured / 2);
+                assert_eq!(pts, from_wrap.wrapping_mul(90_000 / self.fps));
+            }
+            let rekeys = rx.live_stats().rekeys;
             let sound = if audio_wait_ms == 0 {
                 rx.pop_timed_audio_for(pts, 0)
             } else {
@@ -410,6 +440,21 @@ impl Trial {
                 rss = peak_rss_bytes();
             }
             writeln!(trace, "R {id} {at} {decode} {repaired} {av} {wait}")?;
+            if self.rollover {
+                if rekeys != rotated {
+                    assert_eq!(rekeys, rotated + 1);
+                    let (requested, start): (u32, Instant) =
+                        pending.take().expect("unexpected rotation");
+                    assert!(av >= 0, "missing audio at rotation");
+                    let elapsed = (video_ready - start).as_nanos().div_ceil(1000);
+                    writeln!(trace, "K {requested} {id} {elapsed}")?;
+                    rotated = rekeys;
+                }
+                if pending.is_none() && triggers.next_if(|&trigger| id >= trigger).is_some() {
+                    pending = Some((id, Instant::now()));
+                    sub.request_rekey()?;
+                }
+            }
         }
         assert!(metadata, "missing metadata");
         let stats = sub.receiver().live_stats();
@@ -463,12 +508,24 @@ fn main() -> Result<()> {
         None => unreachable!(),
     };
     let fps = mode.map_or(60, |v| v.format().fps_num);
+    let count = count.parse::<u32>()?;
+    let rollover = env::var("PRISM_ROLLOVER").as_deref() == Ok("1");
+    if count <= 120 || count > 72 * 3600 * 60 + 120 {
+        return Err("invalid qualification duration".into());
+    }
+    let origin = if rollover {
+        let wrap = 120 + (count - 120) / 2;
+        0_u32.wrapping_sub(wrap.wrapping_mul(90_000 / u32::from(fps)))
+    } else {
+        0
+    };
     let trial = Trial {
         mode,
         codec,
         fps: u32::from(fps),
-        cadence: MediaCadence::new(fps, 1, 48_000, 0)?,
-        count: count.parse()?,
+        cadence: MediaCadence::new(fps, 1, 48_000, origin)?,
+        rollover,
+        count,
         address: addr.parse()?,
         loss: loss.parse()?,
         paths: streams.parse()?,
