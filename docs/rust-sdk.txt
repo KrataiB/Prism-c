@@ -169,7 +169,12 @@ bind_with_audio and connect_with_audio. For external video call
 prepare_access_unit before encoding, honor its IDR request and check
 max_access_unit_bytes before sending. Apply rate_recommendation when
 rate control is enabled. Use set_pacing_mbps within the negotiated ceiling.
-Inspect active_pacing_mbps and last_access_unit_pacing_mbps.
+Inspect active_pacing_mbps and last_access_unit_pacing_mbps. Each path
+charges media and control datagrams including IP and UDP to a 64 KiB
+token bucket. Unix senders combine short waits for at most 240 us or
+8 KiB of added credit, whichever comes first. Wakeups may run late.
+Studio rejects a new rate below the current video and base repair cost.
+Leave additional capacity for control and audio.
 
 PXV v1 stores tight i422 or NV12 frames. Use PxvWriter::create and
 write_frame for i422 or create_with_pixel_format and write_frame_buffer

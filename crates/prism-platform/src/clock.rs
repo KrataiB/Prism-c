@@ -21,12 +21,28 @@ pub fn monotonic_ns() -> u64 {
 /// sequence so an overrun does not shift later frames. Late calls return
 /// immediately. The OS may still wake the thread late.
 pub fn wait_until(deadline: Instant) {
+    wait_with_spin(deadline, Duration::from_micros(80));
+}
+
+/// Wait at least `delay` for packet credit. An oversleep contributes to the
+/// next packet, so Unix senders can yield even for sub-frame intervals.
+/// Uses the current thread's timer. This does not change scheduling policy.
+pub fn wait_for_pacing(delay: Duration) {
+    let Some(deadline) = Instant::now().checked_add(delay) else {
+        std::thread::sleep(delay);
+        return;
+    };
+    let spin = if cfg!(unix) { 8 } else { 150 };
+    wait_with_spin(deadline, Duration::from_micros(spin));
+}
+
+fn wait_with_spin(deadline: Instant, spin: Duration) {
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if remaining <= Duration::from_micros(80) {
+        if remaining <= spin {
             std::hint::spin_loop();
             continue;
         }
-        let delay = remaining.saturating_sub(Duration::from_micros(80));
+        let delay = remaining - spin;
         #[cfg(target_os = "macos")]
         if darwin_wait(delay) {
             continue;
@@ -117,6 +133,16 @@ fn darwin_wait(delay: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_waits_cover_the_full_requested_interval() {
+        for micros in [0, 3, 53, 240, 1_000] {
+            let delay = Duration::from_micros(micros);
+            let start = Instant::now();
+            wait_for_pacing(delay);
+            assert!(start.elapsed() >= delay);
+        }
+    }
 
     #[test]
     #[cfg(target_os = "macos")]

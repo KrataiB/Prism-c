@@ -1,7 +1,6 @@
 //! High-level Prism media sender with P3 handshake, pacing, FEC, and feedback handling.
 
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use prism::codec::{geometry, lossless};
@@ -59,6 +58,17 @@ impl<'a> Picture<'a> {
 
 struct StdPaceClock {
     origin: Instant,
+    rate_mbps: u32,
+}
+
+// Coalesce short waits within 8 KiB of the 64 KiB bucket. The pacer charges
+// every packet separately and only credits time that has actually elapsed.
+fn packet_wait_ns(ns: u64, rate_mbps: u32) -> u64 {
+    if ns == 0 || rate_mbps == 0 {
+        return ns;
+    }
+    let quantum = (8 * 1024 * 8 * 1000 / u64::from(rate_mbps)).min(240_000);
+    ns.max(quantum)
 }
 
 impl PaceClock for StdPaceClock {
@@ -67,13 +77,12 @@ impl PaceClock for StdPaceClock {
     }
 
     fn sleep_ns(&mut self, ns: u64) {
-        let target = self.now_ns().saturating_add(ns);
-        if ns > 200_000 {
-            thread::sleep(Duration::from_nanos(ns - 150_000));
-        }
-        while self.now_ns() < target {
-            std::hint::spin_loop();
-        }
+        let wait = if cfg!(unix) {
+            packet_wait_ns(ns, self.rate_mbps)
+        } else {
+            ns
+        };
+        clock::wait_for_pacing(Duration::from_nanos(wait));
     }
 }
 
@@ -706,6 +715,7 @@ impl Sender {
             last_idr_request: [None; protocol::P2_MAX_STRIPS as usize],
             pace_clock: StdPaceClock {
                 origin: Instant::now(),
+                rate_mbps: rate_mbps.unwrap_or_default(),
             },
             drop_rate: cfg.drop_rate,
             drop_rng: 0x1234_5678,
@@ -863,7 +873,8 @@ impl Sender {
     /// Call after each recommendation if the application owns pacing policy.
     ///
     /// # Errors
-    /// Returns an error for a zero rate, a rate above the ceiling, or a closed session.
+    /// Rejects a closed session, a zero rate, a rate above the ceiling or
+    /// a rate that cannot carry the configured Studio picture and base repairs.
     pub fn set_pacing_mbps(&mut self, mbps: u32) -> Result<()> {
         if self.closed {
             return Err(SdkError::Closed);
@@ -874,6 +885,11 @@ impl Sender {
             ));
         }
         if self.pacing_mbps != Some(mbps) {
+            #[cfg(feature = "jpegxs")]
+            if let Some(target) = self.studio_target {
+                let bytes = self.studio_wire_bytes(target, self.base_fec)?;
+                Self::check_studio_rate(bytes, Some(mbps))?;
+            }
             if let Some(pacer) = &mut self.pacer {
                 pacer
                     .set_rate_mbps(mbps, &mut self.pace_clock)
@@ -885,6 +901,7 @@ impl Sender {
                 );
             }
             self.pacing_mbps = Some(mbps);
+            self.pace_clock.rate_mbps = mbps;
         }
         Ok(())
     }
@@ -916,6 +933,11 @@ impl Sender {
 
     #[cfg(feature = "jpegxs")]
     fn check_studio_budget(&self, total: usize, fec: FecMode) -> Result<()> {
+        self.check_studio_wire(self.studio_wire_bytes(total, fec)?)
+    }
+
+    #[cfg(feature = "jpegxs")]
+    fn studio_wire_bytes(&self, total: usize, fec: FecMode) -> Result<usize> {
         let mut bytes = 0;
         for id in 0..STRIPS {
             bytes += media_tx::strip_wire_bytes(
@@ -925,12 +947,17 @@ impl Sender {
                 self.ip_udp_overhead,
             )?;
         }
-        self.check_studio_wire(bytes)
+        Ok(bytes)
     }
 
     #[cfg(feature = "jpegxs")]
     fn check_studio_wire(&self, bytes: usize) -> Result<()> {
-        let cap = self.pacing_mbps.unwrap_or(150).min(150);
+        Self::check_studio_rate(bytes, self.pacing_mbps)
+    }
+
+    #[cfg(feature = "jpegxs")]
+    fn check_studio_rate(bytes: usize, rate: Option<u32>) -> Result<()> {
+        let cap = rate.unwrap_or(150).min(150);
         if bytes as u64 * 480 > u64::from(cap) * 1_000_000 {
             return Err(SdkError::InvalidConfig(
                 "Studio frame exceeds the link budget",
@@ -1669,6 +1696,17 @@ fn _status_anchor(_: Status) {}
 #[cfg(test)]
 mod tests {
     use super::negotiated_rate_mbps;
+
+    #[test]
+    fn packet_wakes_never_advance_the_wire_schedule() {
+        use super::packet_wait_ns;
+        assert_eq!(packet_wait_ns(0, 200), 0);
+        assert_eq!(packet_wait_ns(58_320, 200), 240_000);
+        assert_eq!(packet_wait_ns(58_320, 1_000), 65_536);
+        assert_eq!(packet_wait_ns(10_000, 10_000), 10_000);
+        assert_eq!(packet_wait_ns(11_664_000, 1), 11_664_000);
+        assert_eq!(packet_wait_ns(20, 0), 20);
+    }
 
     #[cfg(feature = "jpegxs")]
     #[test]

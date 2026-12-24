@@ -1252,6 +1252,11 @@ fn studio_enforces_frame_budget_and_keeps_pts() {
     {
         let before = sender.stats().wire_payload_bytes;
         sender.enable_studio(budget).unwrap();
+        let floor = if id == 0 { 131 } else { 144 };
+        let previous = sender.active_pacing_mbps();
+        assert!(sender.set_pacing_mbps(floor - 1).is_err());
+        assert_eq!(sender.active_pacing_mbps(), previous);
+        sender.set_pacing_mbps(150).unwrap();
         let report = sender.send_frame(&VideoFrame::synthetic_1080p(id)).unwrap();
         assert_eq!(report.coded_bytes, budget);
         assert_eq!(report.packets_sent, packets);

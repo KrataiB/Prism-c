@@ -62,7 +62,9 @@ Use a distinct preview publisher. See rust-sdk.txt for complete lifetimes.
 Publisher::wait_for_sent is an optional bounded wait for local sends.
 Applications that own scheduling can use prism_platform::clock::wait_until
 with an absolute monotonic Instant. On macOS, request_video_qos opts the
-calling thread into user-initiated scheduling.
+calling thread into user-initiated scheduling. Packet pacing uses
+prism_platform::clock::wait_for_pacing. A sender now rejects pacing
+changes below its configured Studio budget before changing the rate.
 
 Rust identifier changes
 -----------------------
