@@ -1,0 +1,326 @@
+use super::{
+    BANDS, EOC, GROUPS, HEADER, LAYOUT, PACKETS, PRECINCT_HEADER, Quantizer, SLICE_ROWS, WIDTH,
+    WIDTHS, main_header, significance_bytes, slice_header, transform,
+};
+use prism_core::Status;
+
+// At most 482 groups in a packet and at most 15 planes per group.
+#[derive(Clone, Copy, Default)]
+struct Bits {
+    count: u16,
+    data: u16,
+    sign: u16,
+}
+
+impl Bits {
+    fn bytes(self) -> [usize; 3] {
+        [self.count, self.data, self.sign].map(|n| usize::from(n).div_ceil(8))
+    }
+}
+
+type BandCost = [Bits; 16];
+
+#[derive(Default)]
+struct Precinct {
+    costs: [BandCost; BANDS],
+}
+
+impl Precinct {
+    fn packet(&self, start: usize, end: usize, quant: Quantizer) -> [usize; 3] {
+        let mut bits = Bits::default();
+        for band in start..end {
+            let delta = self.costs[band][usize::from(quant.truncation(band))];
+            bits.count += delta.count;
+            bits.data += delta.data;
+            bits.sign += delta.sign;
+        }
+        bits.bytes()
+    }
+
+    fn bytes(&self, rank: usize) -> usize {
+        let q = Quantizer::from_rank(rank);
+        let mut len = PRECINCT_HEADER;
+        for (start, end) in PACKETS {
+            let [count, data, sign] = self.packet(start, end, q);
+            len += 5 + significance_bytes(&LAYOUT[start..end]) + count + data + sign;
+        }
+        len
+    }
+}
+
+fn magnitude(v: u32) -> u8 {
+    (32 - v.leading_zeros()) as u8
+}
+
+pub(super) fn quantize(value: u32, m: u8, t: u8) -> u32 {
+    // Uniform quantization, ISO/IEC 21122-1 Annex D. m is at most 15.
+    ((value << (m - t + 1)) + (1 << m) - value) >> (m + 1)
+}
+
+pub(super) fn sign_limit(value: u32, m: u8) -> u8 {
+    // A value with b bits always survives below t=b. Rounding can
+    // retain it at t=b, but never above. Count its sign exactly once.
+    let b = magnitude(value);
+    b + u8::from(b < m && quantize(value, m, b) != 0)
+}
+
+// Build byte costs for every possible truncation in one pass. Each active
+// significance group contributes one terminating VLC bit per code group.
+// Every surviving plane adds one unary bit and four bits of data.
+fn classify(samples: &[i32], codes: &mut [[i16; 4]], widths: &mut [u8]) -> BandCost {
+    let mut signs = [0u16; 16];
+    let mut groups = [0u16; 16];
+    let mut active = [0u16; 16];
+    for ((values, output), m) in samples.chunks(4).zip(codes).zip(&mut *widths) {
+        let mut group = [0i16; 4];
+        let mut mask = 0;
+        for (dst, &x) in group.iter_mut().zip(values) {
+            *dst = x.clamp(-32767, 32767) as i16;
+            mask |= u32::from(dst.unsigned_abs());
+        }
+        *output = group;
+        *m = magnitude(mask);
+        groups[usize::from(*m)] += 1;
+        if mask != 0 {
+            for value in group {
+                let limit = sign_limit(u32::from(value.unsigned_abs()), *m);
+                signs[usize::from(limit)] += 1;
+            }
+        }
+    }
+    for chunk in widths.chunks(8) {
+        let max = chunk.iter().copied().max().unwrap_or(0);
+        active[usize::from(max)] += chunk.len() as u16;
+    }
+    let mut costs = [Bits::default(); 16];
+    let (mut nonzero, mut planes, mut vlcs, mut sign) = (0, 0, 0, 0);
+    for i in (1..16).rev() {
+        nonzero += groups[i];
+        planes += nonzero;
+        vlcs += active[i];
+        sign += signs[i];
+        costs[i - 1] = Bits {
+            count: vlcs + planes,
+            data: planes * 4,
+            sign,
+        };
+    }
+    costs
+}
+
+/// Reusable single-owner JPEG XS encoder scratch for one Studio worker.
+/// No input samples are borrowed after [`Self::encode`] returns.
+#[derive(Default)]
+pub struct Encoder {
+    groups: Vec<[i16; 4]>,
+    widths: Vec<u8>,
+    rows: Vec<Precinct>,
+    previous: Vec<i32>,
+    work: Vec<i32>,
+}
+
+impl Encoder {
+    /// Encode a tightly packed planar 1920-wide 8-bit 4:2:2 strip to
+    /// exactly `target` bytes, including all marker segments and filler.
+    ///
+    /// # Errors
+    /// Returns [`Status::Invalid`] for a non-Studio geometry or an oversized
+    /// budget and [`Status::BufferTooSmall`] if even empty packets cannot fit.
+    pub fn encode(
+        &mut self,
+        planes: [&[u8]; 3],
+        height: u16,
+        target: usize,
+    ) -> Result<Vec<u8>, Status> {
+        if !matches!(height, 16 | 128 | 136 | 144)
+            || target > 250_000
+            || planes
+                .iter()
+                .zip(WIDTHS)
+                .any(|(p, w)| p.len() != w * usize::from(height))
+        {
+            return Err(Status::Invalid);
+        }
+        let rows = usize::from(height) / 2;
+        let fixed = HEADER + rows.div_ceil(SLICE_ROWS) * 6 + EOC.len();
+        let minimum = Precinct::default().bytes(0);
+        if target < fixed + rows * minimum {
+            return Err(Status::BufferTooSmall);
+        }
+
+        self.groups.resize(rows * GROUPS, [0; 4]);
+        self.widths.resize(rows * GROUPS, 0);
+        self.rows.resize_with(rows, Precinct::default);
+        self.previous.resize(WIDTH * 2, 0);
+        self.work.resize(WIDTH * 4, 0);
+        let mut scratch = [0; WIDTH];
+        let positions = [0, 2 * WIDTH, 3 * WIDTH];
+        for (row, cost) in self.rows.iter_mut().enumerate() {
+            for c in 0..3 {
+                let w = WIDTHS[c];
+                let offset = positions[c];
+                transform::forward(
+                    planes[c],
+                    row * 2,
+                    &mut self.previous[offset / 2..][..w],
+                    &mut self.work[offset..][..2 * w],
+                    &mut scratch,
+                );
+            }
+            for (b, shape) in LAYOUT.iter().enumerate() {
+                let pos = positions[b % 3] + shape.pos;
+                let range = row * GROUPS + shape.start..row * GROUPS + shape.end;
+                cost.costs[b] = classify(
+                    &self.work[pos..][..shape.width],
+                    &mut self.groups[range.clone()],
+                    &mut self.widths[range],
+                );
+            }
+        }
+        let budget = target - fixed;
+        let rank = select_rank(0, |r| {
+            self.rows.iter().map(|p| p.bytes(r)).sum::<usize>() <= budget
+        });
+        let mut spare = budget - self.rows.iter().map(|p| p.bytes(rank)).sum::<usize>();
+        let mut out = vec![0; target];
+        out[..HEADER].copy_from_slice(&main_header(height, target));
+        let mut position = HEADER;
+        for (i, row) in self.rows.iter().enumerate() {
+            if i.is_multiple_of(SLICE_ROWS) {
+                out[position..position + 6].copy_from_slice(&slice_header(i / SLICE_ROWS));
+                position += 6;
+            }
+            let limit = row.bytes(rank) + spare / (rows - i);
+            let choice = select_rank(rank, |r| row.bytes(r) <= limit);
+            let used = row.bytes(choice);
+            spare -= used - row.bytes(rank);
+            let len = if i + 1 == rows { used + spare } else { used };
+            let precinct = &mut out[position..][..len];
+            precinct[..3].copy_from_slice(&((len - PRECINCT_HEADER) as u32).to_be_bytes()[1..]);
+            let q = Quantizer::from_rank(choice);
+            precinct[3] = q.q;
+            precinct[4] = q.r;
+            // D=10 in each band. Significance groups, no vertical prediction.
+            precinct[5..PRECINCT_HEADER].fill(0xaa);
+            let mut cursor = PRECINCT_HEADER;
+            for (start, end) in PACKETS {
+                let sizes = row.packet(start, end, q);
+                cursor += self.write_packet(i, start, end, sizes, q, &mut precinct[cursor..]);
+            }
+            debug_assert_eq!(cursor, used);
+            position += len;
+        }
+        out[position..].copy_from_slice(&EOC);
+        Ok(out)
+    }
+
+    fn write_packet(
+        &self,
+        row: usize,
+        start: usize,
+        end: usize,
+        sizes: [usize; 3],
+        q: Quantizer,
+        out: &mut [u8],
+    ) -> usize {
+        let [count, data, sign] = sizes;
+        let flags = significance_bytes(&LAYOUT[start..end]);
+        let header = ((data as u64) << 24) | ((count as u64) << 11) | sign as u64;
+        out[..5].copy_from_slice(&header.to_be_bytes()[3..]);
+        let (mut sig, rest) = Writer::take(&mut out[5..], flags);
+        let (mut counts, rest) = Writer::take(rest, count);
+        let (mut values, rest) = Writer::take(rest, data);
+        let (mut signs, _) = Writer::take(rest, sign);
+        for (offset, shape) in LAYOUT[start..end].iter().enumerate() {
+            let t = q.truncation(start + offset);
+            let range = row * GROUPS + shape.start..row * GROUPS + shape.end;
+            for (magnitudes, groups) in self.widths[range.clone()]
+                .chunks(8)
+                .zip(self.groups[range].chunks(8))
+            {
+                let skip = magnitudes.iter().all(|&m| m <= t);
+                sig.put(u32::from(skip), 1);
+                if skip {
+                    continue;
+                }
+                for (&m, group) in magnitudes.iter().zip(groups) {
+                    let n = m.saturating_sub(t);
+                    counts.put((2 << n) - 2, n + 1);
+                    if n == 0 {
+                        continue;
+                    }
+                    let v = group.map(|x| quantize(u32::from(x.unsigned_abs()), m, t));
+                    for bit in (0..n).rev() {
+                        values.put(
+                            ((v[0] >> bit & 1) << 3)
+                                | ((v[1] >> bit & 1) << 2)
+                                | ((v[2] >> bit & 1) << 1)
+                                | (v[3] >> bit & 1),
+                            4,
+                        );
+                    }
+                    for (code, &value) in v.into_iter().zip(group) {
+                        if code != 0 {
+                            signs.put(u32::from(value < 0), 1);
+                        }
+                    }
+                }
+            }
+        }
+        sig.finish();
+        counts.finish();
+        values.finish();
+        signs.finish();
+        5 + flags + count + data + sign
+    }
+}
+
+fn select_rank(mut floor: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let mut top = Quantizer::MAX_RANK + 1;
+    while floor + 1 < top {
+        let mid = usize::midpoint(floor, top);
+        if fits(mid) {
+            floor = mid;
+        } else {
+            top = mid;
+        }
+    }
+    floor
+}
+
+struct Writer<'a> {
+    bytes: &'a mut [u8],
+    pos: usize,
+    buffer: u32,
+    bits: u8,
+}
+
+impl<'a> Writer<'a> {
+    fn take(out: &'a mut [u8], n: usize) -> (Self, &'a mut [u8]) {
+        let (bytes, rest) = out.split_at_mut(n);
+        (
+            Self {
+                bytes,
+                pos: 0,
+                buffer: 0,
+                bits: 0,
+            },
+            rest,
+        )
+    }
+    fn put(&mut self, value: u32, n: u8) {
+        self.buffer = (self.buffer << n) | value;
+        self.bits += n;
+        while self.bits >= 8 {
+            self.bits -= 8;
+            self.bytes[self.pos] = (self.buffer >> self.bits) as u8;
+            self.pos += 1;
+        }
+    }
+    fn finish(mut self) {
+        if self.bits > 0 {
+            self.put(0, 8 - self.bits);
+        }
+        debug_assert_eq!(self.pos, self.bytes.len());
+    }
+}

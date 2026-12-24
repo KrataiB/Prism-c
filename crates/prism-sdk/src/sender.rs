@@ -181,13 +181,11 @@ pub(crate) fn shared_studio(
     pool: &crate::workers::Workers,
     frame: &VideoFrame,
     size: usize,
-    hints: &Arc<[std::sync::atomic::AtomicU8; 9]>,
 ) -> Result<Vec<(u8, Vec<u8>)>> {
     validate_frame(frame, 1920, 1080)?;
     if !(225_000..=250_000).contains(&size) {
         return Err(SdkError::InvalidConfig("invalid Studio budget"));
     }
-    let codec = crate::JpegXsCodec::new(crate::JpegXsConfig::default())?;
     let allocation = studio_allocation(frame, size)?;
     let mut strips = Vec::with_capacity(9);
     send_ready_strips(
@@ -198,8 +196,7 @@ pub(crate) fn shared_studio(
                 frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1,
             )?;
             let budget = allocation[usize::from(id)];
-            let hints = Arc::clone(hints);
-            Ok(move || codec.live_strip(&mut image, budget, &hints[usize::from(id)]))
+            Ok(move || crate::JpegXsCodec::live_strip(&mut image, budget))
         },
         |id, bytes, _| {
             strips.push((id, bytes));
@@ -1106,9 +1103,12 @@ impl Sender {
                 &pool,
                 strip_count,
                 |id| {
-                    let image = crate::JpegXsCodec::prepare(frame.planar_strip(geom_id, id)?)?;
+                    let mut image = crate::JpegXsCodec::prepare(frame.planar_strip(geom_id, id)?)?;
                     let bytes = target.map(|total| studio_bytes(total, id)).transpose()?;
-                    Ok(move || codec.compress(&image, bytes))
+                    Ok(move || match bytes {
+                        Some(size) => crate::JpegXsCodec::live_strip(&mut image, size),
+                        None => codec.compress(&image),
+                    })
                 },
                 |id, data, last| {
                     coded_bytes += data.len();

@@ -12,7 +12,7 @@ name = "prism_sdk"
 [features]
 default = []
 discovery = ["prism-platform/discovery"]
-jpegxs = ["dep:oxideav-jpegxs"]
+jpegxs = ["dep:oxideav-jpegxs", "prism/studio"]
 
 [dependencies]
 prism.workspace = true

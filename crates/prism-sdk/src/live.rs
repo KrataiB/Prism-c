@@ -231,8 +231,6 @@ pub struct Publisher {
     index: u64,
     #[cfg(feature = "jpegxs")]
     pool: Option<crate::workers::Workers>,
-    #[cfg(feature = "jpegxs")]
-    hints: Arc<[std::sync::atomic::AtomicU8; 9]>,
 }
 impl Publisher {
     #[must_use]
@@ -463,7 +461,7 @@ impl Publisher {
             .as_ref()
             .filter(|_| self.format.is_some_and(|p| p.strip_count == 9))
             .ok_or(SdkError::InvalidConfig("Studio publisher required"))?;
-        let strips = crate::sender::shared_studio(pool, frame, size, &self.hints)?;
+        let strips = crate::sender::shared_studio(pool, frame, size)?;
         Ok(self.enqueue(&Item::Studio(Arc::new(strips), frame.pts_90khz, size)))
     }
 }

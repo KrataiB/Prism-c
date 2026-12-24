@@ -29,7 +29,10 @@ parallel settings on both ends and Sender::enable_studio after connect.
 The encoder splits an 8-bit 4:2:2 picture into nine independently budgeted
 codestreams. It uses the Main 422.10 profile with five horizontal and one
 vertical decomposition levels. It overrides the fixed quantizer settings.
-The multi-pass encoder may miss real-time deadlines. Measure before deployment.
+The Studio encoder computes costs for every truncation during one
+wavelet transform. It chooses a strip-wide quantizer and spends remaining
+bytes on precinct refinements. The general JPEG XS codec handles other
+settings. Measure timing, quality and interoperability before deployment.
 
   Mode        Coded bytes    Data + parity    IPv4 bytes    Mbps at 60 fps
   studio225       225,000        168 + 25         272,874         130.97952

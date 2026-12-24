@@ -159,6 +159,13 @@ jobs:
           cargo test --locked -p prism-platform --features discovery discovery:: --release -- --color never | tee "$RUNNER_TEMP/discovery.log"
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/discovery.log" discovery::tests::resolved_record_maps_to_an_advertisement discovery::tests::source_renditions_are_distinct_and_expire
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" studio_enforces_frame_budget_and_keeps_pts
+          cargo test --locked -p prism-media --features studio --release codec::studio:: -- --color never | tee "$RUNNER_TEMP/studio.log"
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/studio.log" \
+            codec::studio::tests::five_three_lifting_uses_symmetric_edges \
+            codec::studio::tests::constant_strip_has_a_fixed_main_header_and_zero_coefficients \
+            codec::studio::tests::weights_refine_one_band_at_a_time \
+            codec::studio::tests::encoded_sign_cost_matches_uniform_quantization
+          cargo clippy --locked -p prism-media --features studio --all-targets -- -D warnings
           cargo clippy --locked -p prism-sdk --features discovery,jpegxs --all-targets -- -D warnings
           cargo clippy --locked -p prism-hw --features studio --all-targets -- -D warnings
           cargo build --locked --release -p prism-sdk --example qualify

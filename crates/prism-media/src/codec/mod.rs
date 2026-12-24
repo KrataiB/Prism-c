@@ -2,3 +2,5 @@
 
 pub mod geometry;
 pub mod lossless;
+#[cfg(feature = "studio")]
+pub mod studio;

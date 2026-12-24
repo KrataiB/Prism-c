@@ -2,7 +2,6 @@ use super::{GeometryId, JpegXsCodec, VideoCodec, VideoFrame};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::AtomicU8;
 
 // A separately built decoder receives a raw codestream at each strip
 // height, including the short last slice. Only synthetic pixels leave Rust.
@@ -21,9 +20,7 @@ fn studio_decodes_with_svt() {
     for (id, target) in [(0, 3333), (1, 29_630), (2, 33_333), (8, 28_334)] {
         let (geom, strip) = frame.strip_view(GeometryId::EvenRowBoundaries, id).unwrap();
         let mut input = JpegXsCodec::prepare(strip).unwrap();
-        let bytes = codec
-            .live_strip(&mut input, target, &AtomicU8::new(0))
-            .unwrap();
+        let bytes = JpegXsCodec::live_strip(&mut input, target).unwrap();
         assert_eq!(bytes.len(), target);
         let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
         let source = root.join(format!("strip-{id}.jxs"));

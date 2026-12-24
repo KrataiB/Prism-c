@@ -11,6 +11,7 @@ name = "prism_media"
 
 [features]
 test-util = []
+studio = []
 
 [dependencies]
 prism-core.workspace = true

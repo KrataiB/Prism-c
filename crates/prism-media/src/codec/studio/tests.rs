@@ -1,0 +1,82 @@
+use super::{Encoder, Quantizer, transform};
+use prism_core::Status;
+
+#[test]
+fn five_three_lifting_uses_symmetric_edges() {
+    // Odd residuals [2-4, 10-6] and the rounded update of the two even samples.
+    let mut samples = [2, 2, 6, 10];
+    transform::split(&mut samples, &mut [0; 4]);
+    assert_eq!(samples, [1, 7, -2, 4]);
+}
+
+#[test]
+fn weights_refine_one_band_at_a_time() {
+    let coarse = Quantizer::from_rank(0);
+    let fine = Quantizer::from_rank(18 * 24);
+    for b in 0..24 {
+        assert_eq!(coarse.truncation(b), 15);
+        assert_eq!(fine.truncation(b), 0);
+    }
+    let mut previous = coarse;
+    for rank in 1..=18 * 24 {
+        let current = Quantizer::from_rank(rank);
+        let mut changed = 0;
+        for band in 0..24 {
+            let t = previous.truncation(band);
+            let next = current.truncation(band);
+            assert!(t >= next);
+            changed += t - next;
+        }
+        assert!(changed <= 1);
+        previous = current;
+    }
+}
+
+#[test]
+fn constant_strip_has_a_fixed_main_header_and_zero_coefficients() {
+    let mut encoder = Encoder::default();
+    let y = vec![128; 1920 * 16];
+    let c = vec![128; 960 * 16];
+    let planes = [&y[..], &c[..], &c[..]];
+    assert_eq!(encoder.encode(planes, 16, 300), Err(Status::BufferTooSmall));
+    assert_eq!(encoder.encode(planes, 17, 3333), Err(Status::Invalid));
+    assert_eq!(
+        encoder.encode([&y[..7], &c, &c], 16, 3333),
+        Err(Status::Invalid)
+    );
+    for length in 3333..=3341 {
+        let data = encoder.encode(planes, 16, length).unwrap();
+        assert_eq!(data.len(), length);
+        assert_eq!(
+            &data[..12],
+            &[255, 16, 255, 80, 0, 4, 0, 128, 255, 18, 0, 26]
+        );
+        assert_eq!(&data[12..16], &(length as u32).to_be_bytes());
+        // Main 422.10, 2K-1, sublevel 3, Cw=0, Hsl=8, Bw=20, Fq=8 and Br=4.
+        assert_eq!(
+            &data[16..36],
+            &[
+                0x35, 0x40, 0x10, 4, 7, 128, 0, 16, 0, 0, 0, 8, 3, 4, 8, 20, 0x84, 0, 0x51, 0x54
+            ]
+        );
+        assert_eq!(&data[98..104], &[255, 32, 0, 4, 0, 0]);
+        assert_eq!(&data[109..115], &[0xaa; 6]);
+        // A flat, centered plane needs only significance flags in all four packets.
+        assert_eq!(&data[115..120], &[0; 5]);
+        assert_eq!(&data[length - 2..], &[255, 17]);
+    }
+}
+
+#[test]
+fn encoded_sign_cost_matches_uniform_quantization() {
+    for bits in 1..=15 {
+        for sample in 0..(1 << bits) {
+            let limit = super::encode::sign_limit(sample, bits);
+            for t in 0..bits {
+                let significant = super::encode::quantize(sample, bits, t) != 0;
+                assert_eq!(significant, t < limit);
+            }
+            assert!(limit <= bits);
+        }
+    }
+}

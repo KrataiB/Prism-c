@@ -377,7 +377,7 @@ impl VideoCodec for JpegXsCodec {
         out: &mut Vec<u8>,
     ) -> Result<usize> {
         let image = Self::prepare(strip)?;
-        *out = self.compress(&image, None)?;
+        *out = self.compress(&image)?;
         Ok(out.len())
     }
 
@@ -488,88 +488,34 @@ impl JpegXsCodec {
         .map_err(|e| SdkError::Codec(e.to_string()))
     }
 
-    // Reuse the last successful quantizer. The generic encoder accepts
-    // Annex H distortion weights, unlike the profile-shaped rate picker.
-    // Ask the library to verify each declaration before releasing a strip.
     pub(crate) fn live_strip(
-        self,
         img: &mut oxideav_jpegxs::JpegXsImage,
         target: usize,
-        hint: &std::sync::atomic::AtomicU8,
     ) -> Result<Vec<u8>> {
-        use oxideav_jpegxs::{EncodeOptions, Profile, Quantizer, Weights, signalling};
-        use std::sync::atomic::Ordering;
+        use std::cell::RefCell;
+        // Every strip worker retains its own allocation. No packet or
+        // source borrow crosses from one invocation into the next.
+        thread_local! {
+            static ENCODER: RefCell<prism::codec::studio::Encoder> = RefCell::default();
+        }
         for plane in &mut img.planes {
             studio_filter(&mut plane.data, plane.stride);
         }
-        let profile = Profile::Main422_10;
-        let previous = hint.load(Ordering::Relaxed);
-        let start = if previous == 0 { 2 } else { previous };
-        // A Main 422 slice covers 16 rows, or 8 precinct rows at NLy=1.
-        let options = EncodeOptions::default()
-            .with_levels(Some(5), Some(1))
-            .with_slice_height(Some(8))
-            .with_sign_packet(true)
-            .with_weights(Weights::AnnexH)
-            .with_quantizer(Quantizer::Uniform);
-        for q in start..=10 {
-            let Ok(mut data) = oxideav_jpegxs::encode(img, &options.clone().with_quantization(q))
-            else {
-                break;
-            };
-            let used = data.len();
-            if used > target || (1..=5).contains(&(target - used)) {
-                continue;
-            }
-            let level = signalling::pick_level(img.width(), img.height());
-            let sub = signalling::pick_sublevel(target, level, profile);
-            if target <= self.max_strip_size() as usize
-                && signalling::pad_to_size(&mut data, target).is_ok()
-                && signalling::declare_profile(&mut data, profile).is_ok()
-                && signalling::declare_level_sublevel(&mut data, level, sub).is_ok()
-                && signalling::declare_cbr(&mut data).is_ok()
-                && data.len() == target
-            {
-                hint.store(
-                    if 4 * used < 3 * target && q == start {
-                        q.saturating_sub(1).max(1)
-                    } else {
-                        q
-                    },
-                    Ordering::Relaxed,
-                );
-                return Ok(data);
-            }
-            break;
-        }
-        self.compress(img, Some(target))
+        let planes = std::array::from_fn(|i| img.planes[i].data.as_slice());
+        Ok(ENCODER
+            .with_borrow_mut(|encoder| encoder.encode(planes, img.height() as u16, target))?)
     }
 
-    pub(crate) fn compress(
-        self,
-        img: &oxideav_jpegxs::JpegXsImage,
-        target: Option<usize>,
-    ) -> Result<Vec<u8>> {
-        use oxideav_jpegxs::{EncodeOptions, Profile, Quantizer, Weights};
-        let opts = if let Some(bytes) = target {
-            // Subsampled CBR requires a named profile. Main 422 admits one vertical level.
-            EncodeOptions::default()
-                .with_profile(Some(Profile::Main422_10))
-                .with_levels(Some(5), Some(1))
-                .with_target_bytes(Some(bytes))
-                .with_quantizer(Quantizer::Uniform)
-        } else {
-            EncodeOptions::default()
-                .with_quantization(self.cfg.quantization)
-                .with_levels(Some(self.cfg.levels_x), Some(self.cfg.levels_y))
-                .with_weights(Weights::AnnexH)
-                .with_quantizer(Quantizer::Uniform)
-        };
+    pub(crate) fn compress(self, img: &oxideav_jpegxs::JpegXsImage) -> Result<Vec<u8>> {
+        use oxideav_jpegxs::{EncodeOptions, Quantizer, Weights};
+        let opts = EncodeOptions::default()
+            .with_quantization(self.cfg.quantization)
+            .with_levels(Some(self.cfg.levels_x), Some(self.cfg.levels_y))
+            .with_weights(Weights::AnnexH)
+            .with_quantizer(Quantizer::Uniform);
         let encoded =
             oxideav_jpegxs::encode(img, &opts).map_err(|e| SdkError::Codec(e.to_string()))?;
-        if encoded.len() > self.max_strip_size() as usize
-            || target.is_some_and(|n| encoded.len() != n)
-        {
+        if encoded.len() > self.max_strip_size() as usize {
             return Err(SdkError::Codec("JPEG XS strip outside byte budget".into()));
         }
         Ok(encoded)
