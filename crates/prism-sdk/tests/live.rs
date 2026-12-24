@@ -52,6 +52,7 @@ fn four_subscribers_share_video_with_independent_tally() {
         thread::sleep(Duration::from_millis(2));
     }
     assert!(publisher.needs_idr());
+    assert!(!publisher.wait_for_sent(1, Duration::ZERO).unwrap());
     assert_eq!(publisher.send_metadata(b"camera-A").unwrap(), 4);
     assert_eq!(
         publisher
@@ -66,6 +67,9 @@ fn four_subscribers_share_video_with_independent_tally() {
             .unwrap(),
         4
     );
+    assert!(publisher.wait_for_sent(1, Duration::from_secs(2)).unwrap());
+    assert!(publisher.wait_for_sent(1, Duration::ZERO).unwrap());
+    assert!(publisher.stats().all(|viewer| viewer.sent == 1));
     for sub in &mut receivers {
         let rx = sub.receiver();
         let unit = rx.recv_access_unit(2000).unwrap().unwrap();

@@ -58,7 +58,7 @@ def summarize(folder, options):
     received = rows(folder / "rx.trace", "R", summary)
     current = next(received, None)
     sent = matched = late = repaired = total = dropped = jitter = 0
-    sdk, scheduled, enc, dec = (Counter() for _ in range(4))
+    sdk, scheduled, enc, dec, start_lag, between = (Counter() for _ in range(6))
     first = last = None
     max_bucket = 1_000_000  # Saturate at one second to bound histogram memory.
     for index, at, lag, size, encode, drops, delay in rows(folder / "tx.trace", "T", summary):
@@ -78,6 +78,7 @@ def summarize(folder, options):
         dropped += drops
         jitter = max(jitter, delay)
         enc[min(max_bucket, (encode + 999) // 1000)] += 1
+        start_lag[min(max_bucket, (lag + 999) // 1000)] += 1
         if result is not None:
             _, end, decode, repairs, *timing = result
             if live:
@@ -93,6 +94,10 @@ def summarize(folder, options):
             sdk[min(max_bucket, (elapsed + 999) // 1000)] += 1
             scheduled[min(max_bucket, (elapsed + lag + 999) // 1000)] += 1
             dec[min(max_bucket, (decode + 999) // 1000)] += 1
+            # Native and Studio strip encoding/decoding can overlap packet I/O.
+            # Only external whole-picture access units have serial codec stages.
+            if options.mode in ("avc", "hevc", "preview"):
+                between[min(max_bucket, max(0, elapsed - encode - decode + 999) // 1000)] += 1
             repaired += repairs
             matched += 1
             late += int((elapsed + lag) * fps > 1_000_000_000)
@@ -133,21 +138,24 @@ def summarize(folder, options):
                    binary_bytes=options.binary.stat().st_size,
                    sdk_us=[percentile(sdk, p) for p in (50, 95, 99)],
                    scheduled_p99_us=percentile(scheduled, 99),
+                   start_lag_us=[percentile(start_lag, p) for p in (50, 95, 99)],
+                   between_codecs_us=[percentile(between, p) for p in (50, 95, 99)] if between else None,
+                   timer="coarse" if "PRISM_COARSE_TIMING" in os.environ else "absolute",
+                   encode_p50_us=percentile(enc, 50), decode_p50_us=percentile(dec, 50),
                    encode_p95_us=percentile(enc, 95), decode_p95_us=percentile(dec, 95))
+    checks = {
+        "throughput": matched == options.frames and matched/duration >= fps*0.999,
+        "deadlines": missed * 1000 < options.frames,
+        "sdk_latency": all(x <= y for x, y in zip(metrics["sdk_us"], (8000,12000,16667))),
+        "bandwidth": not live or 0 < metrics["media_mbps"] <= WIRE_LIMIT[options.mode],
+        "audio": not live or (bool(audio) and missing_audio == 0 and metrics["audio_ready_p99_us"] <= 20000),
+        "memory": initial > 0 and peak <= 80*2**20 and peak <= 1.05*initial,
+        "cpu": 0 < metrics["cpu_cores"] <= 1.5,
+        "rotation": options.frames <= 24*3600*fps or rekeys > 0,
+    }
+    metrics["failed_gates"] = [key for key, passed in checks.items() if not passed]
     print(json.dumps(metrics, sort_keys=True), flush=True)
-    if options.gate:
-        checks = {
-            "throughput": matched == options.frames and matched/duration >= fps*0.999,
-            "deadlines": missed * 1000 < options.frames,
-            "sdk_latency": all(x <= y for x, y in zip(metrics["sdk_us"], (8000,12000,16667))),
-            "bandwidth": not live or 0 < metrics["media_mbps"] <= WIRE_LIMIT[options.mode],
-            "audio": not live or (bool(audio) and missing_audio == 0 and metrics["audio_ready_p99_us"] <= 20000),
-            "memory": initial > 0 and peak <= 80*2**20 and peak <= 1.05*initial,
-            "cpu": 0 < metrics["cpu_cores"] <= 1.5,
-            "rotation": options.frames <= 24*3600*fps or rekeys > 0,
-        }
-        return [key for key, passed in checks.items() if not passed]
-    return []
+    return metrics["failed_gates"] if options.gate else []
 
 
 def wait(path, timeout=600):

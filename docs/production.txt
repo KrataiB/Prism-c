@@ -90,6 +90,16 @@ A missing job or failed gate leaves the affected capability unqualified.
   quality       Eight Studio loopback pictures across both budgets. Require
                 each Y, U and V PSNR >= 40 dB and luma SSIM >= 0.98 per
                 picture. SSIM uses 8x8 blocks and population covariance.
+  timing        Same performance build with standard sleeps, two absolute
+                frame timer trials, then standard sleeps. The absolute
+                trials request user-initiated scheduling on macOS.
+  sample        One performance trial reporting all failed gates.
+  gate          Like sample, with a nonzero exit on any failed clean gate.
+  hosted-codecs Independent AVC, HEVC and preview checks on virtual macOS
+                using a hash-pinned FFmpeg wheel in temporary storage.
+  hosted-fanout One publisher and four loopback viewers of the same mode.
+                Requires Studio, Live or preview.
+  hosted-streams Four independent loopback streams on the same runner.
   loss          Single-stream synthetic media drops at 0, 0.1, 0.5, 1, 3
                 and 5 percent. Compare deliveries, repairs, jitter and
                 deadlines. Additional loopback trials use a diagnostic relay
@@ -113,6 +123,11 @@ A missing job or failed gate leaves the affected capability unqualified.
   soak-26h      One session, 5,616,000 pictures after warmup.
   soak-72h      One session, 15,552,000 pictures after warmup.
 
+The hosted trials use the performance build unless comparing build profiles.
+The diagnostic trials report failed gates without failing the job. Only
+gate and the dedicated lab enforce every clean timing threshold. The
+hosted-codecs and quality experiments enforce their own media checks.
+
 The combined tx/rx executable links the SDK and synthetic driver. Compare
 its arm64 file length after strip -x and ad hoc signing, keeping Cargo output
 separate. Native builds omit jpegxs. Compare medians of the five runs within
@@ -132,6 +147,10 @@ and ends when the receiver returns the decoded frame. Add scheduling lag
 for the display deadline. Include absent pictures as misses. Percentiles
 use nearest ranks of delivered pictures in microseconds rounded up and
 saturate at one second. Parallel decode time sums individual strip times.
+start_lag_us measures time from scheduled capture to the actual start.
+between_codecs_us subtracts encode and decode from elapsed SDK time for
+serial whole-picture codecs. This includes queues, packetization, transit
+and feedback. Strip codecs have overlapping stages and omit this metric.
 The elapsed SDK percentile remains the latency measure. Live queue
 counters cover the entire session including warmup.
 

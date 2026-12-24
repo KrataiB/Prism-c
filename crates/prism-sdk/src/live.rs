@@ -11,9 +11,9 @@ use prism::{
     types::frame_diff,
 };
 use prism_platform::udp;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) type Admission = Arc<Mutex<prism::admission::Admission>>;
 pub(crate) struct Connection {
@@ -144,6 +144,7 @@ pub struct ViewerStats {
 struct Viewer {
     queue: Option<mpsc::SyncSender<Item>>,
     stats: Arc<Mutex<ViewerStats>>,
+    progress: Arc<Condvar>,
     worker: Option<thread::JoinHandle<()>>,
     audio: bool,
     max_bytes: usize,
@@ -157,7 +158,12 @@ impl Drop for Viewer {
     }
 }
 
-fn serve(tx: &mut Sender, rx: &mpsc::Receiver<Item>, state: &Mutex<ViewerStats>) -> Result<()> {
+fn serve(
+    tx: &mut Sender,
+    rx: &mpsc::Receiver<Item>,
+    state: &Mutex<ViewerStats>,
+    progress: &Condvar,
+) -> Result<()> {
     let mut expected = None;
     let mut refresh = true;
     let mut gap = true;
@@ -207,6 +213,10 @@ fn serve(tx: &mut Sender, rx: &mpsc::Receiver<Item>, state: &Mutex<ViewerStats>)
         status.discarded += discarded;
         status.rate = tx.rate_recommendation();
         status.transport = tx.stats();
+        drop(status);
+        if sent != 0 {
+            progress.notify_all();
+        }
     }
 }
 
@@ -294,22 +304,27 @@ impl Publisher {
             ..ViewerStats::default()
         }));
         let worker_view = Arc::clone(&stats);
+        let progress = Arc::new(Condvar::new());
+        let worker_progress = Arc::clone(&progress);
         let worker = thread::Builder::new()
             .name("prism-viewer".into())
             .spawn(move || {
-                let outcome = serve(&mut tx, &rx, &worker_view);
+                let outcome = serve(&mut tx, &rx, &worker_view, &worker_progress);
                 let mut snapshot = worker_view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 snapshot.stopped = true;
                 snapshot.failed = !matches!(outcome, Ok(()) | Err(SdkError::Closed));
                 snapshot.tally = Tally::default();
+                drop(snapshot);
+                worker_progress.notify_all();
             })
             .map_err(|_| SdkError::Closed)?;
         let id = self.viewers.len();
         self.viewers.push(Viewer {
             queue: Some(queue),
             stats,
+            progress,
             worker: Some(worker),
             audio,
             max_bytes,
@@ -334,6 +349,41 @@ impl Publisher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         })
+    }
+
+    /// Wait until every attached viewer has sent at least `count` pictures
+    /// since attachment. A timeout returns false. Zero duration polls once.
+    /// This observes local sends only. Avoid blocking a capture loop on it.
+    ///
+    /// # Errors
+    /// Returns [`SdkError::Closed`] if there is no viewer or a worker stopped
+    /// before reaching the requested count.
+    pub fn wait_for_sent(&self, count: u64, timeout: Duration) -> Result<bool> {
+        if self.viewers.is_empty() {
+            return Err(SdkError::Closed);
+        }
+        let start = Instant::now();
+        for viewer in &self.viewers {
+            let mut state = viewer
+                .stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while state.sent < count {
+                if state.stopped {
+                    return Err(SdkError::Closed);
+                }
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                state = viewer
+                    .progress
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
+        Ok(true)
     }
     #[must_use]
     pub fn needs_idr(&self) -> bool {
@@ -428,6 +478,7 @@ mod tests {
             publisher.viewers.push(Viewer {
                 queue: Some(queue),
                 stats: Arc::default(),
+                progress: Arc::default(),
                 worker: None,
                 audio: false,
                 max_bytes: 64,

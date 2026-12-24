@@ -60,6 +60,28 @@ class Measurements(unittest.TestCase):
         self.assertEqual(result["repaired_strips"], 1)
         self.assertEqual(result["media_mbps"], 144)
         self.assertAlmostEqual(result["cpu_cores"], 0.6)
+        self.assertEqual(result["start_lag_us"], [0, 0, 0])
+        self.assertEqual(result["failed_gates"], [])
+
+    def test_late_start_is_separate_from_sdk_latency(self):
+        path = self.root / "tx.trace"
+        path.write_text(path.read_text().replace("T 120 2000000000 0 ", "T 120 2000000000 16000000 "))
+        self.args.gate = False
+        result, failures = self.measure(
+            "R 120 2002000000 500000 0\nR 121 2020666666 500000 1\nR 122 2039333333 500000 0\n"
+        )
+        self.assertEqual(result["start_lag_us"], [0, 16000, 16000])
+        self.assertEqual(result["sdk_us"], [4100, 6100, 6100])
+        self.assertEqual(result["scheduled_p99_us"], 18100)
+        self.assertEqual(result["failed_gates"], ["deadlines"])
+        self.assertEqual(failures, [])
+
+    def test_external_transport_excludes_codec_intervals(self):
+        self.args.mode = "avc"
+        result, _ = self.measure(
+            "R 120 2002000000 500000 0 500\nR 121 2020666666 500000 1 500\nR 122 2039333333 500000 0 500\n"
+        )
+        self.assertEqual(result["between_codecs_us"], [3100, 5100, 5100])
 
     def test_live_requires_audio_and_uses_profile_ceiling(self):
         self.args.mode="hevc"

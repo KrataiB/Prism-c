@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, quality, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, quality, timing, sample, gate, hosted-codecs, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -23,7 +23,7 @@ on:
         required: true
         options: [macOS, Linux, Windows]
       frames:
-        description: Measured frames per compare or loss trial
+        description: Measured frames per hosted timing trial
         type: choice
         required: true
         options: ['600', '10800']
@@ -45,7 +45,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","quality","loss"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","quality","timing","sample","gate","hosted-codecs","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
     runs-on: macos-15
     timeout-minutes: 350
     steps:
@@ -73,8 +73,25 @@ jobs:
           cargo test --release --locked -p prism-sdk --features jpegxs --test studio_quality -- \
             --include-ignored --color never --test-threads=1 --show-output | tee "$RUNNER_TEMP/quality.log"
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/quality.log" fidelity_metrics_match_constant_images studio_quality
-      - name: Compare stripped executables or sweep media packet loss
-        if: inputs.experiment != 'quality'
+      - name: Check hosted VideoToolbox output, feedback and software interoperability
+        if: inputs.experiment == 'hosted-codecs'
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/prism-codecs.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          python3 -m pip download --only-binary=:all: --require-hashes --no-deps \
+            --dest "$work" -r tools/requirements-ffmpeg-macos.txt
+          for tool in ffmpeg ffprobe; do
+            unzip -p "$work"/*.whl "*/$tool" > "$work/$tool"
+            chmod +x "$work/$tool"
+            "$work/$tool" -version
+          done
+          export PATH="$work:$PATH"
+          cargo test --release --locked -p prism-hw --test live_interop -- --ignored \
+            --test-threads=1 --color never --show-output | tee "$work/results"
+          python3 -I tools/require-tests.py < "$work/results" \
+            x264_to_prism x265_to_prism live_hardware_bidirectional live_idr_feedback
+      - name: Measure stripped executable and network performance
+        if: inputs.experiment != 'quality' && inputs.experiment != 'hosted-codecs'
         env:
           EXPERIMENT: ${{ inputs.experiment }}
           MODE: ${{ inputs.mode }}
@@ -91,20 +108,38 @@ jobs:
             python3 -I tools/qualify.py "$RUNNER_TEMP/$1" "$MODE" --profile "$1" \
               --frames "$FRAMES" --loss "$2" | tee -a "$results"
           }
-          if [[ "$EXPERIMENT" == loss ]]; then
+          if [[ "$EXPERIMENT" == timing ]]; then
+            for timer in coarse absolute absolute coarse; do
+              unset PRISM_COARSE_TIMING
+              if [[ "$timer" == coarse ]]; then export PRISM_COARSE_TIMING=1; fi
+              trial performance 0
+            done
+            cat "$results" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$EXPERIMENT" == loss ]]; then
             for rate in 0 0.001 0.005 0.01 0.03 0.05; do trial performance "$rate"; done
             for effect in burst reorder jitter; do
               python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
                 --frames "$FRAMES" --impairment "$effect" | tee -a "$results"
             done
             cat "$results" >> "$GITHUB_STEP_SUMMARY"
-          else
+          elif [[ "$EXPERIMENT" == compare ]]; then
             for round in 0 1 2 3 4; do
               for offset in 0 1 2; do
                 trial "${profiles[$(((round+offset)%3))]}" 0
               done
             done
             python3 -I tools/compare-endpoints.py < "$results" >> "$GITHUB_STEP_SUMMARY"
+          else
+            args=()
+            case "$EXPERIMENT" in
+              sample) ;;
+              gate) args=(--gate) ;;
+              hosted-fanout) args=(--viewers 4) ;;
+              hosted-streams) args=(--streams 4) ;;
+              *) exit 2 ;;
+            esac
+            python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
+              --frames "$FRAMES" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
   hardware:

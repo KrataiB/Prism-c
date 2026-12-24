@@ -39,6 +39,8 @@ and distinct chroma rows for the full-size hardware conversion.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.
+One late sender start adds 16 ms to scheduled latency. Two half-millisecond
+codec stages are subtracted only for serial access units.
 
 live.rs uses disposable per-viewer identities, synthetic payloads, LPCM16
 zero samples and a three-byte opaque Opus packet. live_profiles.rs uses

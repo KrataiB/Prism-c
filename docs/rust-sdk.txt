@@ -191,6 +191,9 @@ a hint. Pass the pinned camera public key to StreamConfig on the viewer.
    failed workers, transport counters and per-viewer recommendations.
    A full queue drops work locally. The worker suppresses dependent frames
    after a video gap until it can send a fresh IDR.
+   For diagnostics, wait_for_sent(count, timeout) waits for local worker
+   sends across all attached viewers. Each count starts at attachment.
+   Keep this blocking operation off the capture thread in live use.
 5. On the viewer, use subscription.receiver() for the normal receive loop.
    Complete every external decode with finish_access_unit(unit, success).
    Use set_tally on changes and periodically. Read the combined program and

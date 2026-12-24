@@ -68,3 +68,8 @@ a separate service. LiveEncoderConfig adds presets to prism-hw and leaves
 the existing VtEncoderConfig layout intact. Windows require_hardware now
 excludes software encoders during enumeration. Reject unsupported hosts or
 supply independently encoded access units. See rust-sdk.txt.
+
+Publisher::wait_for_sent adds an optional bounded wait for diagnostics.
+prism_platform::clock::wait_until takes an absolute monotonic Instant.
+On macOS request_video_qos opts the calling thread into user-initiated
+scheduling. Existing applications retain their own scheduling policy.

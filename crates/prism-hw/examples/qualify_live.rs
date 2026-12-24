@@ -139,13 +139,18 @@ impl Trial {
         let silence: Arc<[u8]> = vec![0; 192_000 / self.fps as usize].into();
         let mut cpu = 0;
         let mut rss = 0;
+        let coarse = env::var_os("PRISM_COARSE_TIMING").is_some();
         let start = Instant::now();
         let mut last_bytes = 0;
         let mut last_drops = 0;
         for id in 0..self.count {
             let due =
                 start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / u64::from(self.fps));
-            thread::sleep(due.saturating_duration_since(Instant::now()));
+            if coarse {
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+            } else {
+                prism_platform::clock::wait_until(due);
+            }
             if id == 120 {
                 cpu = cpu_time_us();
                 rss = peak_rss_bytes();
@@ -184,17 +189,14 @@ impl Trial {
             };
             // Only the measurement driver waits for counters. A blocked worker
             // counts against the next deadline and cannot hide a missing picture.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if publisher.stats().all(|v| {
-                    assert!(!v.stopped && v.discarded == 0, "viewer dropped");
-                    v.sent > u64::from(id)
-                }) {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "worker timeout");
-                thread::sleep(Duration::from_micros(50));
-            }
+            assert!(
+                publisher.wait_for_sent(u64::from(id) + 1, Duration::from_secs(2))?,
+                "worker timeout"
+            );
+            assert!(
+                publisher.stats().all(|v| !v.stopped && v.discarded == 0),
+                "viewer dropped"
+            );
             let stats = publisher.stats().next().unwrap().transport;
             let bytes = stats.wire_payload_bytes + 28 * stats.packets_sent;
             let jitter = publisher
@@ -313,6 +315,10 @@ impl Trial {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if env::var_os("PRISM_COARSE_TIMING").is_none() {
+        prism_platform::clock::request_video_qos()?;
+    }
     let args: Vec<_> = env::args().collect();
     let [_, role, name, dir, addr, count, loss, streams, viewers] = args.as_slice() else {
         return Err("invalid endpoint arguments".into());

@@ -72,6 +72,10 @@ fn source(id: u32, nv12: bool) -> FrameBuffer {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    if env::var_os("PRISM_COARSE_TIMING").is_none() {
+        prism_platform::clock::request_video_qos()?;
+    }
     let args: Vec<_> = env::args().collect();
     let [_, role, mode, dir, addr, count, loss, streams] = args.as_slice() else {
         panic!("role mode rendezvous receiver frames loss streams")
@@ -133,6 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         }
         start_cpu = cpu_time_us();
+        let coarse = env::var_os("PRISM_COARSE_TIMING").is_some();
         let start = Instant::now();
         for id in 0..count {
             if id == 120 {
@@ -140,7 +145,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 warm_cpu = cpu_time_us();
             }
             let due = start + Duration::from_nanos(u64::from(id) * 1_000_000_000 / 60);
-            thread::sleep(due.saturating_duration_since(Instant::now()));
+            if coarse {
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+            } else {
+                prism_platform::clock::wait_until(due);
+            }
             let frame = &mut frames[id as usize % 2];
             frame.set_pts_90khz(id.wrapping_mul(1500));
             let before = sender.stats();

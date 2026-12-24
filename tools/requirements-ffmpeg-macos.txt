@@ -1,0 +1,2 @@
+# Isolated Actions-only universal2 oracle. Extract only ffmpeg and ffprobe.
+ffmpeg-binaries==1.1.0 --hash=sha256:a3e5a57dbd29d9739b0f42f8342739966a069b6f0ac48ab72a75d9a0625808a5
