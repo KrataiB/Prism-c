@@ -27,7 +27,7 @@ impl Hint {
         // The number objects live across the call, and both entropy values
         // and the Boolean are system constants of the documented CF type.
         unsafe {
-            let (key, value) = match self {
+            let (key, value): (ffi::CFStringRef, ffi::CFTypeRef) = match self {
                 Self::Standard => return true,
                 Self::MaximumRate => (
                     ffi::kVTCompressionPropertyKey_MaximumRealTimeFrameRate,
