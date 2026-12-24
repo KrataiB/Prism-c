@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, quality, rate-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, paired, quality, rate-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -68,7 +68,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","quality","rate-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","paired","quality","rate-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
     runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
@@ -90,6 +90,19 @@ jobs:
             rustc -vV | grep -F 'host: aarch64-apple-darwin'
           fi
           python3 -c 'import sys; assert sys.version_info >= (3,10)'
+      - name: Check out baseline for paired timing
+        if: inputs.experiment == 'paired'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 22111348e1a1e81db5302a23e0fef4753cb53974
+          path: pair-reference
+          persist-credentials: false
+      - name: Compare revisions on the same runner
+        if: inputs.experiment == 'paired'
+        env:
+          MODE: ${{ inputs.mode }}
+          FRAMES: ${{ inputs.frames }}
+        run: bash tools/paired-revisions.sh
       - name: Compare Studio gain tables on the same input samples
         if: inputs.experiment == 'rate-study'
         run: |
@@ -134,7 +147,7 @@ jobs:
         if: inputs.experiment == 'hosted-studio'
         run: bash tools/check-studio.sh
       - name: Measure stripped executable and network performance
-        if: inputs.experiment != 'quality' && inputs.experiment != 'rate-study' && inputs.experiment != 'hosted-codecs' && inputs.experiment != 'hosted-studio'
+        if: inputs.experiment != 'paired' && inputs.experiment != 'quality' && inputs.experiment != 'rate-study' && inputs.experiment != 'hosted-codecs' && inputs.experiment != 'hosted-studio'
         env:
           EXPERIMENT: ${{ inputs.experiment }}
           MODE: ${{ inputs.mode }}

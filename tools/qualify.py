@@ -144,7 +144,7 @@ def summarize(folder, options):
     require(current is None and sent == options.frames + 120, "inconsistent endpoint traces")
     require(last > first, "invalid trial duration")
     link, pacing = budget(options)
-    metrics = dict(revision=os.environ["GITHUB_SHA"], mode=options.mode,
+    metrics = dict(revision=getattr(options, "revision", os.environ["GITHUB_SHA"]), mode=options.mode,
                    profile=options.profile, streams=options.streams, viewers=options.viewers,
                    scene=options.scene, frame_path=options.frame_path, link_mbps=link, pacing_mbps=pacing, loss=options.loss,
                    impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
@@ -337,6 +337,7 @@ if __name__ == "__main__":
     parser.add_argument("binary",type=Path)
     parser.add_argument("mode",choices=(*WIRE_LIMIT,"i422","nv12"))
     parser.add_argument("--profile", default="release")
+    parser.add_argument("--built-from", type=Path, help="checkout used to build a paired loopback endpoint")
     parser.add_argument("--link", choices=LINKS, default=os.environ.get("PRISM_LINK_MBPS", "default"))
     parser.add_argument("--frame-path", choices=("packed", "surface"),
                         default=os.environ.get("PRISM_FRAME_PATH", "packed"))
@@ -350,6 +351,11 @@ if __name__ == "__main__":
     parser.add_argument("--gate",action="store_true")
     args=parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS")=="true","Actions only")
+    if args.built_from is not None:
+        require(args.role == "both" and not args.gate, "paired comparison requires diagnostic loopback")
+        args.revision = subprocess.check_output(
+            ["git", "-C", str(args.built_from), "rev-parse", "HEAD"], text=True
+        ).strip()
     validate_frame_path(args, sys.platform)
     require(args.scene in ("bars", "detail") and args.link in LINKS, "invalid scene or link")
     require(not args.impairment or (args.role=="both" and args.viewers==args.streams==1 and not args.gate and not args.loss),

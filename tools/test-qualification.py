@@ -11,7 +11,9 @@ import unittest
 summarize = runpy.run_path(str(Path(__file__).with_name("qualify.py")))["summarize"]
 
 
-compare = runpy.run_path(str(Path(__file__).with_name("compare-endpoints.py")))["compare"]
+comparison = runpy.run_path(str(Path(__file__).with_name("compare-endpoints.py")))
+compare = comparison["compare"]
+paired = comparison["paired"]
 
 
 class Measurements(unittest.TestCase):
@@ -165,6 +167,31 @@ class Measurements(unittest.TestCase):
                 compare([dict(trials[0], **{name: value}), *trials[1:]])
         with self.assertRaises(ValueError):
             compare(trials[:-1])
+
+    def test_same_runner_pairs_require_balanced_order_and_equal_settings(self):
+        result, _ = self.measure("R 120 2002000000 1 0\n")
+        base, candidate = "a" * 40, "b" * 40
+        trials = []
+        for revision in [base, candidate, candidate, base] * 4:
+            old = revision == base
+            trials.append(dict(result, revision=revision, profile="performance",
+                               binary_bytes=100 if old else 90, path="loopback", clock_error_us=0,
+                               sdk_us=[3000, 4000, 5000] if old else [2000, 4000, 6000]))
+        with redirect_stdout(StringIO()) as out:
+            paired(trials, base, candidate)
+        self.assertIn("throughput (8/8)", out.getvalue())
+        self.assertIn("SDK p50 ms | 3.000 | 2.000 | -1.000 | 8/8", out.getvalue())
+        self.assertIn("SDK p99 ms | 5.000 | 6.000 | +1.000 | 0/8", out.getvalue())
+        self.assertIn("SDK p95 ms | 4.000 | 4.000 | +0.000 | 0/8", out.getvalue())
+        for name, value in [("revision", candidate), ("binary_bytes", 101), ("frames", 4),
+                            ("profile", "compact"), ("scene", "detail"), ("loss", 0.1),
+                            ("frame_path", "surface"), ("timer", "coarse"), ("sdk_us", None)]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                paired([dict(trials[0], **{name: value}), *trials[1:]], base, candidate)
+        with self.assertRaises(ValueError):
+            paired(trials[:-1], base, candidate)
+        with self.assertRaises(ValueError):
+            paired(trials, candidate, candidate)
 
     def test_absent_and_late_are_both_missed(self):
         result, failures = self.measure("R 120 2020000000 500000 0\nR 122 2039333333 500000 0\n")

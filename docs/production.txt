@@ -134,6 +134,12 @@ workloads and lists failed gates across all five runs per profile.
                 performance (fat LTO) and compact (size optimization and
                 thin LTO). Choose each mode separately. Use 600 measured
                 pictures for exploration, then 10,800 for comparisons.
+  paired        Compare performance builds of the pinned baseline and
+                workflow revision on the same runner. Execute eight pairs,
+                alternating which build goes first. Use the same driver,
+                settings, inputs and warmup. Report each trial, the median
+                paired change and the count of decreases. These are
+                descriptive results. A repeated file size is one build.
   quality       Eight Studio loopback pictures across both budgets. Require
                 each Y, U and V PSNR >= 40 dB and luma SSIM >= 0.98 per
                 picture. SSIM uses 8x8 blocks and population covariance.

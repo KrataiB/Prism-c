@@ -78,6 +78,9 @@ and that the late release cannot replace the subsequent complete picture.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.
+The paired comparison test uses eight alternating pairs with p50 lower
+by 1 ms, p95 unchanged and p99 higher by 1 ms. It also changes one
+workload field at a time and rejects missing or swapped runs.
 One late sender start adds 16 ms to scheduled latency. Two half-millisecond
 codec stages are subtracted only for serial access units.
 
