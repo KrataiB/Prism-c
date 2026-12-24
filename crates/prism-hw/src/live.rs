@@ -155,7 +155,7 @@ impl LiveEncoder {
         })
     }
 
-    /// Encode a borrowed macOS IOSurface without a CPU upload. The caller
+    /// Encode a borrowed macOS `IOSurface` without a CPU upload. The caller
     /// supplies limited-range NV12 (420v) with BT.709 colorimetry and keeps
     /// the surface stable until this synchronous call returns.
     ///
