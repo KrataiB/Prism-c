@@ -43,6 +43,9 @@ and distinct chroma rows for the full-size hardware conversion.
 The independent Studio decoder check uses bars at offset seven with a
 720-column diagonal gradient. It compares both chroma planes and luma at
 strip heights 16, 128, 144 and 136, covering the final partial slice.
+The Rust decoder tests also use a centered constant strip and high-entropy
+planes generated from 0x10203040 with a fixed linear congruential sequence.
+The general oxideav decoder supplies the expected bytes for those planes.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.

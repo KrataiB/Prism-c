@@ -445,7 +445,9 @@ fn restart_ignores_old_control_and_delivers_media_that_confirms_the_handshake() 
                 MsgType::DATA => {
                     // Forward only the data packet. A repair must not mask loss.
                     relay.send_to(&packet[..n], addr).unwrap();
-                    return dropped;
+                    // Keep the port bound until the sender also flushes
+                    // parity. Windows can report a closed UDP destination.
+                    return (dropped, relay);
                 }
                 _ => {
                     relay.send_to(&packet[..n], addr).unwrap();
@@ -456,7 +458,8 @@ fn restart_ignores_old_control_and_delivers_media_that_confirms_the_handshake() 
     });
     let mut sender = Sender::connect(cfg).unwrap();
     sender.send_access_unit(b"picture", 2345, true).unwrap();
-    assert!(forward.join().unwrap() > 0);
+    let (dropped, _relay) = forward.join().unwrap();
+    assert!(dropped > 0);
     let au = receiver.join().unwrap();
     assert_eq!((au.frame_id, au.pts_90khz, au.is_idr), (0, 2345, true));
     assert_eq!(au.payload, b"picture");

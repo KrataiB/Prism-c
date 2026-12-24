@@ -80,3 +80,45 @@ fn encoded_sign_cost_matches_uniform_quantization() {
         }
     }
 }
+
+#[test]
+fn centered_strip_decodes_and_never_accepts_short_entropy_data() {
+    let y = vec![128; 1920 * 16];
+    let c = vec![128; 960 * 16];
+    let data = Encoder::default().encode([&y, &c, &c], 16, 3333).unwrap();
+    let mut decoder = super::Decoder::default();
+    assert_eq!(
+        decoder.decode(&data, 16).unwrap().unwrap(),
+        [y, c.clone(), c]
+    );
+    assert!(decoder.decode(&data, 144).unwrap().is_none());
+    for size in [0, 5, 98, 104, 111, 160, 275, 2998, 3332] {
+        let mut cut = data[..size].to_vec();
+        if size >= 16 {
+            cut[12..16].copy_from_slice(&(size as u32).to_be_bytes());
+        }
+        assert!(!matches!(decoder.decode(&cut, 16), Ok(Some(_))));
+    }
+    for (index, value) in [
+        (105, 0xff),
+        (107, 32),
+        (108, 24),
+        (116, 8),
+        (120, 0),
+        (3332, 0),
+    ] {
+        let mut bad = data.clone();
+        bad[index] = value;
+        assert_eq!(decoder.decode(&bad, 16), Err(Status::Invalid), "at {index}");
+    }
+    let mut legacy = data;
+    legacy[32] = 8;
+    assert!(decoder.decode(&legacy, 16).unwrap().is_none());
+}
+
+#[test]
+fn inverse_lifting_uses_the_next_even_sample_and_extends_the_edges() {
+    let mut samples = [1, 7, -2, 4];
+    transform::join(&mut samples, &mut [0; 4]);
+    assert_eq!(samples, [2, 2, 6, 10]);
+}

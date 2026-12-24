@@ -47,3 +47,62 @@ pub(super) fn forward(
         split(&mut low[..w >> i], scratch);
     }
 }
+
+pub(super) fn join(line: &mut [i32], scratch: &mut [i32]) {
+    let n = line.len() / 2;
+    let (low, high) = line.split_at(n);
+    let pairs = scratch[..line.len()].as_chunks_mut::<2>().0;
+    pairs[0][0] = low[0] - ((high[0] + 1) >> 1);
+    for ((pair, &value), taps) in pairs[1..].iter_mut().zip(&low[1..]).zip(high.windows(2)) {
+        pair[0] = value - ((taps[0] + taps[1] + 2) >> 2);
+    }
+    for i in 0..n - 1 {
+        pairs[i][1] = high[i] + ((pairs[i][0] + pairs[i + 1][0]) >> 1);
+    }
+    pairs[n - 1][1] = high[n - 1] + pairs[n - 1][0];
+    line.copy_from_slice(&scratch[..line.len()]);
+}
+
+fn sample(x: i32) -> u8 {
+    (((x + 2048) >> 12) + 128).clamp(0, 255) as u8
+}
+
+// Resolve the preceding odd row once both neighbouring even samples
+// are known. Keep just the previous low/high pair for each component.
+pub(super) fn inverse(
+    plane: &mut [u8],
+    row: usize,
+    previous: &mut [i32],
+    input: &mut [i32],
+    scratch: &mut [i32; WIDTH],
+) {
+    let w = input.len() / 2;
+    let (low, high) = input.split_at_mut(w);
+    for i in (0..5).rev() {
+        join(&mut low[..w >> i], scratch);
+    }
+    join(high, scratch);
+    let (even, detail) = previous.split_at_mut(w);
+    if row == 0 {
+        detail.copy_from_slice(high);
+    }
+    for ((value, &before), &after) in low.iter_mut().zip(&*detail).zip(&*high) {
+        *value -= (before + after + 2) >> 2;
+    }
+    if row > 0 {
+        let odd = &mut plane[(row - 1) * w..][..w];
+        for (((out, &d), &a), &b) in odd.iter_mut().zip(&*detail).zip(&*even).zip(&*low) {
+            *out = sample(d + ((a + b) >> 1));
+        }
+    }
+    for (out, &value) in plane[row * w..][..w].iter_mut().zip(&*low) {
+        *out = sample(value);
+    }
+    if (row + 2) * w == plane.len() {
+        for ((out, &a), &d) in plane[(row + 1) * w..].iter_mut().zip(&*low).zip(&*high) {
+            *out = sample(d + a);
+        }
+    } else {
+        previous.copy_from_slice(input);
+    }
+}

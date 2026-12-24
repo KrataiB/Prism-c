@@ -46,3 +46,33 @@ fn studio_decodes_with_svt() {
         );
     }
 }
+
+#[test]
+fn studio_pixels_match_general_jpegxs_decode() {
+    let codec = JpegXsCodec::new(crate::JpegXsConfig::default()).unwrap();
+    let mut frame = VideoFrame::synthetic_1080p(3);
+    let mut state = 0x1020_3040u32;
+    for plane in [&mut frame.y, &mut frame.u, &mut frame.v] {
+        for sample in plane.iter_mut().take(1920 * 16) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *sample = (state >> 24) as u8;
+        }
+    }
+    let mut decoder = prism::codec::studio::Decoder::default();
+    for (id, target) in [(0, 3333), (1, 29_630), (0, 48_001)] {
+        let (geom, strip) = frame.strip_view(GeometryId::EvenRowBoundaries, id).unwrap();
+        let mut input = JpegXsCodec::prepare(strip).unwrap();
+        let bytes = JpegXsCodec::live_strip(&mut input, target).unwrap();
+        let general =
+            oxideav_jpegxs::decode_with(&bytes, &oxideav_jpegxs::DecodeOptions::default()).unwrap();
+        let fast = decoder.decode(&bytes, geom.height).unwrap().unwrap();
+        let (y, u, v) = codec.decode_strip(id, geom, 1920, &bytes).unwrap();
+        for ((plane, reference), sdk) in fast.iter().zip(&general.planes).zip([y, u, v]) {
+            assert!(
+                plane == &reference.data,
+                "mismatch against oxideav on strip {id}"
+            );
+            assert!(plane == &sdk);
+        }
+    }
+}

@@ -5,11 +5,13 @@
 //! through horizontal level two. Each remaining band has its own packet
 //! with all three components in Y, Cb, Cr order.
 
+mod decode;
 mod encode;
 #[cfg(test)]
 mod tests;
 mod transform;
 
+pub use decode::Decoder;
 pub use encode::Encoder;
 
 const WIDTH: usize = 1920;

@@ -149,6 +149,7 @@ jobs:
           fi | tee "$RUNNER_TEMP/jpegxs.log"
           "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
             codec::studio_filter_preserves_edges_and_partial_tiles \
+            codec::studio_reference::studio_pixels_match_general_jpegxs_decode \
             tests::sdk_end_to_end_jpegxs_parallel_loopback \
             software_codec_delivers_every_frame_with_the_default_budget
 
@@ -163,6 +164,8 @@ jobs:
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/studio.log" \
             codec::studio::tests::five_three_lifting_uses_symmetric_edges \
             codec::studio::tests::constant_strip_has_a_fixed_main_header_and_zero_coefficients \
+            codec::studio::tests::centered_strip_decodes_and_never_accepts_short_entropy_data \
+            codec::studio::tests::inverse_lifting_uses_the_next_even_sample_and_extends_the_edges \
             codec::studio::tests::weights_refine_one_band_at_a_time \
             codec::studio::tests::encoded_sign_cost_matches_uniform_quantization
           cargo clippy --locked -p prism-media --features studio --all-targets -- -D warnings
