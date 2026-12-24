@@ -98,6 +98,9 @@ A missing job or failed gate leaves the affected capability unqualified.
   gate          Like sample, with a nonzero exit on any failed clean gate.
   hosted-codecs Independent AVC, HEVC and preview checks on virtual macOS
                 using a hash-pinned FFmpeg wheel in temporary storage.
+  hosted-studio Compare all 4:2:2 samples with SVT-JPEG-XS v0.10.0 on
+                four synthetic strips. The reference app runs only in
+                Actions and is separate from the distributed SDK.
   hosted-fanout One publisher and four loopback viewers of the same mode.
                 Requires Studio, Live or preview.
   hosted-streams Four independent loopback streams on the same runner.

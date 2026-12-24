@@ -60,42 +60,81 @@ pub fn request_video_qos() -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn darwin_wait(delay: Duration) -> bool {
-    #[repr(C)]
-    struct Timebase {
-        numer: u32,
-        denom: u32,
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ptr;
+
+    thread_local! {
+        static TIMER: Option<OwnedFd> = {
+            // SAFETY: kqueue takes no arguments. On success it transfers
+            // ownership of a new descriptor to the calling thread.
+            let fd = unsafe { libc::kqueue() };
+            if fd < 0 {
+                None
+            } else {
+                // SAFETY: this is the only owner of the fresh descriptor.
+                let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+                // SAFETY: fd remains open and F_SETFD takes an integer flag.
+                let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                (rc == 0).then_some(queue)
+            }
+        };
     }
-    unsafe extern "C" {
-        fn mach_absolute_time() -> u64;
-        fn mach_timebase_info(info: *mut Timebase) -> i32;
-        fn mach_wait_until(deadline: u64) -> i32;
-    }
-    static SCALE: LazyLock<Option<Timebase>> = LazyLock::new(|| {
-        let mut scale = Timebase { numer: 0, denom: 0 };
-        // SAFETY: the C layout matches mach_timebase_info_data_t. The
-        // writable buffer remains live through the call.
-        let rc = unsafe { mach_timebase_info(&raw mut scale) };
-        (rc == 0 && scale.numer != 0 && scale.denom != 0).then_some(scale)
-    });
-    let Some(scale) = SCALE.as_ref() else {
+    let Ok(ns) = isize::try_from(delay.as_nanos()) else {
         return false;
     };
-    let ticks = delay.as_nanos() * u128::from(scale.denom) / u128::from(scale.numer);
-    let Ok(ticks) = u64::try_from(ticks) else {
-        return false;
-    };
-    // SAFETY: both calls take only scalar values and use the same Mach
-    // uptime clock. A failed wait falls back to the portable sleep.
-    unsafe {
-        mach_absolute_time()
-            .checked_add(ticks)
-            .is_some_and(|due| mach_wait_until(due) == 0)
-    }
+    TIMER
+        .try_with(|timer| {
+            let Some(queue) = timer else { return false };
+            // A one-shot timer with NOTE_CRITICAL asks Darwin to minimize
+            // coalescing. Replacing the same identifier also handles a signal
+            // interrupting a previous wait on this thread.
+            let change = libc::kevent {
+                ident: 1,
+                filter: libc::EVFILT_TIMER,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
+                data: ns,
+                udata: ptr::null_mut(),
+            };
+            let mut result = change;
+            // SAFETY: the queue is live. Each pointer addresses one initialized
+            // event until kevent returns. No user pointers are registered.
+            let count = unsafe {
+                libc::kevent(
+                    queue.as_raw_fd(),
+                    &raw const change,
+                    1,
+                    &raw mut result,
+                    1,
+                    ptr::null(),
+                )
+            };
+            count == 1 && result.flags & libc::EV_ERROR == 0
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn video_timer_rearms_and_is_private_to_the_calling_thread() {
+        let workers = std::array::from_fn::<_, 2, _>(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..3 {
+                    let delay = Duration::from_millis(2);
+                    let start = Instant::now();
+                    assert!(darwin_wait(delay));
+                    assert!(start.elapsed() >= delay);
+                }
+            })
+        });
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
 
     #[test]
     fn video_wait_reaches_future_and_elapsed_deadlines() {

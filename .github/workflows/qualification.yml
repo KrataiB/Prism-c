@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, quality, timing, sample, gate, hosted-codecs, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, quality, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -45,7 +45,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","quality","timing","sample","gate","hosted-codecs","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","quality","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
     runs-on: macos-15
     timeout-minutes: 350
     steps:
@@ -90,8 +90,29 @@ jobs:
             --test-threads=1 --color never --show-output | tee "$work/results"
           python3 -I tools/require-tests.py < "$work/results" \
             x264_to_prism x265_to_prism live_hardware_bidirectional live_idr_feedback
+      - name: Fetch independent Studio decoder
+        if: inputs.experiment == 'hosted-studio'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OpenVisualCloud/SVT-JPEG-XS
+          ref: 01bc7cc7123d2e4a3e330632fabec873f3cee62b # v0.10.0
+          path: svt-reference
+          persist-credentials: false
+      - name: Compare every decoded Studio pixel
+        if: inputs.experiment == 'hosted-studio'
+        run: |
+          export PRISM_SVT_WORK
+          PRISM_SVT_WORK=$(mktemp -d "$RUNNER_TEMP/prism-svt.XXXXXXXX")
+          trap 'rm -rf -- "$PRISM_SVT_WORK"' EXIT
+          cmake -S svt-reference -B "$PRISM_SVT_WORK/build" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DCMAKE_OUTPUT_DIRECTORY="$PRISM_SVT_WORK/bin"
+          cmake --build "$PRISM_SVT_WORK/build" --target SvtJpegxsDecApp --parallel 3
+          cargo test --release --locked -p prism-sdk --features jpegxs --lib studio_decodes_with_svt -- \
+            --ignored --color never --show-output | tee "$PRISM_SVT_WORK/results"
+          python3 -I tools/require-tests.py < "$PRISM_SVT_WORK/results" \
+            codec::studio_reference::studio_decodes_with_svt
       - name: Measure stripped executable and network performance
-        if: inputs.experiment != 'quality' && inputs.experiment != 'hosted-codecs'
+        if: inputs.experiment != 'quality' && inputs.experiment != 'hosted-codecs' && inputs.experiment != 'hosted-studio'
         env:
           EXPERIMENT: ${{ inputs.experiment }}
           MODE: ${{ inputs.mode }}

@@ -8,6 +8,9 @@ use crate::config::CodecKind;
 use crate::error::{Result, SdkError};
 use crate::frame::VideoFrame;
 
+#[cfg(all(test, feature = "jpegxs"))]
+mod studio_reference;
+
 /// Pure-Rust strip encoder/decoder backend used by [`crate::Sender`] and [`crate::Receiver`].
 pub trait VideoCodec: Send + Sync {
     /// Wire [`CodecProfile`] identifier.
