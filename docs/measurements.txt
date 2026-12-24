@@ -1,0 +1,95 @@
+Prism qualification evidence
+============================
+
+Decision
+--------
+
+Keep the current SDK in evaluation. The measurements below are synthetic
+GitHub Actions loopback results. Physical LAN, production hardware,
+glass-to-glass latency, audio-device drift and 26/72-hour runs are open.
+Review production.txt for the complete criteria and experiment definitions.
+A passing short trial cannot override a failed longer trial.
+
+Initial pipelined Studio and Live baseline, 2026-12-24
+-----------------------------------------------------
+
+Revision 4ce6bf5a636511b72cab093ff6a784e4c77f2586
+Rust 1.100.1, arm64 macOS 15.8.3, Apple M1 (Virtual), performance build.
+Each gate used a separate hosted machine, absolute timing, no induced
+loss, 120 warmup pictures and 10,800 measured pictures at 1080p60.
+The byte count covers the combined send/receive executable after strip
+and ad hoc signing. CPU and RSS sum the two running processes.
+
+  Mode      Received  Missed   FPS    SDK p50 / p95 / p99 ms     IP Mbps
+  Studio      10670     737   59.28   10.383  15.493  21.712   143.502
+  AVC         10798    3873   59.99   15.263  22.833  36.338    61.758
+  HEVC        10800    2268   59.97   14.395  20.808  36.659    45.462
+
+  Mode        CPU cores   Peak MiB   Growth   Audio p99 ms   Binary bytes
+  Studio         1.614      96.13    26.07%       18.694       1,370,672
+  AVC            0.281      77.61     0.02%       15.326         907,728
+  HEVC           0.220      76.23     0.39%       14.681         907,728
+
+All three runs failed the scheduled deadline and SDK latency criteria.
+Studio also failed delivery, CPU and memory. AVC missed two pictures.
+HEVC delivered every picture. The median times spent between encode and
+decode were 0.818 ms for AVC and 0.617 ms for HEVC. At p99 the source was
+already late by over 160 ms before waiting for scheduled capture on both
+Live runs. The SDK percentiles exclude that wait. Miss counts include it.
+
+  Studio  https://github.com/KrataiB/Prism-c/actions/runs/51530895120
+  AVC     https://github.com/KrataiB/Prism-c/actions/runs/51530899612
+  HEVC    https://github.com/KrataiB/Prism-c/actions/runs/51530904219
+
+The shorter Studio sample delivered 600/600 with p50/p95/p99 of
+6.844/10.301/12.234 ms, 1.10 cores and 74.83 MiB. Nine pictures missed
+their deadlines. Four simultaneous viewers on one virtual machine received
+557 to 566 of 600 each. Diagnostic workflows report failed gates in their
+output even if the job completes successfully.
+
+  Sample  https://github.com/KrataiB/Prism-c/actions/runs/51530627909
+  Fanout  https://github.com/KrataiB/Prism-c/actions/runs/51530638222
+
+Studio fidelity and compatibility
+---------------------------------
+
+The original independent decoder experiment on revision
+5be57321e7997075dc242bac070a134b689887da failed. SVT-JPEG-XS rejected
+the general encoder's Br=8 declaration. The fixed-budget Studio encoder
+now signals Br=4. On 4ce6bf5a636511b72cab093ff6a784e4c77f2586, every
+sample matched the SVT-JPEG-XS v0.10.0 decode at strip heights 16, 128,
+144 and 136. The separate fidelity test against unfiltered source pictures
+failed at both budgets.
+
+  Coded bytes   Minimum PSNR Y / U / V dB   Minimum SSIM-Y
+      225,000         39.71  41.15  42.12         0.95677
+      250,000         40.75  42.37  42.49         0.96135
+
+  Earlier mismatch  https://github.com/KrataiB/Prism-c/actions/runs/51528363191
+  Decoder match     https://github.com/KrataiB/Prism-c/actions/runs/51530643250
+  Fidelity          https://github.com/KrataiB/Prism-c/actions/runs/51530633060
+
+Live codec comparison
+---------------------
+
+Revision e5fc1060f23aafec15d0d12af6a64566583ea273 on an Apple M1
+(Virtual) with macOS 15.8.3 exercised both directions of the FFmpeg and
+platform codec path. The reference uses x264 for AVC and x265 for HEVC.
+The result covers these synthetic inputs on that runner.
+
+  Mode      Platform SSIM-Y    Reference SSIM-Y    Feedback to IDR
+  AVC              0.999628            0.999854          12.327 ms
+  HEVC             0.999797            0.999269          13.766 ms
+  Preview          0.999001            0.999218          unmeasured
+
+  https://github.com/KrataiB/Prism-c/actions/runs/51527222591
+
+Record for the next decision
+-----------------------------
+
+Keep one row per trial and per viewer. Record commit, run URL, run attempt,
+OS build, CPU, GPU and driver, device path, compiler and build profile,
+scene, frame count, fragment width, FEC, pacing, source and viewer count.
+Include dropped and late pictures, clock uncertainty, all percentiles,
+image metrics, wire rate, CPU, peak and sustained memory, executable size
+and every failed or unexecuted check. Use the same workload for comparison.

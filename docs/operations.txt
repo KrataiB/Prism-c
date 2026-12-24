@@ -1,0 +1,119 @@
+Operate a Prism feed on a private LAN
+====================================
+
+Start in a rehearsal environment. The current qualification status and
+known failed trials are in measurements.txt. The production decision
+requires all the evidence in production.txt, including real devices.
+
+Before connecting
+-----------------
+
+* Map each source, rendition, intended viewer and fallback route. Reserve
+  one UDP port per listener. For subscriptions allow the viewer to reach
+  the source port. For push allow the sender to reach the receiver port.
+  Return traffic carries feedback and session control. Keep the session
+  on the same tuple for its lifetime.
+* Verify each endpoint's full public key through a trusted channel. Store
+  identity files and the peer list in private application storage. Protect
+  the parent directory and backups. If a key changes, stop that pairing
+  and verify it again before resuming. Keep discovery labels free of secrets.
+* Use explicit LAN addresses when multicast discovery is unavailable.
+  Where discovery is enabled, browse on the intended IPv4 interface and
+  verify the selected peer even if the name and fingerprint match.
+* Confirm the camera format, frame cadence, decoder output and audio layout.
+  Keep program and preview on the same timebase. Confirm monitor range,
+  matrix and chroma layout against a reference image. Verify live Tally
+  independently for the preview and program buses.
+* Establish the path MTU. The default 1,390-byte fragment with an
+  authenticated P2 header occupies 1,458 IPv4 bytes or 1,478 IPv6 bytes.
+  Rebudget after adding a tunnel or changing the fragment width. Record
+  effective socket buffer sizes. On Linux the system receive limit may
+  cap the SDK's request. Monitor UDP drops and interface errors.
+
+Budget the busiest link
+-----------------------
+
+Account for every unicast copy, including any separate preview. The
+combined rate must fit the slower of the network path and destination.
+Reserve capacity for audio, control, feedback, encapsulation and bursts.
+The SDK helper recovery::stream_budget_mbps splits 80 percent of the
+link evenly among the requested streams. That is an initial pacing
+allocation. Measure the actual rates for the source and all subscribers.
+
+For example, four Studio viewers at the 150 Mbps video limit consume up
+to 600 Mbps of video traffic from the publisher. Four preview copies at
+3 Mbps each add 12 Mbps. Stereo 48 kHz 16-bit PCM adds 1.536 Mbps of sample
+payload per audio feed before headers. A preview source also needs another
+encode and a separate set of sessions. Verify host capacity and switch
+counters at full load. Native rate depends on picture content.
+
+Bring up and monitor
+--------------------
+
+1. Bring up the fallback route. Bind the Prism listener and publish its
+   discovery registration only once ready. Connect the verified viewer
+   and retire the occupied registration. Keep control polling active.
+2. Confirm the first complete picture, matching PTS and audio, and a
+   decodable IDR for Live. Check the actual encoder profile, queue depth
+   and image quality on a moving scene. Switch preview and program on
+   and off. Rehearse viewer departure and reconnect during playback.
+3. Track successive counter differences and session resets. Keep the
+   source, rendition, viewer index and session lifetime associated. Viewer
+   indices can change after detach. Record aggregate values and timestamps
+   without keys, pairing records or payloads.
+
+  Where                    Watch
+  Publisher::stats         discarded, sent, stopped, failed, needs_idr
+  Sender::stats            frames_sent, packets_sent, feedback_received,
+                           last_loss_permille, last_jitter_us, stale_idr_requests
+  Receiver::stats          strips_completed, strips_repaired, strips_expired,
+                           control_rejected, feedback_sent
+  Receiver::live_stats     expired_frames, evicted_frames, pool_hits,
+                           audio_drops, rekeys
+  Application              capture lag, decoded PTS gaps, displayed frames,
+                           A/V drift, process CPU and resident memory
+  Switch and host          port utilization, queue drops, UDP drops, link errors
+
+4. Rehearse rotation and reconnection. Request a new IDR after any lost
+   dependency. Renew state after rotation. Validate that the display never
+   plays an older frame after a newer one. Require a fresh picture before
+   switching back from fallback.
+
+Troubleshooting
+---------------
+
+  Symptom                  First checks and response
+  No discovery             Check registration lifetime, IPv4 interface,
+                           multicast scope and occupied port. Try a known
+                           endpoint with the same pinned peer.
+  Handshake timeout        Check initiation direction, listener, port,
+                           return path, peer identity, suite and format.
+                           Rebind a consumed listener before another call.
+  Format rejected          Match profile, layout, geometry, frame rate,
+                           strip count and capabilities. Check the probe.
+  MessageTooLarge          Lower width on reconnect, reevaluate FEC and
+                           packet budget. Keep the peer and suite pinned.
+  One viewer falls behind  Inspect its queue and path. Reduce its load or
+                           move it to a separate preview publisher.
+  All viewers fall behind  Check capture and encode duration first, then
+                           pacing, common switch egress and socket drops.
+  Live picture frozen      Report failed decodes. Honor needs_idr. Inspect
+                           complete Annex B units and parameter sets.
+  Audio leads or lags      Compare PTS using wrapping differences. Check
+                           rate, packet duration, queue drops and actual
+                           capture and playback clocks.
+  Stale lamp or label      Check control polling, refresh state, disconnect
+                           failed workers and reset UI on loss of contact.
+
+Rollback
+--------
+
+If a critical feed becomes unreliable, put the rehearsed backup on air.
+Withdraw the affected discovery registration. Stop capture, detach the
+viewer, close sessions and finish PXV writers. Restore the previous
+qualified endpoint pair and configuration with the original verified
+identities. Recheck format and Tally in preview before taking program.
+
+Record the exact revision, device and driver, times and counter deltas.
+Use synthetic inputs to reproduce the issue. Follow ../SECURITY.md for
+private reporting of security problems.

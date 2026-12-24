@@ -1,78 +1,93 @@
-Compatibility and test coverage
-===============================
+What can connect to Prism
+=========================
 
-Connecting two endpoints
-------------------------
+Endpoint choices
+----------------
 
-Prism uses its own UDP protocol. NDI endpoints cannot connect directly.
-Configure both peers with the same codec, dimensions, frame rate and pixel
-format. Verify each peer's public key before opening a session. P1 strip
-framing alone provides no peer authentication or confidentiality.
+Prism sends its own UDP datagrams. NDI is a studio workflow and performance
+reference. An NDI receiver, an RTP receiver and an FFmpeg demuxer each
+need an application adapter to use a Prism feed. See protocol.txt for the
+IDs and formats and rust-sdk.txt for the connecting APIs.
 
-The native lossless profile uses nine strips at 1920 x 1080. The strip
-boundaries depend on the pixel format. The two layouts use different chroma
-sampling and cannot be substituted for each other during a transfer.
+  Workflow             Who connects       Supported media
+  Native push          Source to Sink     i422 or NV12 lossless
+  Studio push          Source to Sink     JPEG XS in nine strips
+  External push        Source to Sink     Complete access units
+  Studio subscription  Sink to Source     1080p60 JPEG XS with jpegxs
+  Live subscription    Sink to Source     AVC or HEVC access units
+  Preview subscription Sink to Source     Independent AVC stream
 
-  Layout    ID    Sample order                    Bytes per 1080p frame
-  i422       0    Y, then U, then V                  4,147,200
-  NV12       2    Y, then interleaved UV             3,110,400
+A publisher accepts up to four unicast sessions with the same rendition.
+Allocate a separate listener and verified peer key for each. A viewer can
+subscribe to preview without receiving the main video. For a Native feed
+use the push APIs. Changing the initiation direction requires LIVE_V1
+at both ends. P1 alone offers no authentication or confidentiality.
 
-PXV v1 stores a 32-byte header followed by a 4-byte presentation timestamp
-and the samples for each frame. Timestamps use a 90 kHz clock. Lossless
-coding preserves the input samples. Converting between layouts can change
-them. See migration.txt for the Rust names and the application changes.
+Media combinations
+------------------
 
-What the tests cover
---------------------
+Native preserves the exact samples submitted. At 1920 x 1080, i422 has
+4,147,200 bytes and NV12 has 3,110,400 bytes. Changing chroma sampling
+can change samples. Preserve the format and the original PTS in PXV v1.
+Only i422 and NV12 can be stored directly. Raw, SplitBlocks and Radix10
+remain available for compatible peers. A pixel format enum value alone
+does not establish codec or hardware support.
 
-The SDK tests in ../crates/prism-sdk/tests/mixed_revisions.rs use v0.2.0
-as the other endpoint. CI builds that executable separately and requires
-four transfers, one in each direction for each layout. The tests compare
-identity readback, pairing codes, frame order, timestamps and complete PXV
-files against synthetic data. See ../tests/fixtures/README.txt for inputs.
+Studio carries nine independently decodable JPEG XS codestreams. Its
+fixed-budget encoder takes 8-bit planar 4:2:2 input and signals Main
+422.10. Compare both chroma planes and luma with the independent decoder
+on the chosen configuration. General JPEG XS uses separate settings and
+a different encoder. The fixed-budget reference checks cover Studio only.
+See measurements.txt for results, including the earlier header mismatch.
 
-For the revision you use, check the corresponding GitHub Actions run. The
-workspace tests leave these four cases to the SDK interoperability job.
-Loopback results cannot predict sustained throughput or end-to-end latency
-on a physical network. Cross-host loss, routed MTU behavior and full protocol
-conformance need separate measurements.
+Live uses limited-range BT.709 NV12, one Annex B access unit per picture
+and inline parameter sets on each IDR. The low-latency presets request
+H.264 High at 48 Mbps, H.265 Main at 38 Mbps and preview H.264 High at
+2 Mbps. No B pictures, a closed GOP and at most 20 pictures between IDRs
+are the target. Check the actual bitstream and delay on each device.
 
-Platform codecs
----------------
+x264 and x265 are reference encoders used through FFmpeg. The Rust SDK
+accepts independently encoded access units. The application owns encoder
+selection, configuration and any third-party distribution requirements.
+Length-prefixed samples and container bytes must be converted to complete
+Annex B pictures before using the Live path. The Annex B inspector checks
+framing and IDR requirements. Independent decode checks the output.
 
-  macOS     VideoToolbox       4K, 8K and sustained runs are opt-in.
-  Windows   Media Foundation   Windows CI requires H.264 output and checks
-                               the sequence of presentation timestamps.
-  Linux     V4L2 M2M           Encoding and decoding need a compatible device.
+The optional Efficient preset uses 4:2:2 HEVC with a distinct input
+contract. Do not substitute a Live Main NV12 device based on the shared
+HEVC profile number. Audio is negotiated separately. The SDK transports
+LPCM16 and application-encoded Opus. The peers agree on sample format,
+rate, channel layout and packet duration outside the handshake.
 
-A build alone cannot establish hardware support. Some optional checks return
-without encoding when a backend is unavailable. The FFmpeg comparison also
-requires FFmpeg on the runner. Confirm the actual codec path on the device.
-
-Release history
----------------
-
-The v0.2.0 results below cover that release, including its applications.
-For the current library checks, see ../CONTRIBUTING.md.
-
-  https://github.com/KrataiB/Prism-c/actions/runs/51311832372
-  https://github.com/KrataiB/Prism-c/blob/v0.2.0/docs/interop-compatibility.md#streaming-rewrite-results
-  https://github.com/KrataiB/Prism-c/tree/v0.2.0
-
-Subscription extension
+Compatibility evidence
 ----------------------
 
-P3 LIVE_V1 occupies capability bit 6 (0x40). Only the new subscription
-entry points offer it. Sink initiates and Source responds. Media and
-feedback keep their existing directions. CONTROL uses the P3 initiator
-direction. Both peers must agree on LIVE_V1. Tally (0x08) carries one
-byte with program in bit 0 and preview in bit 1. Metadata (0x07) carries
-0 to 252 opaque bytes. Both use existing authenticated control sequencing.
-Audio also requires the existing AUDIO flag and capability. Discovery
-uses _prism-src._udp.local. with name, fp and rendition TXT fields.
-The older _prism-udp._udp.local. remains a receiver service.
+  Check                     Scope
+  Mixed v0.2.0              Native push only, both directions, both layouts
+  Noise reference           Synthetic handshake vectors
+  x264_to_prism             FFmpeg AVC through Prism with independent decode
+  x265_to_prism             FFmpeg HEVC through Prism with independent decode
+  live_hardware_bidirectional
+                            Reference and platform codecs in both directions
+  live_idr_feedback         Feedback to independently checked refresh
+  studio_decodes_with_svt   Studio strip output against SVT-JPEG-XS
+  Studio quality            Original versus decoded pixels at two budgets
 
-AVC and HEVC retain their existing profile IDs with NV12 in VIDEO_FORMAT.
-No NDI transport, discovery, trademark certification or codec license is
-implied. The application supplies third-party encoders and Opus packets.
-PXV v1 and pairing record layouts are unchanged.
+CI builds the tagged v0.2.0 executable in an isolated directory and
+requires four transfers in ../crates/prism-sdk/tests/mixed_revisions.rs.
+They compare identities, pairing codes, timestamps, frame order and entire
+PXV files with independently written synthetic data. Subscription, audio
+and preview require their own tests on endpoints that support them.
+Historical source is available at
+https://github.com/KrataiB/Prism-c/tree/v0.2.0
+
+The platform adapters are VideoToolbox on macOS, Media Foundation on
+Windows and V4L2 M2M on Linux. A particular device may support only a
+subset. Windows CI checks H.264 output and PTS. Linux device operation
+requires a compatible M2M device and controls. VideoToolbox tests for
+sustained rates and higher resolutions run separately. A skipped test,
+a successful build, or a virtual device probe cannot establish availability
+on a physical device.
+
+See ../tests/fixtures/README.txt for synthetic inputs, production.txt for
+the required experiments and operations.txt for failure handling.

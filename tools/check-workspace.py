@@ -47,6 +47,21 @@ examples = ("apps/old", "prism-cli", "docs/phone-camera.txt",
 if not all(retired.search(s) for s in examples) or retired.search("use prism_sdk::Sender"):
     sys.exit("Retired reference self-check failed")
 
+guide_link = re.compile(
+    r"(?<![\w./-])((?:\.\./)+(?:[\w.-]+/)*[\w-]+\.(?:toml|md|txt|rs|py|sh|yml)"
+    r"|[a-z][\w-]*\.txt)(?![\w/-])"
+)
+sample = "../crates/one/src/lib.rs, migration.txt. See ../../.github/workflows/ci.yml"
+if guide_link.findall(sample) != [
+    "../crates/one/src/lib.rs", "migration.txt", "../../.github/workflows/ci.yml"
+] or guide_link.search("https://example.com/old.txt"):
+    sys.exit("Guide link self-check failed")
+
+readme = Path("README.md").read_text(encoding="utf-8")
+for guide in Path("docs").glob("*.txt"):
+    if f"]({guide.as_posix()})" not in readme:
+        sys.exit(f"Missing README link to {guide}")
+
 files = [Path("README.md"), Path("CONTRIBUTING.md"), Path("SECURITY.md"),
          Path("tests/fixtures/README.txt"), *Path("docs").glob("*.txt")]
 for folder in ("tools", "tests/interop", ".github/workflows"):
@@ -61,6 +76,11 @@ for path in files:
             continue
         if retired.search(line):
             sys.exit(f"{path}:{number} refers to a retired application or guide")
+        if path.suffix == ".txt":
+            for link in guide_link.findall(line):
+                target = (path.parent / link).resolve()
+                if not target.is_relative_to(Path.cwd()) or not target.is_file():
+                    sys.exit(f"{path}:{number} missing guide target {link}")
         if path.suffix == ".md":
             for link in re.findall(r"\]\(([^)#]+)", line):
                 if "://" not in link and not (path.parent / link).exists():

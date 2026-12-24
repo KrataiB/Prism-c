@@ -1,75 +1,93 @@
-Moving to the Rust libraries
-============================
+Move an application to the Rust SDK
+===================================
 
-Application removal
--------------------
+Choose the integration boundary
+-------------------------------
 
-The workspace no longer builds the CLI, studio switcher, web hub, phone
-camera or live demo. Scripts that expect commands, JSON output or exit
-codes must change. Enable the discovery feature for IPv4 mDNS or supply
-addresses directly. The application owns the saved peer address book,
-SRT/RTP bridge, player and user interface.
+Existing Prism applications and the old C interface are historical.
+Use a Rust dependency on prism-sdk for a complete UDP endpoint, or prism
+and prism-platform for a custom event loop. The library workspace ships
+no command-line sender, web hub, studio switcher, phone camera or live
+demo. Replace scripts that depend on their JSON responses or exit codes.
+The product owns device capture, playback, address book, UI and any
+SRT, RTP or NDI adapter. The application sources remain available at
+https://github.com/KrataiB/Prism-c/tree/v0.2.0
 
-For a Rust integration, start with rust-sdk.txt. The closest APIs are
+  Existing task                  Rust entry point
+  Persistent local identity      KeyIdentity::load_or_generate
+  Validate a known public key    parse_public_key_hex
+  Push pictures to a receiver    Sender, Receiver
+  Browse receivers with mDNS     discovery::discover
+  Let a viewer select a source   Publisher, BoundSource, Subscription
+  Browse named source feeds      discovery::discover_sources
+  Transfer coded pictures        CodecKind::External and access units
+  Record and play raw pictures   PxvWriter, PxvReader
+  Host a third-party decoder     Receiver::finish_access_unit
 
-  Identity files         KeyIdentity::load_or_generate
-  Peer public keys       parse_public_key_hex
-  Send and receive       Sender and Receiver
-  Recording and replay   PxvWriter and PxvReader
-  Encoded video          CodecKind::External and access units
+For an existing push deployment
+-------------------------------
 
-Your application supplies addresses, verifies peer keys, and handles capture
-and playback. The application sources for v0.2.0 remain in the tagged tree.
+1. Keep the saved identity, verified peer key, negotiated layout, packet
+   width and pairing record. Use the same suite and PSK policy. Verify a
+   new key before replacing a pairing. Do not regenerate keys on read errors.
+2. Use Receiver::bind and Sender::connect for i422. For Native NV12 select
+   bind_with_pixel_format and connect_with_pixel_format. Use FrameBuffer
+   for tight rows. Preserve yuv422p as the FFmpeg pixel format name for i422.
+3. Keep PXV v1 recordings as they are. Reuse original 90 kHz timestamps,
+   including gaps, and call finish on each new writer. Check the mixed
+   revision CI transfers before upgrading a Native path.
+4. For a software JPEG XS stream, leave the existing JpegXsConfig settings
+   in place to keep general encoding. Opt into fixed-budget Studio with
+   parallel strips and enable_studio after connecting. Check quality and
+   independent decode at the requested size.
+5. Keep a known working pair of endpoints for rollback. Verify that an
+   older peer can negotiate the selected features before changing either
+   side of a production route. See compatibility.txt for test coverage.
 
-  https://github.com/KrataiB/Prism-c/tree/v0.2.0
+Opt into viewer selection
+-------------------------
 
-The Rust name changes below preserve wire IDs and PXV v1 files. Existing
-recordings need no conversion. In Prism, i422 means 8-bit planar YCbCr 4:2:2.
-Keep yuv422p when calling FFmpeg directly.
+Upgrade both peers. Allocate a source port per verified viewer and
+rendition. Move listening from the receiver to the source and have each
+viewer initiate Subscription::connect. Switch to the source mDNS service
+or supply explicit addresses. Recreate discovery registrations and Tally
+on reconnect. Refresh requires an IDR for an inter-coded stream.
 
-Rust profiles and pixel formats
-------------------------------
+A LiveEncoderConfig describes each low-latency preset in prism-hw.
+The VtEncoderConfig layout remains available. A hardware requirement
+excludes software encoders during Windows enumeration. Reject an unsupported
+device or use externally encoded pictures and qualify that path separately.
+Use a distinct preview publisher. See rust-sdk.txt for complete lifetimes.
 
-  Old                    Current
-  CodecKind::T4          CodecKind::Lossless
-  CodecProfile::T4       CodecProfile::Lossless
-  LosslessCodec::T4      LosslessCodec::RowRuns
-  L2                     SplitBlocks
-  L3                     Radix10
-  LosslessCodec::L1      LosslessCodec::PredictiveBlocks
-  LosslessCodec::T3      LosslessCodec::Radix10ShortTail
-  PixelFormat::Yuv422p   PixelFormat::I422
-  GeometryId::Standard   GeometryId::EvenRowBoundaries
-  GeometryId::T3T4       GeometryId::ShortTail
+Publisher::wait_for_sent is an optional bounded wait for local sends.
+Applications that own scheduling can use prism_platform::clock::wait_until
+with an absolute monotonic Instant. On macOS, request_video_qos opts the
+calling thread into user-initiated scheduling.
 
-Rust helpers and size limits
-----------------------------
+Rust identifier changes
+-----------------------
 
-  Old                            Current
-  encode_t4_nv12                 encode_lossless_nv12
-  decode_t4_nv12                 decode_lossless_nv12
-  VideoFrame::from_tight_yuv422p VideoFrame::from_tight_i422
-  VideoFrame::to_tight_yuv422p   VideoFrame::to_tight_i422
-  PxvHeader::new_yuv422p         PxvHeader::new_i422
-  MAX_RUN_T4                     MAX_RADIX10_RUN
-  L2_MAX_STRIP_BYTES             EVEN_ROWS_PLANAR_MAX_STRIP_BYTES
-  T3_MAX_STRIP_BYTES             SHORT_TAIL_PLANAR_MAX_STRIP_BYTES
-  T4_NV12_MAX_STRIP_BYTES        LOSSLESS_NV12_MAX_STRIP_BYTES
+The following renames preserve the existing IDs, strip markers and files.
 
-For the Rust replacement for the legacy C ABI, NV12 setup, receive policy,
-external codecs, and pacing, see rust-sdk.txt.
+  Earlier                          Current
+  CodecKind::T4                    CodecKind::Lossless
+  CodecProfile::T4                 CodecProfile::Lossless
+  LosslessCodec::T4                LosslessCodec::RowRuns
+  L2                               SplitBlocks
+  L3                               Radix10
+  LosslessCodec::L1                LosslessCodec::PredictiveBlocks
+  LosslessCodec::T3                LosslessCodec::Radix10ShortTail
+  PixelFormat::Yuv422p             PixelFormat::I422
+  GeometryId::Standard             GeometryId::EvenRowBoundaries
+  GeometryId::T3T4                 GeometryId::ShortTail
+  encode_t4_nv12                   encode_lossless_nv12
+  decode_t4_nv12                   decode_lossless_nv12
+  VideoFrame::from_tight_yuv422p   VideoFrame::from_tight_i422
+  VideoFrame::to_tight_yuv422p     VideoFrame::to_tight_i422
+  PxvHeader::new_yuv422p           PxvHeader::new_i422
+  MAX_RUN_T4                       MAX_RADIX10_RUN
+  L2_MAX_STRIP_BYTES               EVEN_ROWS_PLANAR_MAX_STRIP_BYTES
+  T3_MAX_STRIP_BYTES               SHORT_TAIL_PLANAR_MAX_STRIP_BYTES
+  T4_NV12_MAX_STRIP_BYTES          LOSSLESS_NV12_MAX_STRIP_BYTES
 
-Opt-in subscriptions
---------------------
-
-Existing push callers retain Sender::connect and Receiver::bind. Upgrade
-both peers before using Publisher and Subscription. Source discovery uses
-a separate service. LiveEncoderConfig adds presets to prism-hw and leaves
-the existing VtEncoderConfig layout intact. Windows require_hardware now
-excludes software encoders during enumeration. Reject unsupported hosts or
-supply independently encoded access units. See rust-sdk.txt.
-
-Publisher::wait_for_sent adds an optional bounded wait for diagnostics.
-prism_platform::clock::wait_until takes an absolute monotonic Instant.
-On macOS request_video_qos opts the calling thread into user-initiated
-scheduling. Existing applications retain their own scheduling policy.
+Use protocol.txt for the on-wire values at the current revision.

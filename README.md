@@ -68,6 +68,14 @@ PXV v1 files store uncompressed samples and 90 kHz timestamps.
 | [prism-crypto](crates/prism-crypto) | RustCrypto adapters |
 | [prism-core](crates/prism-core) | Shared identifiers, layouts and errors |
 
-[Compatibility](docs/compatibility.txt) · [Production criteria](docs/production.txt) ·
+## Deploy and evaluate
+
+* Check [compatible peers and codecs](docs/compatibility.txt) and the
+  [protocol and PXV layouts](docs/protocol.txt).
+* Plan the link budget and rehearse failover with the
+  [LAN operations guide](docs/operations.txt).
+* Review the [qualification criteria](docs/production.txt) and
+  [measured results](docs/measurements.txt), including failed trials.
+
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 [Releases](https://github.com/KrataiB/Prism-c/releases) · [MIT license](LICENSE)

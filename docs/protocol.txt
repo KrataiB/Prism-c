@@ -1,0 +1,227 @@
+Prism protocol and recording reference
+======================================
+
+Scope
+-----
+
+This guide describes the library in this checkout. Read it alongside
+../crates/prism-core/src/protocol.rs and ../tests/fixtures/README.txt.
+Use the registry, serializers and literal fixtures from the same commit.
+A registered code can exist without a corresponding hardware adapter.
+See compatibility.txt for the combinations exercised by the SDK.
+
+A session carries one rendition over UDP. Port 5290 is the default.
+Each subscription has a dedicated port, peer, key state and feedback loop.
+Integer fields below are unsigned and big-endian. Offsets start at zero.
+Sizes are bytes. Timestamps use a wrapping 32-bit 90 kHz media clock.
+
+Finding and admitting a peer
+----------------------------
+
+The optional IPv4 discovery adapter in
+../crates/prism-platform/src/discovery.rs registers two mDNS services.
+
+  Service                   Listener   TXT fields
+  _prism-udp._udp.local.    receiver   name, fp
+  _prism-src._udp.local.    source     name, fp, rendition
+
+Source rendition values are avc, hevc, preview, studio and efficient.
+A record advertises a bound port. Names and fingerprints help selection.
+Use a separately verified public key to authenticate the session.
+
+The pairing v1 text record carries a peer name, peer and local static
+public keys, role, six-digit confirmation and optional private PSK.
+Preserve leading zeros in confirmation codes. The synthetic record in
+../tests/fixtures/pairing-v1.txt omits the PSK. Use pairing_format and
+pairing_parse in ../crates/prism-session/src/identity.rs. Keep real records
+private and separate from discovery and telemetry.
+
+P3 session establishment
+------------------------
+
+For push, Source initiates and Sink responds. For subscriptions, Sink
+initiates and Source responds. The latter requires both endpoints to
+agree on LIVE_V1. A supported cipher suite and verified identity are
+required at each end. The SDK defaults to IkAesGcm.
+
+  Suite   Rust identifier
+  01      IkAesGcm
+  02      IkChaChaPoly
+  03      IkPsk2AesGcm
+  04      IkPsk2ChaChaPoly
+
+HELLO uses the four-byte P2 common prefix and a four-byte subheader
+containing type, flags and a two-byte body length. The maximum handshake
+UDP payload is 464. Use the session implementation to construct and
+process the handshake and derived state.
+
+  Initiator                                 Responder
+  HELLO_INIT (1)                    ---->
+                                    <----   HELLO_RETRY (3) if challenged
+  HELLO_INIT with cookie            ---->   only after a challenge
+                                    <----   HELLO_RESP (2)
+  authenticated CONTROL Keepalive   ---->
+
+Cookie presence is flag bit zero. A cookie occupies 16 bytes. The registry
+reserves HelloConfirm (4). The SDK sends an authenticated Keepalive for
+confirmation. A responder can establish on valid first traffic if that
+confirmation was lost. See ../crates/prism-session/src/session.rs and
+../crates/prism-session/src/control.rs. During rekey the old agreement
+remains active until the new exchange is confirmed. Discard queued media
+belonging to the previous keys on rotation.
+
+Negotiation in ../crates/prism-session/src/negotiation.rs uses one type
+byte, one length byte and the stated number of value bytes. Version goes
+first. Fields 01 through 06 are required. Unknown fields are skipped by
+length. The parser rejects duplicate known non-padding fields.
+
+  Type  Length  Value
+  01       2    Version 0x0300
+  02       1    Role. Source 0, Sink 1, Bidirectional 2
+  03       2    Bitmask of codec profile IDs
+  04       9    Width, height, fps numerator and denominator as u16,
+                then one pixel format byte
+  05       2    Strip count, geometry ID
+  06       2    Maximum fragment payload width
+  07       4    Opening and steady pacing rates, each u16 Mbps
+  08       1    Flags
+  09       4    Capabilities
+  FF    0..255  Padding
+
+  Bit   Flags          Capabilities
+   0    REQUIRE_AUTH   FEEDBACK_EXT
+   1    ENCRYPT        AUDIO
+   2    PSK_USED       JUMBO
+   3    AUDIO          COOKIE_SUPPORTED
+   4                   BURST_FEC
+   5                   MTU_PROBE_ACK
+   6                   LIVE_V1
+
+Media travels from Source to Sink. Feedback travels from Sink to Source.
+Control direction follows handshake initiation. Use the session APIs for
+sequencing, authentication, replay handling, keepalive, MTU and key state.
+
+P2.1 datagrams
+--------------
+
+The first four bytes are common. HELLO has its own layout above. The
+remaining message types have a 24-byte header. Authenticated packets
+carry a 16-byte tag. Use ../crates/prism-media/src/media/wire.rs to handle
+the complete packet, including validation before delivery to the receiver.
+
+  Offset    Size   Field
+   0          2    ASCII P2
+   2          1    Type in high nibble, flags in low nibble
+   3          1    Codec profile in high nibble, key epoch in low nibble
+   4          4    Session ID
+   8          4    Frame ID or message sequence
+  12          4    Presentation timestamp
+  16          2    Five high bits for strip ID, eleven low bits for fragment
+  18          2    Fragment width W
+  20          4    Total strip or message payload size
+
+  Type  Message         Type  Message
+    1   DATA              5   HELLO
+    2   PARITY            6   CONTROL
+    3   BURST_PARITY      7   FEEDBACK_EXT
+    4   FEEDBACK          8   AUDIO
+
+Flag bits zero through three are IDR, AUTH, ENCRYPTED and LAST_STRIP.
+Width W defaults to 1390 and lies in 256..=8932. A full authenticated
+fragment occupies W + 68 bytes over IPv4 or W + 88 bytes over IPv6 with
+standard headers. Allow for link overhead separately.
+
+For a nonempty strip of S bytes, N = ceil(S / W) is at most 2046.
+Number data fragments from zero through N - 1. The final payload can
+be shorter. Strip XOR uses parity index N. Burst XOR protects groups
+of 4, 8, 16 or 32 originals. The group count G = ceil(N / group size)
+must fit in 1..=255. BURST_PARITY uses bits 10..9 for the group size
+code 0..3, bit 8 for interleaving and bits 7..0 for the group index.
+A data fragment i belongs to group i modulo G when interleaved, or
+floor(i / group size) otherwise. One missing original in a group can
+be repaired with that group's parity and all other originals.
+
+Video formats
+-------------
+
+  Profile ID  Rust name       Pixel format ID  Rust name
+    0         Raw                  0           I422
+    1         Avc422               1           P210Le
+    2         Hevc422              2           Nv12
+    3         Lossless             3           P010Le
+    4         Radix10
+    5         SplitBlocks
+    6         JpegXs422
+    7         ProRes422
+
+These are separate registries. Avc422 and Hevc422 also identify Live
+access units with NV12 in VIDEO_FORMAT. Check both fields. The SDK uses
+one complete external access unit per frame, strip zero with LAST_STRIP.
+Live requires Annex B with inline parameter sets at IDRs. Studio uses
+nine independent JPEG XS codestreams with a shared frame ID and PTS.
+
+The nine-strip 1080p tables give inclusive starts and an exclusive end.
+See ../crates/prism-media/src/codec/geometry.rs for bounds.
+
+  Geometry 0   0, 16, 144, 288, 416, 544, 688, 816, 944, 1080
+  Geometry 1   0, 16, 165, 313, 462, 610, 759, 907, 1056, 1080
+
+Native i422 uses geometry 1. Native NV12 and Studio use geometry 0.
+The generic P2 limit of 32 strips does not extend these geometry tables.
+
+Feedback, control and audio
+---------------------------
+
+FEEDBACK has a 16-byte body with a u32 acknowledged frame, three u16
+masks for completion, repair and stale IDR, u16 loss in parts per thousand,
+u16 jitter in microseconds, a one-byte FEC hint and one reserved byte.
+FEEDBACK_EXT has a 36-byte body with u64 masks and three reserved bytes.
+A decoder reports its result before advancing inter-coded video.
+
+CONTROL carries a type and flags byte, a u16 body length and the body.
+Sequence numbers occupy the frame ID field. The authenticated control
+registry includes Keepalive (1), MtuProbe (2), EpochAdvance (3),
+RekeyRequest (4), Close (5), Stats (6), Metadata (7), Tally (8) and
+MtuProbeAck (9). A correlated MTU acknowledgement echoes a u16 probe ID
+and u16 tested width. Live metadata sends up to 252 opaque bytes from
+source to viewer. Tally sends one byte back with program in bit zero,
+preview in bit one and all remaining bits zero. The latest accepted
+state replaces the previous value. Refresh it periodically.
+
+AUDIO needs both the audio flag and capability. The codec field identifies
+Lpcm16 (0) or Opus (1). Each audio unit uses a separate sequence number,
+video-clock PTS and one or more fragments. The SDK accepts 1..=65536 bytes.
+Agree on the channel layout, sample encoding and rate before connecting.
+
+P1 legacy strip packets
+-----------------------
+
+P1 alone provides no confidentiality or peer authentication. In
+../crates/prism-media/src/p1/wire.rs the 12-byte header contains ASCII
+P1, strip ID, fragment index, u32 picture number and u32 strip size.
+There are up to nine strips, each with 1..=255 original fragments of
+up to 1390 bytes. The index immediately following the originals is
+strip XOR parity with implicit zero padding.
+
+PXV v1 recording
+----------------
+
+Use ../crates/prism-sdk/src/pxv.rs for reading and writing. The file
+begins with a 32-byte header. All integers follow the same big-endian
+convention as the packet headers.
+
+  Offset   Size   Field
+   0         4    ASCII PXV1
+   4         2    Version 1
+   6         1    Pixel ID 0 or 2
+   7         1    Flags, zero
+   8         8    Width, height, fps numerator and denominator as u16
+  16         4    Frame count
+  20         4    Sample bytes per frame
+  24         8    Reserved, zero
+
+Each record contains a u32 PTS followed by tight raw samples. At 1080p,
+i422 occupies 4,147,200 bytes in Y, U, V order. NV12 occupies 3,110,400
+bytes in Y, interleaved UV order. File size is 32 + count * (4 + sample
+bytes). Finish the writer to update the count. The layout carries no
+audio, packet headers, codec configuration, Tally or metadata.

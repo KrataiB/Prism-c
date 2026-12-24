@@ -1,8 +1,15 @@
 Prism video qualification
 =========================
 
-Decision record for the first production candidate
--------------------------------------------------
+Making a deployment decision
+----------------------------
+
+See measurements.txt for recorded trials and failures. Use operations.txt
+for the rehearsal and rollback procedure. Record a separate decision for
+every combination of hardware, operating system, rendition and fanout.
+Require clean timing, fidelity, interoperability, recovery and sustained
+operation together. A missed or skipped requirement keeps that path in
+evaluation. A hosted runner cannot qualify a physical installation.
 
 Keep the Rust SDK and the existing Prism wire profiles. The session, media
 and recording layers already have cross-revision fixtures. Keep hardware
@@ -59,15 +66,17 @@ Preview uses the original clock at 3000 ticks per picture. Measure encoder
 feedback to decoded IDR under 80 ms, and mean SSIM-Y no more than 0.01
 below the matched x264 or x265 veryfast, zerolatency reference. Check more
 than the synthetic scenes on the intended cameras before deployment.
+
 Publisher::send_studio estimates detail on sampled rows and redistributes
 the same total coded bytes across strips. This can change the fragment and
 parity counts above. Each session checks its actual wire cost before sending.
 The publisher replaces a 4x4 block with its rounded mean only when all
 samples are within three code values of each other. This lossy step applies
-to private copies of all three planes. The encoder tries the previous
-strip quantizer with Annex H weights and codestream padding before falling
-back to full rate allocation. The quality job uses this path at both budgets
-and compares the output against the original, unfiltered pictures.
+to private copies of all three planes. Workers start sending strips as
+they become ready, before the encoder finishes the whole picture. The
+quality job uses this path at both budgets and compares the output against
+the original, unfiltered pictures. The Studio decoder uses a rolling
+window of transformed rows. General JPEG XS uses a separate fallback.
 
 Efficient uses prism-hw HwEncoderConfig::efficient_1080p60(25..50 Mbps),
 HEVC 4:2:2 and CodecKind::External. The argument is an integer encoder target.
@@ -119,7 +128,7 @@ A missing job or failed gate leaves the affected capability unqualified.
                 codecs on Ubuntu with an isolated FFmpeg executable.
   hardware      Same runner. Require real AVC, HEVC and preview output,
                 independent decode, SSIM and forced IDR recovery. On macOS
-                Require the 4K format probe and sustained 1080p60 and 4K60
+                require the 4K format probe and sustained 1080p60 and 4K60
                 VideoToolbox tests for 180 seconds each.
   lan           10,800 pictures on the selected source and viewer OS pair.
   fanout        One source, four subscribers for Studio or Live. Each row
@@ -127,13 +136,14 @@ A missing job or failed gate leaves the affected capability unqualified.
                 driver waits for all four sends to collect counters. Wire
                 bytes come from the first identical clean unicast path.
   four-streams  Four independent sources and four independent receivers.
-  soak-26h      One session, 5,616,000 pictures after warmup.
-  soak-72h      One session, 15,552,000 pictures after warmup.
+  soak-26h      One session, 5,616,000 main or 2,808,000 preview pictures.
+  soak-72h      One session, 15,552,000 main or 7,776,000 preview pictures.
 
 The hosted trials use the performance build unless comparing build profiles.
 The diagnostic trials report failed gates without failing the job. Only
 gate and the dedicated lab enforce every clean timing threshold. The
-hosted-codecs and quality experiments enforce their own media checks.
+hosted-codecs, hosted-studio and quality experiments enforce their own
+media checks. See ../.github/workflows/qualification.yml for all inputs.
 
 The combined tx/rx executable links the SDK and synthetic driver. Compare
 its arm64 file length after strip -x and ad hoc signing, keeping Cargo output
