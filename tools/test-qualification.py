@@ -54,6 +54,39 @@ class Measurements(unittest.TestCase):
         delays = {relay.delay(packet) for _ in range(300)}
         self.assertEqual((min(delays), max(delays)), (0, 0.002))
 
+    def test_audio_relay_only_delays_first_audio_fragments(self):
+        relay = summarize.__globals__["Impairment"]("audio-reorder")
+        self.addCleanup(relay.sock.close)
+        # AUDIO = 8, a sequence of 10, strip zero, fragment zero.
+        first = bytes.fromhex("5032 8300 01234567 0000000a 00003a98 0000 056e 00000c80")
+        second = first[:16] + b"\\x00\\x01" + first[18:]
+        for kind in ("audio-reorder", "audio-jitter"):
+            relay.kind = kind
+            for message in (0x13, 0x23, 0x33, 0x63):
+                self.assertEqual(relay.delay(first[:2] + bytes([message]) + first[3:]), 0)
+            self.assertEqual(relay.delay(first[:23]), 0)
+            self.assertEqual(relay.delay(second), 0)
+            self.assertEqual(relay.delay(first), .001 if kind == "audio-reorder" else .022)
+        self.assertEqual(relay.delay(first[:11] + b"\\x0b" + first[12:]), 0)
+        self.assertEqual(relay.affected, 2)
+
+    def test_audio_wait_counts_against_playout_deadline(self):
+        (self.root / "rx.trace").write_text(
+            "R 120 2002000000 1 0 2000 2000\n"
+            "R 121 2020666666 1 0 1000 0\n"
+            "R 122 2039333333 1 0 11000 11000\n"
+            "L 0 0 2 0\nS 10000 20000000 20000000\n"
+        )
+        with redirect_stdout(StringIO()) as out:
+            failures = summarize(self.root, self.args)
+        metrics = json.loads(out.getvalue())
+        self.assertEqual(metrics["sdk_us"], [4100, 6100, 6100])
+        self.assertEqual(metrics["audio_late_frames"], 2)
+        self.assertEqual(metrics["audio_late_p99_us"], 11000)
+        self.assertEqual(metrics["scheduled_p99_us"], 17100)
+        self.assertEqual(metrics["missed"], 1)
+        self.assertEqual(failures, ["throughput", "deadlines"])
+
     def test_clean(self):
         result, failures = self.measure(
             "R 120 2002000000 500000 0\nR 121 2020666666 500000 1\nR 122 2039333333 500000 0\n"

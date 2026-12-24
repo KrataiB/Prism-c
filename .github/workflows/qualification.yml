@@ -174,7 +174,11 @@ jobs:
             cat "$results" >> "$GITHUB_STEP_SUMMARY"
           elif [[ "$EXPERIMENT" == loss ]]; then
             for rate in 0 0.001 0.005 0.01 0.03 0.05; do trial performance "$rate"; done
-            for effect in burst reorder jitter; do
+            effects=(burst reorder jitter)
+            if [[ "$MODE" != i422 && "$MODE" != nv12 ]]; then
+              effects+=(audio-reorder audio-jitter)
+            fi
+            for effect in "${effects[@]}"; do
               python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
                 --frames "$FRAMES" --impairment "$effect" | tee -a "$results"
             done

@@ -55,7 +55,8 @@ def rows(path, tag, summary):
                 if tag == "T":
                     require(len(numbers) == 8 and min(numbers) >= 0, "invalid source sample")
                 else:
-                    require(len(numbers) in (4, 5) and min(numbers[:4]) >= 0 and numbers[-1] >= -1,
+                    require(len(numbers) in (4, 5, 6) and min(numbers[:4]) >= 0
+                            and all(v >= -1 for v in numbers[4:5]) and all(v >= 0 for v in numbers[5:]),
                             "invalid received sample")
                 require(numbers[0] > previous, "nonmonotonic or duplicate frame")
                 previous = numbers[0]
@@ -85,7 +86,7 @@ def summarize(folder, options):
     # Merge ordered logs in bounded memory, even for a 72-hour run.
     fps = 30 if options.mode == "preview" else 60
     live = options.mode in WIRE_LIMIT
-    audio = Counter()
+    audio, audio_lag = Counter(), Counter()
     missing_audio = 0
     summary = {}
     received = rows(folder / "rx.trace", "R", summary)
@@ -93,7 +94,7 @@ def summarize(folder, options):
     sent = matched = late = repaired = total = dropped = jitter = 0
     sdk, scheduled, enc, dec, start_lag, between = (Counter() for _ in range(6))
     busy_lag, wake_lag = Counter(), Counter()
-    first = last = schedule_start = last_output = None
+    first = last = schedule_start = last_video = last_output = None
     max_bucket = 1_000_000  # Saturate at one second to bound histogram memory.
     for index, at, lag, size, encode, drops, delay, busy in rows(folder / "tx.trace", "T", summary):
         require(index == sent, "incomplete send trace")
@@ -119,20 +120,27 @@ def summarize(folder, options):
         wake_lag[min(max_bucket, (lag - busy + 999) // 1000)] += 1
         if result is not None:
             _, end, decode, repairs, *timing = result
-            require(last_output is None or end >= last_output, "receiver clock moved backwards")
-            last_output = end
+            require(last_video is None or end >= last_video, "receiver clock moved backwards")
+            last_video = end
+            audio_wait = 0
             if live:
-                require(len(timing) == 1, "missing audio trace")
+                require(len(timing) in (1, 2), "missing audio trace")
+                if len(timing) == 2:
+                    audio_wait = timing[1]
+                    require(timing[0] < 0 or audio_wait == 0 or audio_wait == timing[0], "invalid late audio trace")
                 if timing[0] < 0:
                     missing_audio += 1
                 else:
                     audio[min(max_bucket, timing[0])] += 1
+                    audio_lag[min(max_bucket, audio_wait)] += 1
+            last_output = max(last_output or 0, end + audio_wait * 1000)
             elapsed = end - at
             require(elapsed >= -options.skew_us * 1000, "invalid clock alignment")
             # Use the conservative end of the supplied clock-error interval.
             elapsed += options.skew_us * 1000
             sdk[min(max_bucket, (elapsed + 999) // 1000)] += 1
-            scheduled[min(max_bucket, (elapsed + lag + 999) // 1000)] += 1
+            playout = elapsed + lag + audio_wait * 1000
+            scheduled[min(max_bucket, (playout + 999) // 1000)] += 1
             dec[min(max_bucket, (decode + 999) // 1000)] += 1
             # Native and Studio strip encoding/decoding can overlap packet I/O.
             # Only external whole-picture access units have serial codec stages.
@@ -140,7 +148,7 @@ def summarize(folder, options):
                 between[min(max_bucket, max(0, elapsed - encode - decode + 999) // 1000)] += 1
             repaired += repairs
             matched += 1
-            late += int((elapsed + lag) * fps > 1_000_000_000)
+            late += int(playout * fps > 1_000_000_000)
     require(current is None and sent == options.frames + 120, "inconsistent endpoint traces")
     require(last > first, "invalid trial duration")
     link, pacing = budget(options)
@@ -172,6 +180,8 @@ def summarize(folder, options):
                    (last_output + options.skew_us * 1000 - schedule_start) / 1e9)
     metrics.update(audio_ready_p99_us=percentile(audio,99) if audio else None,
                    missing_audio=missing_audio,
+                   audio_late_frames=sum(audio_lag.values()) - audio_lag[0],
+                   audio_late_p99_us=percentile(audio_lag, 99) if audio_lag else None,
                    delivered_fps=matched/delivery, expired=expired, evicted=evicted,
                    repaired_strips=repaired, recycled=hits, rekeys=rekeys,
                    cpu_cores=cpu/1e6/duration, peak_rss_mib=peak/2**20,
@@ -225,7 +235,18 @@ class Impairment:
         self.sock.setblocking(False)
 
     def delay(self, packet):
-        if len(packet) < 24 or packet[:2] != b"P2" or packet[2] >> 4 not in (1, 2, 3):
+        if len(packet) < 24 or packet[:2] != b"P2":
+            return 0
+        message = packet[2] >> 4
+        if self.kind in ("audio-reorder", "audio-jitter"):
+            if message != 8 or int.from_bytes(packet[16:18], "big") & 0x7FF:
+                return 0
+            self.count += 1
+            if self.kind == "audio-jitter" and int.from_bytes(packet[8:12], "big") % 10:
+                return 0
+            self.affected += 1
+            return .001 if self.kind == "audio-reorder" else .022
+        if message not in (1, 2, 3):
             return 0
         self.count += 1
         if self.kind == "burst" and (self.count - 1) % 500 < 5:
@@ -274,6 +295,9 @@ def run(args, base, temp):
     children = []
     env = os.environ.copy()
     env.pop("PRISM_TEST_RELAY", None)
+    env.pop("PRISM_AUDIO_WAIT_MS", None)
+    if args.impairment in ("audio-reorder", "audio-jitter"):
+        env["PRISM_AUDIO_WAIT_MS"] = "3"
     env["PRISM_PACING_MBPS"] = str(budget(args)[1])
     env["PRISM_SCENE"] = args.scene
     env["PRISM_FRAME_PATH"] = args.frame_path
@@ -347,7 +371,7 @@ if __name__ == "__main__":
     parser.add_argument("--streams",type=int,choices=range(1,7),default=1)
     parser.add_argument("--viewers",type=int,choices=range(1,5),default=1)
     parser.add_argument("--loss",type=float,default=0)
-    parser.add_argument("--impairment",choices=("burst","reorder","jitter"))
+    parser.add_argument("--impairment",choices=("burst","reorder","jitter","audio-reorder","audio-jitter"))
     parser.add_argument("--gate",action="store_true")
     args=parser.parse_args()
     require(os.environ.get("GITHUB_ACTIONS")=="true","Actions only")
@@ -360,6 +384,8 @@ if __name__ == "__main__":
     require(args.scene in ("bars", "detail") and args.link in LINKS, "invalid scene or link")
     require(not args.impairment or (args.role=="both" and args.viewers==args.streams==1 and not args.gate and not args.loss),
             "impairments run only in a diagnostic loopback trial")
+    require(args.impairment not in ("audio-reorder","audio-jitter") or args.mode in WIRE_LIMIT,
+            "audio impairment requires a negotiated audio stream")
     require(args.viewers==1 or (args.streams==1 and args.mode in WIRE_LIMIT and args.loss==0),
             "fanout requires one clean subscription source")
     require(2 <= args.frames <= 72*3600*60 and 0 <= args.loss < 1,"invalid workload")

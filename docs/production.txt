@@ -172,7 +172,11 @@ workloads and lists failed gates across all five runs per profile.
                 deadlines. Additional loopback trials use a diagnostic relay
                 for bursts of 5 per 500, delaying every twentieth video
                 packet 1 ms, or varying delay from 0 to 2 ms in groups of
-                32 packets. Relay time is included and its CPU is excluded.
+                32 packets. Studio and Live add two isolated audio trials.
+                The relay delays fragment zero of every audio sequence
+                by 1 ms or of every tenth sequence by 22 ms. Both permit
+                the receiver to wait up to 3 ms after video for late audio.
+                Relay time is included and its CPU is excluded.
                 Repeat on a physical lab link before qualification.
   interop       Prepared prism-hardware runner with FFmpeg, ffprobe,
                 libx264 and libx265. Push CI also requires both software
@@ -239,7 +243,11 @@ least 59.94 fps (29.97 preview), miss fewer than 0.1 percent of scheduled deadli
 meet SDK p50/p95/p99 of 8/12/16.667 ms. Require <= 150 Mbps of nominal
 media for Studio or the lower Live ceiling above, <= 1.5 CPU cores and <= 80 MiB peak RSS per pair with <= 5 percent
 growth. Live and Studio also require matching LPCM16 for each delivered
-frame and p99 <= 20 ms from audio assembly to video availability. The
+frame and p99 <= 20 ms between audio assembly and video availability.
+Clean runs require audio to be ready at video delivery. The two audio
+relay diagnostics count late completions separately, add the wait
+to scheduled deadlines and throughput, and retain the original video
+SDK timing. A missing audio match still fails the audio gate. The
 driver measures readiness, excluding device buffering. Long runs require a completed rekey. These gates exclude camera,
 display and audio-device latency. Before release measure glass-to-glass
 under 100 ms with a calibrated external instrument, verify A/V drift,

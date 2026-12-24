@@ -77,15 +77,21 @@ struct RawStrip {
 
 // Limit zero-timeout calls even when the socket never becomes empty.
 // Timed calls use the existing absolute deadline, including across strips.
-struct ReadBudget(Option<u16>);
+struct ReadBudget {
+    remaining: Option<u16>,
+    audio: Option<(u32, u16)>,
+}
 
 impl ReadBudget {
     fn new(timeout_ms: u32) -> Self {
-        Self((timeout_ms == 0).then_some(256))
+        Self {
+            remaining: (timeout_ms == 0).then_some(256),
+            audio: None,
+        }
     }
 
     fn take(&mut self) -> bool {
-        match &mut self.0 {
+        match &mut self.remaining {
             None => true,
             Some(0) => false,
             Some(remaining) => {
@@ -246,6 +252,8 @@ pub struct Receiver {
     mtu_width: u16,
     rx_batch: udp::ReceiveBatch,
     first_media: Option<Vec<u8>>,
+    // Audio polling stops at the first completed video strip.
+    prefetched: Option<RawStrip>,
     reply_buf: Vec<u8>,
     next_control_tick: Instant,
     fb_seq: u32,
@@ -537,6 +545,7 @@ impl Receiver {
                 buf.truncate(len);
                 buf
             }),
+            prefetched: None,
             reply_buf: reply,
             next_control_tick: Instant::now() + CONTROL_TICK_INTERVAL,
             fb_seq: 0,
@@ -650,6 +659,34 @@ impl Receiver {
             }
         }
         None
+    }
+
+    /// Like [`Self::pop_timed_audio_for`], also reading the socket for late
+    /// fragments. Call after receiving a picture and reporting its decode.
+    /// Set the timeout to the remaining playout budget. Zero polls at most
+    /// 256 datagrams. Without negotiated audio this returns `Ok(None)`.
+    ///
+    /// Stops at the next completed video strip, which remains available
+    /// to the next video receive. A timeout, a video completion, or a
+    /// pending picture's deadline can thus return `Ok(None)` before audio
+    /// arrives. Early audio stays in presentation order.
+    ///
+    /// # Errors
+    /// Propagates the same session, protocol and I/O errors as video receive.
+    pub fn recv_timed_audio_for(
+        &mut self,
+        video_pts: u32,
+        tolerance: u16,
+        timeout_ms: u32,
+    ) -> Result<Option<(AudioFrame, Instant)>> {
+        let queued = self.pop_timed_audio_for(video_pts, tolerance);
+        if queued.is_some() || self.audio_rx.is_none() || self.prefetched.is_some() {
+            return Ok(queued);
+        }
+        let mut budget = ReadBudget::new(timeout_ms);
+        budget.audio = Some((video_pts, tolerance));
+        self.prefetched = self.next_raw_strip(timeout_ms, true, &mut budget)?;
+        Ok(self.pop_timed_audio_for(video_pts, tolerance))
     }
 
     fn bind_inner(cfg: StreamConfig, pixel_format: Option<PixelFormat>) -> Result<BoundReceiver> {
@@ -772,7 +809,12 @@ impl Receiver {
     fn expire_access_units(&mut self) -> Result<bool> {
         let mut expired = false;
         while let Some(frame) = self.oldest_pending() {
-            if Instant::now() < frame.deadline {
+            if Instant::now() < frame.deadline
+                || self
+                    .prefetched
+                    .as_ref()
+                    .is_some_and(|raw| raw.strip.frame_id == frame.frame_id)
+            {
                 break;
             }
             let id = frame.frame_id;
@@ -824,6 +866,7 @@ impl Receiver {
             self.audio_rx = Some(audio::AudioReceiver::with_reordering(sid, true, 65_536)?);
         }
         self.sounds.clear();
+        self.prefetched = None;
         self.fb_seq = 0;
         self.last_stale_fb = None;
         self.pending_raw = std::array::from_fn(|_| None);
@@ -843,6 +886,12 @@ impl Receiver {
             return Err(SdkError::Closed);
         }
 
+        if let Some(raw) = self.prefetched.take() {
+            if !assemble && !self.codec.is_inter_coded() && raw.strip.last_strip {
+                self.send_feedback(raw.strip.frame_id)?;
+            }
+            return Ok(Some(raw));
+        }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         let mut polled = false;
         loop {
@@ -1002,6 +1051,7 @@ impl Receiver {
             if msg_type == MsgType::AUDIO.0 {
                 if let Some(audio) = &mut self.audio_rx {
                     let previous = audio.stats().lost_frames;
+                    let mut matched = false;
                     if let Some(frame) = audio.ingest(packet, Some(ks), now_ns)? {
                         let ready = Instant::now();
                         let frame = AudioFrame {
@@ -1009,11 +1059,17 @@ impl Receiver {
                             codec: protocol::AudioCodec::try_from(frame.codec)?,
                             data: frame.data.to_vec(),
                         };
+                        matched = budget.audio.is_some_and(|(pts, tolerance)| {
+                            frame_diff(frame.pts_90khz, pts).unsigned_abs() <= u32::from(tolerance)
+                        });
                         self.live.audio_drops +=
                             u64::from(queue_audio(&mut self.sounds, frame, ready));
                         self.session.note_activity(now_ns, true)?;
                     }
                     self.live.audio_drops += audio.stats().lost_frames - previous;
+                    if matched {
+                        return Ok(None);
+                    }
                 }
                 continue;
             }
@@ -1177,6 +1233,12 @@ impl Receiver {
         }
         self.watermark = Some(min_wanted_frame);
         self.media_rx.expire(min_wanted_frame);
+        if let Some(raw) = self
+            .prefetched
+            .take_if(|raw| frame_diff(raw.strip.frame_id, min_wanted_frame) < 0)
+        {
+            self.media_rx.recycle_strip(raw.strip);
+        }
         for index in 0..WINDOW {
             if self.pending_raw[index]
                 .as_ref()

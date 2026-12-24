@@ -129,3 +129,10 @@ and a withdrawal, unsupported rendition or zero port removes it. On Linux,
 two independent mDNS daemons use an ephemeral test port and IPv4 loopback
 to register and withdraw a preview on 127.0.0.1:5291. Neither daemon needs
 an actual camera or any pairing material.
+
+Late audio uses two 3,200-byte frames of test bytes at timestamps
+2^32 - 1500 and zero. The second arrives first. Video sent during an
+audio poll must survive until the following receive or explicit expiry.
+The diagnostic relay reads the public message type and fragment index.
+Synthetic timing traces cover a 2 ms and an 11 ms wait, including a
+missed 60 Hz deadline that video alone would have met.

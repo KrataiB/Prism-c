@@ -291,6 +291,8 @@ impl Trial {
         let mut rss = 0;
         let mut metadata = false;
         let mut waiting_idr = false;
+        let audio_wait_ms =
+            env::var("PRISM_AUDIO_WAIT_MS").map_or(Ok(0), |ms| ms.parse::<u32>())?;
         #[cfg(target_os = "macos")]
         let native = use_surfaces();
         loop {
@@ -346,20 +348,44 @@ impl Trial {
                 rx.recycle_frame_buffer(picture.frame)?;
                 result
             };
+            let video_ready = Instant::now();
             let at = timestamp();
             assert!(id < self.count);
             assert_eq!(pts, self.pts(id));
-            let av = rx.pop_timed_audio_for(pts, 0).map_or(-1, |(audio, ready)| {
-                assert_eq!(audio.codec, AudioCodec::Lpcm16);
-                assert_eq!(audio.data.len(), 192_000 / self.fps as usize);
-                i64::try_from(ready.elapsed().as_micros()).unwrap()
-            });
+            let sound = if audio_wait_ms == 0 {
+                rx.pop_timed_audio_for(pts, 0)
+            } else {
+                rx.recv_timed_audio_for(pts, 0, audio_wait_ms)?
+            };
+            let (av, wait) = sound.map_or_else(
+                || {
+                    let waited = if audio_wait_ms == 0 {
+                        0
+                    } else {
+                        i64::try_from(video_ready.elapsed().as_nanos().div_ceil(1000)).unwrap()
+                    };
+                    (-1, waited)
+                },
+                |(audio, ready)| {
+                    assert_eq!(audio.pts_90khz, pts);
+                    assert_eq!(audio.codec, AudioCodec::Lpcm16);
+                    assert_eq!(audio.data.len(), 192_000 / self.fps as usize);
+                    assert!(audio.data.iter().all(|&sample| sample == 0));
+                    if ready > video_ready {
+                        let late =
+                            i64::try_from((ready - video_ready).as_nanos().div_ceil(1000)).unwrap();
+                        (late, late)
+                    } else {
+                        (i64::try_from((video_ready - ready).as_micros()).unwrap(), 0)
+                    }
+                },
+            );
             metadata |= sub.take_metadata().as_deref() == Some(&b"prism-live"[..]);
             if id >= 120 && cpu.is_none() {
                 cpu = Some(cpu_time_us());
                 rss = peak_rss_bytes();
             }
-            writeln!(trace, "R {id} {at} {decode} {repaired} {av}")?;
+            writeln!(trace, "R {id} {at} {decode} {repaired} {av} {wait}")?;
         }
         assert!(metadata, "missing metadata");
         let stats = sub.receiver().live_stats();

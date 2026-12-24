@@ -51,6 +51,43 @@ fn unrelated_datagrams_do_not_interrupt_paired_video_or_feedback() {
 }
 
 #[test]
+fn late_audio_can_follow_video_without_consuming_the_next_picture() {
+    let bound = Publisher::bind(config(9, 1), true).unwrap();
+    let mut cfg = config(1, 9);
+    cfg.peer_addr = Some(([127, 0, 0, 1], bound.local_port().unwrap()).into());
+    let join = thread::spawn(move || Subscription::connect(cfg, true).unwrap());
+    let mut tx = bound.accept().unwrap();
+    let mut sub = join.join().unwrap();
+    let rx = sub.receiver();
+    let pts = u32::MAX - 1499;
+    tx.send_access_unit(b"first", pts, true).unwrap();
+    let first = rx.recv_access_unit(2000).unwrap().unwrap();
+    rx.finish_access_unit(first, true).unwrap();
+    assert!(rx.recv_timed_audio_for(pts, 0, 0).unwrap().is_none());
+    // An early frame beyond the wrap must stay queued while the current
+    // frame arrives in three fragments, after the trailing video parity.
+    tx.send_audio(AudioCodec::Lpcm16, 0, &[2; 3200]).unwrap();
+    tx.send_audio(AudioCodec::Lpcm16, pts, &[1; 3200]).unwrap();
+    let (audio, ready) = rx.recv_timed_audio_for(pts, 0, 2000).unwrap().unwrap();
+    assert_eq!((audio.pts_90khz, audio.data), (pts, vec![1; 3200]));
+    assert!(ready <= Instant::now());
+
+    tx.send_access_unit(b"second", 0, false).unwrap();
+    assert!(rx.recv_timed_audio_for(pts, 0, 2000).unwrap().is_none());
+    assert!(rx.recv_timed_audio_for(pts, 0, 0).unwrap().is_none());
+    let second = rx.recv_access_unit(0).unwrap().unwrap();
+    assert_eq!(second.payload, b"second");
+    rx.finish_access_unit(second, true).unwrap();
+    assert_eq!(rx.pop_audio_for(0, 0).unwrap().data, vec![2; 3200]);
+    assert!(rx.recv_access_unit(0).unwrap().is_none());
+
+    tx.send_access_unit(b"third", 1500, false).unwrap();
+    assert!(rx.recv_timed_audio_for(0, 0, 2000).unwrap().is_none());
+    rx.expire_before(3);
+    assert!(rx.recv_access_unit(0).unwrap().is_none());
+}
+
+#[test]
 fn four_subscribers_share_video_with_independent_tally() {
     let mut publisher = Publisher::new();
     let mut receivers = Vec::new();
