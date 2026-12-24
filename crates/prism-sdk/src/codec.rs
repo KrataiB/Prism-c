@@ -704,12 +704,12 @@ pub(crate) fn validate_frame(frame: &VideoFrame, width: u16, height: u16) -> Res
 #[test]
 fn studio_filter_preserves_edges_and_partial_tiles() {
     let mut pixels = [0_u8; 40];
-    for line in pixels.chunks_exact_mut(8) {
+    for line in pixels.as_chunks_mut::<8>().0 {
         line.copy_from_slice(&[252, 253, 254, 255, 0, 1, 2, 4]);
     }
     let original = pixels;
     studio_filter(&mut pixels, 8);
-    for line in pixels[..32].chunks_exact(8) {
+    for line in pixels[..32].as_chunks::<8>().0 {
         assert_eq!(line, &[254, 254, 254, 254, 0, 1, 2, 4]);
     }
     assert_eq!(pixels[32..], original[32..]);

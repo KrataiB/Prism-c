@@ -124,6 +124,7 @@ jobs:
             live::tests::one_full_queue_does_not_block_another \
             live_presets_match_transport \
             live_parser_rejects_partial_units_and_distinguishes_cra \
+            nv12::tests::full_size_output_ignores_plane_padding_and_repeats_chroma_rows \
             preview_preserves_chroma_order_and_pts \
             tests::efficient_limits_bitrate_and_requires_hardware \
             live_receiver_reuses_i422_storage_across_rekey \
@@ -146,6 +147,7 @@ jobs:
             cargo test --locked -p prism-sdk --features jpegxs -- --color never --test-threads=1
           fi | tee "$RUNNER_TEMP/jpegxs.log"
           "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
+            codec::studio_filter_preserves_edges_and_partial_tiles \
             tests::sdk_end_to_end_jpegxs_parallel_loopback \
             software_codec_delivers_every_frame_with_the_default_budget
 
