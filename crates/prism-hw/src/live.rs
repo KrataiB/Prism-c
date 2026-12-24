@@ -56,6 +56,23 @@ impl LiveEncoderConfig {
         }
     }
 
+    /// Upload one matching packed frame to a new, independently owned
+    /// limited-range NV12 surface. For cameras that already provide a
+    /// matching surface, pass it directly to [`LiveEncoder::encode_surface`].
+    ///
+    /// # Errors
+    /// Rejects a different format or an allocation or upload failure.
+    #[cfg(target_os = "macos")]
+    pub fn prepare_surface(
+        self,
+        frame: &FrameBuffer,
+    ) -> Result<apple_cf::iosurface::IOSurface, VtError> {
+        if frame.format() != self.format() {
+            return Err(VtError::InvalidConfig("live input format"));
+        }
+        crate::macos::prepare_live_surface(frame)
+    }
+
     /// Open a decoder for the selected geometry.
     /// # Errors
     /// Reports unsupported dimensions.
@@ -129,19 +146,47 @@ impl LiveEncoder {
         frame: &FrameBuffer,
         request_idr: bool,
     ) -> Result<EncodedUnit, VtError> {
+        let preset = self.preset;
+        self.submit(frame.pts_90khz(), request_idr, |encoder, force| {
+            if frame.format() != preset.format() {
+                return Err(VtError::InvalidConfig("live input format"));
+            }
+            encoder.encode_buffer(frame, force)
+        })
+    }
+
+    /// Encode a borrowed macOS IOSurface without a CPU upload. The caller
+    /// supplies limited-range NV12 (420v) with BT.709 colorimetry and keeps
+    /// the surface stable until this synchronous call returns.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::encode`] and rejects a mismatched
+    /// surface size, format or plane layout.
+    #[cfg(target_os = "macos")]
+    pub fn encode_surface(
+        &mut self,
+        surface: &apple_cf::iosurface::IOSurface,
+        pts_90khz: u32,
+        request_idr: bool,
+    ) -> Result<EncodedUnit, VtError> {
+        self.submit(pts_90khz, request_idr, |encoder, force| {
+            encoder.encode_live_surface(surface, pts_90khz, force)
+        })
+    }
+
+    fn submit(
+        &mut self,
+        pts_90khz: u32,
+        request_idr: bool,
+        submit: impl FnOnce(&mut VtEncoder, bool) -> Result<EncodedUnit, VtError>,
+    ) -> Result<EncodedUnit, VtError> {
         let interval = self.preset.encoder().keyframe_interval;
         let force = request_idr || self.distance >= interval;
         let distance = self.distance;
         self.distance = interval;
-        if frame.format() != self.preset.format() {
-            return Err(VtError::InvalidConfig("live input format"));
-        }
-        let mut unit = self.encoder.encode_buffer(frame, force)?;
+        let mut unit = submit(&mut self.encoder, force)?;
         unit.is_idr = annexb::inspect_live(&unit.data, self.preset.encoder().profile.is_hevc())?;
-        if (force && !unit.is_idr)
-            || unit.pts_90khz != frame.pts_90khz()
-            || unit.data.len() > 1_000_000
-        {
+        if (force && !unit.is_idr) || unit.pts_90khz != pts_90khz || unit.data.len() > 1_000_000 {
             return Err(VtError::Unsupported("live refresh, PTS or size constraint"));
         }
         self.distance = if unit.is_idr { 1 } else { distance + 1 };

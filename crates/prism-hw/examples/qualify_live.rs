@@ -55,6 +55,11 @@ struct Trial {
     bytes: usize,
 }
 
+#[cfg(target_os = "macos")]
+fn use_surfaces() -> bool {
+    env::var("PRISM_FRAME_PATH").as_deref() == Ok("surface")
+}
+
 impl Trial {
     fn config(self, dir: &Path, tx: bool, port: u16) -> Result<StreamConfig> {
         let local = KeyIdentity::generate()?;
@@ -133,6 +138,17 @@ impl Trial {
                 planar.push(frame);
             }
         }
+        #[cfg(target_os = "macos")]
+        let surfaces = if let Some(mode) = self.mode
+            && use_surfaces()
+        {
+            images
+                .drain(..)
+                .map(|image| mode.prepare_surface(&image))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let mut publisher = Publisher::new();
         for viewer in 0..viewers {
             let folder = if viewers == 1 {
@@ -189,8 +205,19 @@ impl Trial {
             let slot = id as usize % 2;
             let t0 = Instant::now();
             let encode = if let Some(enc) = &mut encoder {
-                images[slot].set_pts_90khz(pts);
-                let unit = enc.encode(&images[slot], publisher.needs_idr())?;
+                let force = publisher.needs_idr();
+                let mut packed = |enc: &mut LiveEncoder| {
+                    images[slot].set_pts_90khz(pts);
+                    enc.encode(&images[slot], force)
+                };
+                #[cfg(target_os = "macos")]
+                let unit = if let Some(surface) = surfaces.get(slot) {
+                    enc.encode_surface(surface, pts, force)?
+                } else {
+                    packed(enc)?
+                };
+                #[cfg(not(target_os = "macos"))]
+                let unit = packed(enc)?;
                 let elapsed = t0.elapsed().as_nanos();
                 assert_eq!(
                     publisher.send_audio(AudioCodec::Lpcm16, pts, Arc::clone(&silence))?,
@@ -264,6 +291,8 @@ impl Trial {
         let mut rss = 0;
         let mut metadata = false;
         let mut waiting_idr = false;
+        #[cfg(target_os = "macos")]
+        let native = use_surfaces();
         loop {
             let rx = sub.receiver();
             let (id, pts, decode, repaired) = if let Some(dec) = &mut backend {
@@ -275,15 +304,22 @@ impl Trial {
                 };
                 let (id, pts) = (unit.frame_id, unit.pts_90khz);
                 let t0 = Instant::now();
-                let output = if waiting_idr && !unit.is_idr {
-                    Ok(None)
-                } else {
-                    dec.decode_annexb(&unit.payload, pts)
-                };
+                let fmt = self.mode.unwrap().format();
+                let skipped = waiting_idr && !unit.is_idr;
+                #[cfg(target_os = "macos")]
+                let good = !skipped
+                    && if native {
+                        matches!(dec.decode_pixel_buffer(&unit.payload, pts), Ok(Some(ref pixels))
+                            if pixels.width() == usize::from(fmt.width)
+                                && pixels.height() == usize::from(fmt.height)
+                                && pixels.pixel_format() == u32::from_be_bytes(*b"420v"))
+                    } else {
+                        packed_decode(dec, &unit.payload, pts, fmt)
+                    };
+                #[cfg(not(target_os = "macos"))]
+                let good = !skipped && packed_decode(dec, &unit.payload, pts, fmt);
                 let elapsed_ns = t0.elapsed().as_nanos();
                 let repaired = u64::from(unit.repaired);
-                let fmt = self.mode.unwrap().format();
-                let good = matches!(output,Ok(Some(ref f)) if (f.width,f.height,f.pts_90khz)==(fmt.width,fmt.height,pts));
                 rx.finish_access_unit(unit, good)?;
                 waiting_idr = !good;
                 if !good {
@@ -340,6 +376,16 @@ impl Trial {
         )?;
         Ok(())
     }
+}
+
+fn packed_decode(
+    decoder: &mut prism_hw::HwDecoder,
+    payload: &[u8],
+    pts: u32,
+    fmt: prism_sdk::VideoFormat,
+) -> bool {
+    matches!(decoder.decode_annexb(payload, pts), Ok(Some(ref f))
+        if (f.width, f.height, f.pts_90khz) == (fmt.width, fmt.height, pts))
 }
 
 fn main() -> Result<()> {

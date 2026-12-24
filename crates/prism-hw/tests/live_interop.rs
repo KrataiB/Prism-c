@@ -295,6 +295,8 @@ fn live_hardware_bidirectional() {
     for mode in [Mode::Avc, Mode::Hevc, Mode::Preview] {
         mode.probe().unwrap();
         check_clock_wrap(mode);
+        #[cfg(target_os = "macos")]
+        check_live_surfaces(mode);
         let source = input(mode);
         let reference = reference(mode, &source);
         let step = 90_000 / u32::from(mode.format().fps_num);
@@ -342,6 +344,51 @@ fn live_hardware_bidirectional() {
         eprintln!("{mode:?} SSIM-Y hardware {score:.6} reference {baseline:.6}");
         assert!(score + 0.01 >= baseline);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn check_live_surfaces(mode: Mode) {
+    let mut encoder = LiveEncoder::new(mode).unwrap();
+    let mut decoder = mode.decoder().unwrap();
+    let mut frame = FrameBuffer::blank(mode.format(), 0).unwrap();
+    let (y, uv) = frame.planes_mut();
+    y.fill(77);
+    for pair in uv.as_chunks_mut::<2>().0 {
+        *pair = [96, 148];
+    }
+    let surface = mode.prepare_surface(&frame).unwrap();
+    let other = if mode == Mode::Preview {
+        Mode::Avc
+    } else {
+        Mode::Preview
+    };
+    assert!(other.prepare_surface(&frame).is_err());
+    let other_frame = FrameBuffer::blank(other.format(), 0).unwrap();
+    let wrong_size = other.prepare_surface(&other_frame).unwrap();
+    let step = 90_000 / u32::from(mode.format().fps_num);
+    for id in 0..=21 {
+        let pts = step * id;
+        if id == 21 {
+            assert!(encoder.encode_surface(&wrong_size, pts, false).is_err());
+        }
+        let unit = encoder.encode_surface(&surface, pts, false).unwrap();
+        assert_eq!(unit.pts_90khz, pts);
+        assert!(id != 0 && id != 21 || unit.is_idr);
+        let pixels = decoder
+            .decode_pixel_buffer(&unit.data, pts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pixels.pixel_format(), u32::from_be_bytes(*b"420v"));
+        assert_eq!(
+            (pixels.width(), pixels.height()),
+            (surface.width(), surface.height())
+        );
+        let decoded = prism_hw::preview_pixel_buffer(&pixels, pts, 128).unwrap();
+        for (plane, level) in [(&decoded.y, 77), (&decoded.u, 96), (&decoded.v, 148)] {
+            assert!(plane[plane.len() / 2].abs_diff(level) <= 4);
+        }
+    }
+    eprintln!("{mode:?} encoded IOSurface and decoded 22 native buffers");
 }
 
 fn check_clock_wrap(mode: Mode) {

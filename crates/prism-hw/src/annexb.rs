@@ -341,8 +341,8 @@ mod tests {
         let stream = [4, 0, 0, 1, 0, 0, 1, 9, 0, 0, 0, 0, 0, 1, 7, 0, 0];
         assert_eq!(split_annexb(&stream), [&[9, 0, 0][..], &[7, 0, 0]]);
         for len in 0..=32 {
-            assert!(split_annexb(&vec![0; len]).is_empty());
-            assert!(split_annexb(&vec![1; len]).is_empty());
+            assert_eq!(split_annexb(&[0; 32][..len]), Vec::<&[u8]>::new());
+            assert_eq!(split_annexb(&[1; 32][..len]), Vec::<&[u8]>::new());
         }
         assert!(inspect_live(&stream, false).is_err());
     }

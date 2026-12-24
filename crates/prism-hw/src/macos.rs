@@ -315,6 +315,15 @@ fn upload_biplanar(
     Ok(())
 }
 
+pub(crate) fn prepare_live_surface(frame: &FrameBuffer) -> Result<IOSurface, VtError> {
+    let width = usize::from(frame.format().width);
+    let height = usize::from(frame.format().height);
+    let surface = allocate_surface(width, height, VtProfile::H264High, ColorRange::Limited)?;
+    let (y, uv) = frame.planes();
+    upload_biplanar(&surface, width, [y, uv])?;
+    Ok(surface)
+}
+
 /// Samples a retained native decoder pixel buffer into a planar 8-bit 4:2:2
 /// preview, preserving the source aspect ratio. The buffer is only borrowed
 /// during this call. Pixel values are sampled without converting color range.
@@ -645,6 +654,30 @@ impl VtEncoder {
             ));
         }
         self.encode_surface_inner(surface, pts_90khz, force_keyframe, Instant::now())
+    }
+
+    pub(crate) fn encode_live_surface(
+        &mut self,
+        surface: &IOSurface,
+        pts: u32,
+        force: bool,
+    ) -> Result<EncodedUnit, VtError> {
+        let start = Instant::now();
+        let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
+        if surface.pixel_format() != FOURCC_420V
+            || surface.width() != w
+            || surface.height() != h
+            || surface.plane_count() != 2
+            || (0..2).any(|p| {
+                surface.width_of_plane(p) != w >> p
+                    || surface.height_of_plane(p) != h >> p
+                    || surface.bytes_per_row_of_plane(p) < w
+            })
+        {
+            return Err(VtError::InvalidConfig("live IOSurface format"));
+        }
+        let changed = self.ensure_input_format(ColorRange::Limited, Some(ColorMatrix::Bt709))?;
+        self.encode_surface_inner(surface, pts, force || changed, start)
     }
 
     /// Encodes a tightly packed frame in the profile's native pixel format.

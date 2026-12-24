@@ -32,6 +32,11 @@ on:
         type: choice
         default: bars
         options: [bars, detail]
+      frame_path:
+        description: Live timing path (surface requires two macOS endpoints)
+        type: choice
+        default: packed
+        options: [packed, surface]
       link_mbps:
         description: Nominal Mbps for the per-path pacing allocation
         type: choice
@@ -55,6 +60,7 @@ env:
   RUST_TOOLCHAIN: '1.100.1'
   PRISM_LINK_MBPS: ${{ inputs.link_mbps }}
   PRISM_SCENE: ${{ inputs.scene }}
+  PRISM_FRAME_PATH: ${{ inputs.frame_path }}
 
 defaults:
   run:

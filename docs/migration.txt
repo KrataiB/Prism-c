@@ -76,6 +76,11 @@ Media Foundation encoders now check the returned sample time. Linux Live
 requires copied V4L2 capture timestamps for both directions. Run the
 five-frame rollover test on each intended device before a long session.
 
+On macOS, LiveEncoder::encode_surface accepts an existing limited-range
+420v IOSurface and LiveEncoderConfig::prepare_surface creates one from a
+matching FrameBuffer. Keep using encode for packed NV12 input. Both entry
+points use the same IDR interval, PTS and Annex B validation.
+
 Rust identifier changes
 -----------------------
 

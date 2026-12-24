@@ -10,7 +10,7 @@ def compare(records):
     workloads = set()
     for row in records:
         workloads.add(tuple(row[k] for k in (
-            "revision", "mode", "loss", "frames", "path", "streams", "viewers", "scene",
+            "revision", "mode", "loss", "frames", "path", "streams", "viewers", "scene", "frame_path",
             "link_mbps", "pacing_mbps", "impairment", "timer", "clock_error_us", "stream"
         )))
         groups[row["profile"]].append(row)
@@ -22,7 +22,7 @@ def compare(records):
     revision, mode, *_ = workloads.pop()
     print(f"### {mode} on `{revision}`")
     sample = groups["release"][0]
-    print(f"{sample['scene']}, {sample['path']}, {sample['pacing_mbps']} Mbps pacing per path, "
+    print(f"{sample['scene']}, {sample['frame_path']}, {sample['path']}, {sample['pacing_mbps']} Mbps pacing per path, "
           f"{sample['streams']} streams, {sample['viewers']} viewers, {sample['timer']} timer.")
     print("Median of five trials with p99 range across trials. Negative size deltas mean smaller files.\n")
     print("| Profile | Bytes | vs release | SDK p50 / p95 / p99 (ms) | p99 range (ms) | CPU cores | Peak MiB | FPS | Misses / frames | Failed gates |")

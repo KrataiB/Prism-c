@@ -90,6 +90,14 @@ Publish program and preview
    to check boundaries and derive the IDR flag. Test the stream with an
    independent decoder. See compatibility.txt for the tested profiles.
 
+   On macOS, pass an existing limited-range BT.709 420v IOSurface to
+   LiveEncoder::encode_surface(surface, pts_90khz, request_idr). Keep the
+   pixels stable through the call. To prepare a reusable synthetic or still
+   source, LiveEncoderConfig::prepare_surface uploads a matching packed
+   frame once. Retain the result. On the receiving side, decode_pixel_buffer
+   returns a retained CVPixelBuffer. Release it when the display no longer
+   needs it. Use preview_pixel_buffer only when a planar copy is needed.
+
 5. Queue audio before the corresponding video. Count the accepting queues
    returned by each send. Check publisher.stats() for sent, discarded,
    stopped, failed, needs_idr, rate and transport on each worker. A full

@@ -83,7 +83,10 @@ media stays in memory. The separate wrap check inside the bidirectional
 test submits luma levels 32, 72, 112, 152 and 192 with neutral NV12 chroma,
 starting two frame intervals before the 32-bit clock wraps. The fourth
 picture requests an IDR. All five PTS values and center samples must match
-within four luma levels and zero timestamp error.
+within four luma levels and zero timestamp error. On macOS the native
+case reuses a 420v surface with Y=77, U=96 and V=148 for 22 pictures.
+An incompatible surface immediately before the last picture must fail
+and force a new IDR on the next valid submission.
 
 The two-viewer example in ../../crates/prism-sdk/examples/studio.rs uses
 one synthetic picture at index one, 800 stereo silence samples and the

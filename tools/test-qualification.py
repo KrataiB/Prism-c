@@ -22,7 +22,7 @@ class Measurements(unittest.TestCase):
         self.args = SimpleNamespace(
             binary=Path(__file__), frames=3, streams=1, loss=0, skew_us=100,
             mode="studio", viewers=1, profile="performance", role="rx", gate=True,
-            link="default", scene="bars",
+            link="default", scene="bars", frame_path="packed",
         )
         with (self.root / "tx.trace").open("w") as output:
             for index in range(123):
@@ -65,6 +65,17 @@ class Measurements(unittest.TestCase):
         self.assertEqual(result["failed_gates"], [])
         self.assertEqual((result["link_mbps"], result["pacing_mbps"]), (1000, 800))
         self.assertEqual(result["scene"], "bars")
+        self.assertEqual(result["frame_path"], "packed")
+
+    def test_surface_requires_live_on_macos(self):
+        validate = summarize.__globals__["validate_frame_path"]
+        self.args.frame_path = "surface"
+        with self.assertRaises(RuntimeError):
+            validate(self.args, "darwin")
+        self.args.mode = "hevc"
+        validate(self.args, "darwin")
+        with self.assertRaises(RuntimeError):
+            validate(self.args, "linux")
 
     def test_link_allocation_and_different_inputs(self):
         budget = summarize.__globals__["budget"]
@@ -148,7 +159,7 @@ class Measurements(unittest.TestCase):
             compare(trials)
         self.assertIn("-10.00%", out.getvalue())
         self.assertIn("throughput (5/5)", out.getvalue())
-        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"),
+        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"), ("frame_path", "surface"),
                             ("link_mbps", 2500), ("impairment", "burst"), ("clock_error_us", 200)]:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 compare([dict(trials[0], **{name: value}), *trials[1:]])

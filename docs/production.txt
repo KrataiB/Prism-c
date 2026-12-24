@@ -105,6 +105,12 @@ the run URL, exact SHA, Apple model, OS, Rust version and network settings
 with each decision. Run CI and the separate Miri workflow at that SHA.
 A missing job or failed gate leaves the affected capability unqualified.
 
+For macOS Live or preview, frame_path=surface starts with two retained
+IOSurfaces prepared before timing and ends with a synchronized 420v
+CVPixelBuffer. The packed default includes the NV12 upload and i422
+conversion. Keep these measurements separate. Both exercise PTS, IDR,
+LPCM16, Tally and viewer checks. Neither measures capture or display.
+
 The scene and link_mbps inputs apply to endpoint timing experiments,
 including lab runs. With scene=bars (default), alternate two retained
 moving bar frames. Live and preview use clamped luma and neutral chroma.
