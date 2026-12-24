@@ -71,6 +71,10 @@ with gray and restores its original samples. Both check allocation reuse.
 Repeated-row cases alternate two different rows and perturb individual
 samples at vertical transitions. They compare encoded bytes with full
 lifting and decoded planes with the independent general decoder.
+The delayed-strip relay retains every packet of strip eight until the
+next picture reaches the receiver. The Studio and Native tests check that
+the held region matches the previous displayed picture on all three planes
+and that the late release cannot replace the subsequent complete picture.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.

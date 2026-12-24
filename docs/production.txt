@@ -84,7 +84,10 @@ to private copies of all three planes. Workers start sending strips as
 they become ready, before the encoder finishes the whole picture. The
 quality job uses this path at both budgets and compares the output against
 the original, unfiltered pictures. The Studio decoder uses a rolling
-window of transformed rows. General JPEG XS uses a separate fallback.
+window of transformed rows. The receiver collects completed strip jobs
+between arrivals. If a picture expires it reclaims available storage
+without waiting for unfinished jobs. General JPEG XS uses a separate
+fallback.
 
 Efficient uses prism-hw HwEncoderConfig::efficient_1080p60(25..50 Mbps),
 HEVC 4:2:2 and CodecKind::External. The argument is an integer encoder target.

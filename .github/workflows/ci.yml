@@ -151,6 +151,7 @@ jobs:
             cargo test --locked -p prism-sdk --features jpegxs -- --color never --test-threads=1
           fi | tee "$RUNNER_TEMP/jpegxs.log"
           "$TEST_PYTHON" -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
+            receiver::tests::parallel_picture_counts_ready_and_running_strips_once \
             codec::studio_filter_preserves_edges_and_partial_tiles \
             codec::studio_reference::studio_pixels_match_general_jpegxs_decode \
             codec::studio_reference::studio_repeated_precincts_match_independent_inverse_lifting \
@@ -166,7 +167,9 @@ jobs:
         run: |
           cargo test --locked -p prism-platform --features discovery discovery:: --release -- --color never | tee "$RUNNER_TEMP/discovery.log"
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/discovery.log" discovery::tests::resolved_record_maps_to_an_advertisement discovery::tests::source_renditions_are_distinct_and_expire
-          python3 -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" studio_enforces_frame_budget_and_keeps_pts
+          python3 -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
+            studio_enforces_frame_budget_and_keeps_pts \
+            studio_preserves_the_missing_strip_from_the_last_displayed_picture
           cargo test --locked -p prism-media --features studio --release codec::studio:: -- --color never | tee "$RUNNER_TEMP/studio.log"
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/studio.log" \
             codec::studio::tests::five_three_lifting_uses_symmetric_edges \

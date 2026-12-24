@@ -915,22 +915,27 @@ fn wait_for_feedback(tx: &mut Sender, count: u64) {
 
 #[test]
 fn frame_polling_keeps_older_picture_until_missing_strip_arrives() {
-    delayed_strip_round_trip(false);
+    delayed_strip_round_trip(false, CodecKind::Lossless);
 }
 
 #[test]
 fn hold_previous_at_display_deadline_and_discard_late_strip() {
-    delayed_strip_round_trip(true);
+    delayed_strip_round_trip(true, CodecKind::Lossless);
 }
 
-fn delayed_strip_round_trip(hold_previous: bool) {
+#[cfg(all(feature = "jpegxs", not(debug_assertions)))]
+#[test]
+fn studio_preserves_the_missing_strip_from_the_last_displayed_picture() {
+    delayed_strip_round_trip(true, CodecKind::JpegXs(prism_sdk::JpegXsConfig::default()));
+}
+
+fn delayed_strip_round_trip(hold_previous: bool, codec: CodecKind) {
     use prism::media::wire::header_decode;
     use prism::protocol::MsgType;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
 
     let (tx_id, tx_pub, rx_id, rx_pub) = identities();
-    let codec = CodecKind::Lossless;
     let bound = Receiver::bind(StreamConfig::default_1080p60(
         loopback(0),
         rx_id,
@@ -945,7 +950,7 @@ fn delayed_strip_round_trip(hold_previous: bool) {
         .unwrap();
     let mut tx_cfg = StreamConfig::default_1080p60(loopback(0), tx_id, rx_pub, codec);
     tx_cfg.peer_addr = Some(proxy.local_addr().unwrap());
-    tx_cfg.pacing_mbps = Some(40);
+    tx_cfg.pacing_mbps = Some(if codec.parallel_strips() { 150 } else { 40 });
 
     let held_frame = u32::from(hold_previous);
     let later_frame = held_frame + 1;
@@ -1036,7 +1041,7 @@ fn delayed_strip_round_trip(hold_previous: bool) {
             let partial = rx.recv_frame(3000).unwrap().unwrap();
             assert_eq!(held_frame, partial.frame_id);
             assert_eq!(8, partial.completed_strips);
-            let geom = prism_sdk::GeometryId::ShortTail;
+            let geom = codec.geometry_id();
             let (_, actual) = partial.frame.strip_view(geom, 8).unwrap();
             let (_, expected) = previous.strip_view(geom, 8).unwrap();
             assert_eq!(
@@ -1057,6 +1062,10 @@ fn delayed_strip_round_trip(hold_previous: bool) {
     });
 
     let mut tx = Sender::connect(tx_cfg).unwrap();
+    #[cfg(feature = "jpegxs")]
+    if codec.parallel_strips() {
+        tx.enable_studio(225_000).unwrap();
+    }
     for frame in 0..=later_frame {
         tx.send_frame(&VideoFrame::synthetic_1080p(frame)).unwrap();
         if hold_previous && frame == 0 {

@@ -135,9 +135,11 @@ impl PendingRawFrame {
         let pending = self.strips.len();
         #[cfg(feature = "jpegxs")]
         let pending = pending + self.decoding.len();
-        self.decoded.as_ref().map_or(pending, |decoded| {
-            decoded.completed_mask.count_ones() as usize
-        })
+        pending
+            + self
+                .decoded
+                .as_ref()
+                .map_or(0, |decoded| decoded.completed_mask.count_ones() as usize)
     }
 }
 
@@ -147,6 +149,18 @@ struct DecodedPicture {
     repaired_strips: u8,
     decode_ns: u64,
     error: Option<SdkError>,
+}
+
+impl DecodedPicture {
+    fn new(picture: Picture) -> Self {
+        Self {
+            picture,
+            completed_mask: 0,
+            repaired_strips: 0,
+            decode_ns: 0,
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1170,10 +1184,35 @@ impl Receiver {
             {
                 let frame = self.pending_raw[index].take().unwrap();
                 self.live.evicted_frames += 1;
-                for raw in frame.strips {
-                    self.media_rx.recycle_strip(raw.strip);
+                self.recycle_pending(frame);
+            }
+        }
+    }
+
+    // An expired picture must not hold up the next one. Reclaim storage
+    // already returned by workers and detach jobs still in flight.
+    fn recycle_pending(&mut self, frame: PendingRawFrame) {
+        for raw in frame.strips {
+            self.media_rx.recycle_strip(raw.strip);
+        }
+        #[cfg(feature = "jpegxs")]
+        for task in frame.decoding {
+            if let Ok((raw, result)) = task.try_recv() {
+                self.media_rx.recycle_strip(raw.strip);
+                if let Ok(strip) = result {
+                    self.planes[usize::from(strip.strip_id)] = [strip.y, strip.u, strip.v];
                 }
             }
+        }
+        // Preserve an explicitly supplied spare. All regions of a reused
+        // picture are decoded or restored from the last displayed picture.
+        if self.spare.is_none()
+            && let Some(DecodedPicture {
+                picture: Picture::Packed(buffer),
+                ..
+            }) = frame.decoded
+        {
+            self.spare = Some(buffer);
         }
     }
 
@@ -1294,9 +1333,7 @@ impl Receiver {
                     {
                         self.finish_pending_raw(frame).map(Some)
                     } else {
-                        for raw in frame.strips {
-                            self.media_rx.recycle_strip(raw.strip);
-                        }
+                        self.recycle_pending(frame);
                         Ok(None)
                     };
                     self.expire_before(id.wrapping_add(1));
@@ -1366,6 +1403,11 @@ impl Receiver {
                         let _ = tx.send((raw, decoded));
                     })?;
                     frame.decoding.push(rx);
+                    if frame.decoding.len() > 1 {
+                        let mut picture = self.pending_raw[index].take().unwrap();
+                        self.collect_parallel(&mut picture, false)?;
+                        self.pending_raw[index] = Some(picture);
+                    }
                     continue;
                 }
                 if matches!(
@@ -1389,6 +1431,50 @@ impl Receiver {
         }
     }
 
+    // Merge finished strips between arrivals. A slow first job must
+    // not block other ready strips or packet intake. Only wait once the
+    // whole picture has arrived, or when presenting held regions.
+    #[cfg(feature = "jpegxs")]
+    fn collect_parallel(&mut self, frame: &mut PendingRawFrame, wait: bool) -> Result<()> {
+        let mut i = 0;
+        while i < frame.decoding.len() {
+            let (raw, result) = if wait {
+                frame.decoding[i]
+                    .recv()
+                    .map_err(|_| SdkError::Codec("decoder worker stopped".into()))?
+            } else if let Ok(completed) = frame.decoding[i].try_recv() {
+                completed
+            } else {
+                i += 1;
+                continue;
+            };
+            frame.decoding.swap_remove(i);
+            let id = raw.strip.strip_id;
+            let repaired = raw.strip.repaired;
+            self.media_rx.recycle_strip(raw.strip);
+            if frame.decoded.is_none() {
+                frame.decoded = Some(DecodedPicture::new(self.blank_picture(frame.pts_90khz)?));
+            }
+            let decoded = frame.decoded.as_mut().unwrap();
+            match result {
+                Ok(strip) => {
+                    let (_, dst) = decoded.picture.i422_mut(self.codec.geometry_id(), id)?;
+                    dst.y.copy_from_slice(&strip.y);
+                    dst.u.copy_from_slice(&strip.u);
+                    dst.v.copy_from_slice(&strip.v);
+                    self.planes[usize::from(id)] = [strip.y, strip.u, strip.v];
+                    decoded.decode_ns = decoded.decode_ns.saturating_add(strip.decode_ns);
+                }
+                Err(error) => {
+                    decoded.error.get_or_insert(error);
+                }
+            }
+            decoded.completed_mask |= 1 << id;
+            decoded.repaired_strips += u8::from(repaired);
+        }
+        Ok(())
+    }
+
     fn decode_arriving_strip(
         &mut self,
         decoded: Option<DecodedPicture>,
@@ -1397,13 +1483,7 @@ impl Receiver {
     ) -> Result<DecodedPicture> {
         let mut decoded = match decoded {
             Some(decoded) => decoded,
-            None => DecodedPicture {
-                picture: self.blank_picture(pts)?,
-                completed_mask: 0,
-                repaired_strips: 0,
-                decode_ns: 0,
-                error: None,
-            },
+            None => DecodedPicture::new(self.blank_picture(pts)?),
         };
         let started = Instant::now();
         let id = strip.strip_id;
@@ -1465,6 +1545,8 @@ impl Receiver {
     }
 
     fn finish_pending_raw(&mut self, mut p: PendingRawFrame) -> Result<ReceivedFrame<Picture>> {
+        #[cfg(feature = "jpegxs")]
+        self.collect_parallel(&mut p, true)?;
         if let Some(decoded) = p.decoded.take() {
             return self.finish_decoded_picture(&p, decoded);
         }
@@ -1481,23 +1563,6 @@ impl Receiver {
         let mut completed_mask = 0u64;
         let mut repaired_strips = 0;
         let mut decode_ns = 0;
-        #[cfg(feature = "jpegxs")]
-        for task in p.decoding {
-            let geom_id = self.codec.geometry_id();
-            let (raw, result) = task
-                .recv()
-                .map_err(|_| SdkError::Codec("decoder worker stopped".into()))?;
-            self.media_rx.recycle_strip(raw.strip);
-            let strip = result?;
-            decode_ns += strip.decode_ns;
-            let (_, dst) = frame.i422_mut(geom_id, strip.strip_id)?;
-            dst.y.copy_from_slice(&strip.y);
-            dst.u.copy_from_slice(&strip.u);
-            dst.v.copy_from_slice(&strip.v);
-            self.planes[usize::from(strip.strip_id)] = [strip.y, strip.u, strip.v];
-            completed_mask |= 1u64 << strip.strip_id;
-            repaired_strips += u8::from(strip.repaired);
-        }
         if !p.strips.is_empty() {
             let dec_t0 = Instant::now();
             let mut failure = None;
@@ -1677,6 +1742,34 @@ mod tests {
             let (frame, _) = sounds.pop_front().unwrap();
             assert_eq!(frame.pts_90khz, (id * 1500_i32).cast_unsigned());
         }
+    }
+
+    #[cfg(feature = "jpegxs")]
+    #[test]
+    fn parallel_picture_counts_ready_and_running_strips_once() {
+        let mut picture = PendingRawFrame {
+            frame_id: 0,
+            pts_90khz: 0,
+            strips: Vec::new(),
+            decoding: Vec::new(),
+            decoded: Some(DecodedPicture {
+                picture: Picture::Planar(VideoFrame::blank(2, 2, 0).unwrap()),
+                completed_mask: 0b1001,
+                repaired_strips: 0,
+                decode_ns: 0,
+                error: None,
+            }),
+            first_strip_at: None,
+            budget: Duration::from_millis(50),
+            deadline: Instant::now(),
+            fixed: true,
+        };
+        let (_tx, rx) = mpsc::sync_channel(1);
+        picture.decoding.push(rx);
+        assert_eq!(picture.strip_count(), 3);
+        picture.decoding.clear();
+        picture.decoded.as_mut().unwrap().completed_mask |= 0b10;
+        assert_eq!(picture.strip_count(), 3);
     }
 
     #[test]
