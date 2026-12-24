@@ -1,0 +1,2 @@
+# Actions-only Linux x86-64 oracle. Extract only the two executables.
+ffmpeg-binaries==1.1.0 --hash=sha256:b8a6d67f5895a8a105e25746db3bb3a4d6b76629cde22814f9866fd9af76a399

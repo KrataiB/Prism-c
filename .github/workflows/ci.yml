@@ -198,6 +198,32 @@ jobs:
           "$RUNNER_TEMP/prism-interop-venv/bin/python" tests/interop/verify_noise_interop.py \
             target/debug/noise-vector tests/fixtures/noise.json
 
+  codec-interop:
+    name: AVC and HEVC interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exercise complete x264 and x265 sequences through the SDK
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          work=$(mktemp -d "$RUNNER_TEMP/prism-codecs.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          python3 -m pip download --only-binary=:all: --require-hashes --no-deps \
+            --dest "$work" -r tools/requirements-ffmpeg.txt
+          for tool in ffmpeg ffprobe; do
+            unzip -p "$work"/*.whl "*/$tool" > "$work/$tool"
+            chmod +x "$work/$tool"
+            "$work/$tool" -version
+          done
+          export PATH="$work:$PATH"
+          cargo test --release --locked -p prism-hw --test live_interop -- --ignored \
+            --skip live_hardware_bidirectional --skip live_idr_feedback --test-threads=1 --color never | tee "$work/results"
+          python3 -I tools/require-tests.py < "$work/results" x264_to_prism x265_to_prism
+
   sdk-interop:
     name: SDK interoperability with v0.2.0
     runs-on: ubuntu-24.04
@@ -275,7 +301,9 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets --features prism-sdk/discovery,prism-hw/studio --keep-going
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
   fuzz:
     name: fuzz harnesses (bounded)
@@ -303,11 +331,11 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [build, lint, interop, sdk-interop, fuzz]
+    needs: [build, lint, interop, sdk-interop, codec-interop, fuzz]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every job to succeed
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$RESULTS"
+          jq -e 'length == 6 and all(.[]; .result == "success")' <<< "$RESULTS"

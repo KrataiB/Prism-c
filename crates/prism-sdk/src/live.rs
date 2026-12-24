@@ -115,13 +115,16 @@ impl Subscription {
     }
 }
 
+#[cfg(feature = "jpegxs")]
+type StudioStrips = Vec<(u8, Vec<u8>)>;
+
 #[derive(Clone)]
 enum Item {
     Unit(u64, Arc<[u8]>, u32, bool),
     Audio(AudioCodec, u32, Arc<[u8]>),
     Metadata(Arc<[u8]>),
     #[cfg(feature = "jpegxs")]
-    Studio(Arc<Vec<(u8, Vec<u8>)>>, u32, usize),
+    Studio(Arc<StudioStrips>, u32, usize),
 }
 
 /// Per-subscriber snapshot. Enqueue success alone does not imply delivery.
@@ -325,7 +328,6 @@ impl Publisher {
         }
         true
     }
-    #[must_use]
     pub fn stats(&self) -> impl Iterator<Item = ViewerStats> + '_ {
         self.viewers.iter().map(|v| {
             *v.stats

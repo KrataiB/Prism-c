@@ -370,7 +370,7 @@ impl Socket {
 
     /// Waits up to `timeout_ms` for the first datagram, then drains immediately
     /// available packets into the batch. Zero polls. A timeout leaves the batch
-    /// empty. Linux uses recvmmsg. macOS drains queued packets with MSG_DONTWAIT.
+    /// empty. Linux uses recvmmsg. macOS drains queued packets with `MSG_DONTWAIT`.
     ///
     /// # Errors
     /// [`Status::State`] if unread outcomes remain, or [`Status::Io`] on a socket error.
