@@ -186,6 +186,7 @@ fn compare_studio_gains() {
         ("chroma", [3, 2, 2, 1, 1, 1, 1, 0], [3, 1, 1, 0, 0, 0, 0, 0]),
         ("all", [3, 2, 2, 1, 1, 1, 1, 0], [2, 2, 2, 1, 1, 1, 0, 0]),
     ];
+    compare_strip_rates(&scene(0), &candidates);
     for source in [scene(0), scene(3)] {
         for size in [225_000, 250_000] {
             let weighted = crate::sender::studio_allocation(&source, size).unwrap();
@@ -265,6 +266,60 @@ fn compare_studio_gains() {
                     }
                 }
             }
+        }
+    }
+}
+
+// Compute a descriptive rate curve without selecting encoder parameters
+// for a real stream. Score decoded pixels against the original samples.
+fn compare_strip_rates(source: &VideoFrame, candidates: &[(&str, [u8; 8], [u8; 8])]) {
+    use prism::codec::studio::{Decoder, Encoder};
+    let mut encoder = Encoder::default();
+    let mut decoder = Decoder::default();
+    for id in [1, 4, 7] {
+        let (geom, strip) = source
+            .strip_view(GeometryId::EvenRowBoundaries, id)
+            .unwrap();
+        let mut image = JpegXsCodec::prepare(strip).unwrap();
+        for plane in image.planes.iter_mut().skip(1) {
+            super::studio_filter(&mut plane.data, plane.stride);
+        }
+        for bpp in [
+            40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 110, 120, 130, 140, 150, 160, 170,
+            180, 190, 200,
+        ] {
+            let bytes = strip.y.len() * bpp / 800;
+            let mut best = (0.0, "", 0.0, 0.0, 0.0);
+            let mut highest_ssim = 0.0_f64;
+            for &(name, luma, chroma) in candidates {
+                let gains = std::array::from_fn(|i| {
+                    if i % 3 == 0 {
+                        luma[i / 3]
+                    } else {
+                        chroma[i / 3]
+                    }
+                });
+                let input = std::array::from_fn(|i| image.planes[i].data.as_slice());
+                let coded = encoder
+                    .encode_with_gains(input, geom.height, bytes, &gains)
+                    .unwrap();
+                let [y, u, v] = decoder.decode(&coded, geom.height).unwrap().unwrap();
+                let (score, y_error) = crate::studio_scene::strip_metrics(strip.y, &y);
+                highest_ssim = highest_ssim.max(score);
+                let error = |a: &[u8], b: &[u8]| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(&x, &y)| f64::from(x.abs_diff(y)).powi(2))
+                        .sum::<f64>()
+                        / f64::from(u32::try_from(a.len()).unwrap())
+                };
+                let u_error = error(strip.u, &u);
+                let v_error = error(strip.v, &v);
+                if y_error.max(u_error).max(v_error) <= 6.5025 && score > best.0 {
+                    best = (score, name, y_error, u_error, v_error);
+                }
+            }
+            eprintln!("curve {id} {bpp} {bytes} {best:.5?} {highest_ssim:.5}");
         }
     }
 }

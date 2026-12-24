@@ -16,6 +16,9 @@ use studio_scene::{scene, ssim};
 fn fidelity_metrics_match_constant_images() {
     let a = vec![0; 1920 * 1080];
     let b = vec![255; a.len()];
+    let strip = &a[..1920 * 16];
+    assert!((studio_scene::strip_metrics(strip, strip).0 - 1.0).abs() < 1e-9);
+    assert!((studio_scene::strip_metrics(strip, &b[..strip.len()]).1 - 65_025.0).abs() < 1e-9);
     let black = VideoFrame::blank(1920, 1080, 0).unwrap();
     let mut white = black.clone();
     white.y.fill(255);

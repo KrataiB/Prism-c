@@ -152,7 +152,13 @@ workloads and lists failed gates across all five runs per profile.
                 wavelet gain tables with and without luma smoothing.
                 Also compare unfiltered luma with per-row budgets and with
                 a 50/50 mix of per-row and detail-weighted budgets.
-                The qualification decision still requires quality over UDP.
+                The curve rows sample strips 1, 4 and 7 of the first frame
+                from 0.4 to 2 coded bits per pixel. Each row shows the best
+                SSIM-Y with all three planes at 40 dB or higher in that
+                strip, its gain table and YUV mean square errors, then the
+                highest SSIM-Y without the PSNR constraint. Zero means no
+                tested table passed. The curve ignores pacing and other
+                strips. Qualification still requires quality over UDP.
   timing        Standard sleep, absolute deadline and busy wait, then the
                 same three in reverse order. Absolute and busy waits request
                 user-initiated scheduling on macOS. Busy waiting is a
