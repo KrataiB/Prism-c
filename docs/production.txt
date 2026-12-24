@@ -84,8 +84,10 @@ the same total coded bytes across strips. This can change the fragment and
 parity counts above. Each session checks its actual wire cost before sending.
 The publisher replaces a 4x4 block with its rounded mean only when all
 samples are within three code values of each other. This lossy step applies
-to private copies of all three planes. Workers start sending strips as
-they become ready, before the encoder finishes the whole picture. The
+to private copies of all three planes. The publisher schedules the short
+top strip first, followed by larger strip budgets first. Each worker
+waits independently on a nine-job queue. After the top strip, the sender
+emits completed strips in readiness order. The
 quality job uses this path at both budgets and compares the output against
 the original, unfiltered pictures. The Studio decoder uses a rolling
 window of transformed rows. The receiver collects completed strip jobs

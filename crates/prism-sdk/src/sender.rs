@@ -111,7 +111,7 @@ fn access_unit_fec(bytes: usize, mtu: u16, preferred: FecMode, fallback: FecMode
 #[cfg(any(test, feature = "jpegxs"))]
 fn send_ready_strips<F>(
     pool: &crate::workers::Workers,
-    count: u8,
+    remaining: impl ExactSizeIterator<Item = u8>,
     mut prepare: impl FnMut(u8) -> Result<F>,
     mut emit: impl FnMut(u8, Vec<u8>, bool) -> Result<()>,
 ) -> Result<u64>
@@ -119,14 +119,15 @@ where
     F: FnOnce() -> Result<Vec<u8>> + Send + 'static,
 {
     let started = Instant::now();
-    let (tx, rx) = std::sync::mpsc::sync_channel(usize::from(count));
+    let count = remaining.len() + 1;
+    let (tx, rx) = std::sync::mpsc::sync_channel(count);
     // Queue the short top strip first. Its completion opens the send path.
     let (top_tx, top_rx) = std::sync::mpsc::sync_channel(1);
     let first = prepare(0)?;
     pool.submit(move || {
         let _ = top_tx.send((first(), Instant::now()));
     })?;
-    for id in 1..count {
+    for id in remaining {
         let job = prepare(id)?;
         let tx = tx.clone();
         pool.submit(move || {
@@ -299,6 +300,15 @@ impl EncoderPool {
 }
 
 #[cfg(feature = "jpegxs")]
+fn studio_work_order(sizes: [usize; 9]) -> [u8; 8] {
+    // The top strip always opens transmission. The other strips cost
+    // more to code when they have larger detail-weighted byte budgets.
+    let mut order = [1, 2, 3, 4, 5, 6, 7, 8];
+    order.sort_unstable_by_key(|&id| (std::cmp::Reverse(sizes[usize::from(id)]), id));
+    order
+}
+
+#[cfg(feature = "jpegxs")]
 pub(crate) fn shared_studio(
     pool: &EncoderPool,
     frame: &VideoFrame,
@@ -317,7 +327,7 @@ pub(crate) fn shared_studio(
     }
     send_ready_strips(
         &pool.workers,
-        STRIPS,
+        studio_work_order(allocation).into_iter(),
         |id| {
             let strip = frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1;
             let budget = allocation[usize::from(id)];
@@ -1243,7 +1253,7 @@ impl Sender {
             let target = self.studio_target;
             let result = send_ready_strips(
                 &pool.workers,
-                strip_count,
+                1..strip_count,
                 |id| {
                     let bytes = target.map(|total| studio_bytes(total, id)).transpose()?;
                     pool.prepare(id, frame.planar_strip(geom_id, id)?, bytes)
@@ -1710,6 +1720,27 @@ mod tests {
 
     #[cfg(feature = "jpegxs")]
     #[test]
+    fn studio_starts_long_jobs_early_and_keeps_the_top_strip_first() {
+        let work = super::studio_work_order([40, 2, 6, 4, 10, 3, 8, 7, 3]);
+        assert_eq!(work, [4, 6, 7, 2, 3, 5, 8, 1]);
+        let mut order = Vec::new();
+        super::send_ready_strips(
+            &crate::workers::Workers::with_count(1).unwrap(),
+            work.into_iter(),
+            |id| Ok(move || Ok(vec![id])),
+            |id, bytes, last| {
+                order.push(id);
+                assert_eq!(bytes, [id]);
+                assert_eq!(last, id == 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(order, [0, 4, 6, 7, 2, 3, 5, 8, 1]);
+    }
+
+    #[cfg(feature = "jpegxs")]
+    #[test]
     fn studio_input_storage_is_reused_without_mutating_the_source() {
         let pool = super::EncoderPool::new(crate::JpegXsConfig::default()).unwrap();
         let mut frame = crate::VideoFrame::synthetic_1080p(2);
@@ -1788,7 +1819,7 @@ mod tests {
         let mut seen = Vec::new();
         super::send_ready_strips(
             &crate::workers::Workers::with_count(2).unwrap(),
-            3,
+            1..3,
             |id| {
                 let blocked = blocked.clone();
                 Ok(move || {
