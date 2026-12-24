@@ -1646,11 +1646,11 @@ mod tests {
             .unwrap();
         // 3 + 22 + 24 originals and 1 + 3 + 3 repair packets.
         assert_eq!(spread.len(), 56);
-        assert!(ordinary != spread);
+        assert!(!ordinary.iter().eq(&spread));
         ordinary.sort_unstable();
         let mut all = spread.clone();
         all.sort_unstable();
-        assert!(ordinary == all);
+        assert!(ordinary.iter().eq(&all));
         let keys = test_keys(SID);
         for missing in 0..=spread.len() - 5 {
             let mut rx = Receiver::new(&rx_cfg).unwrap();

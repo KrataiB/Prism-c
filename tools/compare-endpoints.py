@@ -6,7 +6,7 @@ import sys
 
 
 WORKLOAD = (
-    "mode", "loss", "frames", "path", "streams", "viewers", "scene", "frame_path",
+    "mode", "loss", "frames", "path", "streams", "viewers", "scene", "frame_path", "studio_interleaving",
     "link_mbps", "pacing_mbps", "impairment", "timer", "clock_error_us", "stream",
 )
 

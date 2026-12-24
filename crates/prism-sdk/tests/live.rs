@@ -323,3 +323,73 @@ fn polling_refreshes_lost_tally_and_restores_it_on_the_first_rekey_control() {
     sub.receiver().finish_access_unit(unit, true).unwrap();
     assert_eq!(publisher.tally(), value);
 }
+
+#[cfg(all(feature = "jpegxs", not(debug_assertions)))]
+#[test]
+fn spread_and_ordinary_viewers_share_the_same_studio_picture() {
+    let mut publisher = Publisher::new();
+    let mut viewers = Vec::new();
+    for id in 1..=2 {
+        let codec = CodecKind::JpegXs(prism_sdk::JpegXsConfig::default());
+        let mut server = config(9, id);
+        server.codec = codec;
+        server.pacing_mbps = Some(400);
+        let bound = Publisher::bind(server, false).unwrap();
+        let mut client = config(id, 9);
+        client.codec = codec;
+        client.peer_addr = Some(([127, 0, 0, 1], bound.local_port().unwrap()).into());
+        let join = thread::spawn(move || Subscription::connect(client, false).unwrap());
+        let mut tx = bound.accept().unwrap();
+        tx.set_studio_interleaving(id == 2).unwrap();
+        publisher.attach(tx).unwrap();
+        viewers.push(join.join().unwrap());
+    }
+    let mut last = 0;
+    for (id, budget) in [(0, 225_000), (1, 250_000)] {
+        let picture = prism_sdk::VideoFrame::synthetic_detail_1080p(id);
+        let received = thread::scope(|scope| {
+            let tasks = viewers
+                .iter_mut()
+                .map(|v| {
+                    scope.spawn(move || {
+                        let rx = v.receiver();
+                        rx.set_frame_policy(
+                            prism_sdk::FramePolicy::DropIncomplete,
+                            Duration::from_secs(2),
+                        );
+                        let got = rx.recv_frame(5000).unwrap().unwrap();
+                        assert!(got.is_complete());
+                        assert_eq!((got.frame_id, got.pts_90khz), (id, id * 1500));
+                        got.frame
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(publisher.send_studio(&picture, budget).unwrap(), 2);
+            assert!(
+                publisher
+                    .wait_for_sent(u64::from(id) + 1, Duration::from_secs(5))
+                    .unwrap()
+            );
+            tasks
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(received[0].eq(&received[1]));
+        let counts = publisher
+            .stats()
+            .map(|v| {
+                let stats = v.transport;
+                assert_eq!(stats.strips_sent, u64::from(id + 1) * 9);
+                (
+                    stats.coded_bytes,
+                    stats.packets_sent,
+                    stats.wire_payload_bytes,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(counts[0], counts[1]);
+        assert_eq!(counts[0].0 - last, budget as u64);
+        last = counts[0].0;
+    }
+}

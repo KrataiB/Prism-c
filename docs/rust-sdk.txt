@@ -84,6 +84,15 @@ Publish program and preview
    complete codestreams across viewers. Transfers start as strips finish.
    An encoding failure can leave some receivers with a partial picture.
 
+   On a link with consecutive losses, call tx.set_studio_interleaving(true)
+   on the accepted sender before attach. Use interleaved burst XOR on
+   both peers. This viewer waits for a batch of ready strips. It spreads
+   each repair group across that batch. Other viewers can keep immediate
+   strip delivery. Measure the extra wait with burst-study. At G8 the
+   scheduler targets batches of at least 54 packets including repairs.
+   Shorter pictures have less protection. Multiple losses in one XOR
+   group can still prevent recovery. The default remains off.
+
 3. For Live, choose prism_hw::LiveEncoderConfig::Avc, Hevc or Preview.
    Use preset.codec() and copy width, height, fps_num and fps_den from
    preset.format() to both configs. The format is limited-range BT.709

@@ -56,6 +56,10 @@ rendition. Move listening from the receiver to the source and have each
 viewer initiate Subscription::connect. Switch to the source mDNS service
 or supply explicit addresses. Recreate discovery registrations and Tally
 on reconnect. Refresh requires an IDR for an inter-coded stream.
+Existing receivers that negotiated interleaved burst XOR already understand
+the packet format used by Sender::set_studio_interleaving. Enable it per
+accepted Studio viewer. Check the changed arrival order and latency before
+deploying. The default and the legacy push path retain strip order.
 
 A LiveEncoderConfig describes each low-latency preset in prism-hw.
 The VtEncoderConfig layout remains available. A hardware requirement

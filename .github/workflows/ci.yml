@@ -192,6 +192,7 @@ jobs:
             --ignored --exact "$case_name" --color never | tee "$RUNNER_TEMP/mdns-loopback.log"
           python3 -I tools/require-tests.py "$case_name" < "$RUNNER_TEMP/mdns-loopback.log"
           python3 -I tools/require-tests.py < "$RUNNER_TEMP/jpegxs.log" \
+            spread_and_ordinary_viewers_share_the_same_studio_picture \
             studio_enforces_frame_budget_and_keeps_pts \
             studio_preserves_the_missing_strip_from_the_last_displayed_picture
           cargo test --locked -p prism-media --features studio --release codec::studio:: -- --color never | tee "$RUNNER_TEMP/studio.log"

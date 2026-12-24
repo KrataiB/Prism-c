@@ -165,7 +165,14 @@ impl Trial {
             let bound = Publisher::bind(cfg, true)?;
             let addr = SocketAddr::new(self.address.ip(), bound.local_port()?);
             publish(&folder, "ready", &addr.to_string())?;
-            publisher.attach(bound.accept()?)?;
+            let tx = bound.accept()?;
+            #[cfg(feature = "studio")]
+            let tx = {
+                let mut tx = tx;
+                tx.set_studio_interleaving(env::var("PRISM_INTERLEAVE").as_deref() == Ok("1"))?;
+                tx
+            };
+            publisher.attach(tx)?;
         }
         let end = Instant::now() + Duration::from_secs(5);
         while !publisher.stats().all(|v| v.tally.program) {

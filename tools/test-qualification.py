@@ -24,7 +24,7 @@ class Measurements(unittest.TestCase):
         self.args = SimpleNamespace(
             binary=Path(__file__), frames=3, streams=1, loss=0, skew_us=100,
             mode="studio", viewers=1, profile="performance", role="rx", gate=True,
-            link="default", scene="bars", frame_path="packed",
+            link="default", scene="bars", frame_path="packed", studio_interleaving=False,
         )
         with (self.root / "tx.trace").open("w") as output:
             for index in range(123):
@@ -101,6 +101,18 @@ class Measurements(unittest.TestCase):
         self.assertEqual((result["link_mbps"], result["pacing_mbps"]), (1000, 800))
         self.assertEqual(result["scene"], "bars")
         self.assertEqual(result["frame_path"], "packed")
+
+        self.assertFalse(result["studio_interleaving"])
+
+    def test_studio_interleaving_requires_a_studio_publisher(self):
+        validate = summarize.__globals__["validate_frame_path"]
+        self.args.studio_interleaving = True
+        validate(self.args, "darwin")
+        result, _ = self.measure("R 120 2002000000 1 0\n")
+        self.assertTrue(result["studio_interleaving"])
+        self.args.mode = "avc"
+        with self.assertRaises(RuntimeError):
+            validate(self.args, "darwin")
 
     def test_surface_requires_live_on_macos(self):
         validate = summarize.__globals__["validate_frame_path"]
@@ -194,7 +206,7 @@ class Measurements(unittest.TestCase):
             compare(trials)
         self.assertIn("-10.00%", out.getvalue())
         self.assertIn("throughput (5/5)", out.getvalue())
-        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"), ("frame_path", "surface"),
+        for name, value in [("viewers", 4), ("timer", "spin"), ("scene", "detail"), ("frame_path", "surface"), ("studio_interleaving", True),
                             ("link_mbps", 2500), ("impairment", "burst"), ("clock_error_us", 200)]:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 compare([dict(trials[0], **{name: value}), *trials[1:]])
@@ -218,7 +230,7 @@ class Measurements(unittest.TestCase):
         self.assertIn("SDK p95 ms | 4.000 | 4.000 | +0.000 | 0/8", out.getvalue())
         for name, value in [("revision", candidate), ("binary_bytes", 101), ("frames", 4),
                             ("profile", "compact"), ("scene", "detail"), ("loss", 0.1),
-                            ("frame_path", "surface"), ("timer", "coarse"), ("sdk_us", None)]:
+                            ("frame_path", "surface"), ("studio_interleaving", True), ("timer", "coarse"), ("sdk_us", None)]:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 paired([dict(trials[0], **{name: value}), *trials[1:]], base, candidate)
         with self.assertRaises(ValueError):

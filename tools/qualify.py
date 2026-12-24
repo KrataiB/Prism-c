@@ -26,6 +26,8 @@ LINKS = ("default", "1000", "2500", "5000", "10000")
 
 
 def validate_frame_path(options, platform):
+    require(not options.studio_interleaving or options.mode in ("studio", "studio225"),
+            "cross-strip interleaving requires a Studio endpoint")
     require(options.frame_path == "packed" or (
         options.frame_path == "surface" and platform == "darwin"
         and options.mode in ("avc", "hevc", "preview")
@@ -154,7 +156,8 @@ def summarize(folder, options):
     link, pacing = budget(options)
     metrics = dict(revision=getattr(options, "revision", os.environ["GITHUB_SHA"]), mode=options.mode,
                    profile=options.profile, streams=options.streams, viewers=options.viewers,
-                   scene=options.scene, frame_path=options.frame_path, link_mbps=link, pacing_mbps=pacing, loss=options.loss,
+                   scene=options.scene, frame_path=options.frame_path, studio_interleaving=options.studio_interleaving,
+                   link_mbps=link, pacing_mbps=pacing, loss=options.loss,
                    impairment=getattr(options,"impairment",None), affected_packets=getattr(options,"affected",0),
                    path="loopback" if options.role == "both" else "lan",
                    clock_error_us=options.skew_us, stream=folder.name,
@@ -301,6 +304,7 @@ def run(args, base, temp):
     env["PRISM_PACING_MBPS"] = str(budget(args)[1])
     env["PRISM_SCENE"] = args.scene
     env["PRISM_FRAME_PATH"] = args.frame_path
+    env["PRISM_INTERLEAVE"] = "1" if args.studio_interleaving else "0"
     relay = Impairment(args.impairment) if args.impairment else None
     if relay:
         env["PRISM_TEST_RELAY"] = str(relay.sock.getsockname()[1])
@@ -365,6 +369,7 @@ if __name__ == "__main__":
     parser.add_argument("--link", choices=LINKS, default=os.environ.get("PRISM_LINK_MBPS", "default"))
     parser.add_argument("--frame-path", choices=("packed", "surface"),
                         default=os.environ.get("PRISM_FRAME_PATH", "packed"))
+    parser.add_argument("--studio-interleaving", action="store_true")
     parser.add_argument("--scene", choices=("bars", "detail"), default=os.environ.get("PRISM_SCENE", "bars"))
     parser.add_argument("--role",choices=("rx","tx","both"),default="both")
     parser.add_argument("--frames",type=int,default=10800)
@@ -405,7 +410,7 @@ if __name__ == "__main__":
             root=share/("run-"+os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"])
             root.mkdir(exist_ok=True)
             identity=json.dumps([os.environ["GITHUB_SHA"],args.mode,args.frames,args.streams,args.viewers,
-                                 args.profile,str(args.ip),args.skew_us,args.loss,args.scene,budget(args),args.frame_path])
+                                 args.profile,str(args.ip),args.skew_us,args.loss,args.scene,budget(args),args.frame_path,args.studio_interleaving])
             pending=root/(args.role+".tmp")
             pending.write_text(identity)
             pending.rename(root/(args.role+".json"))

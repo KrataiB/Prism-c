@@ -175,6 +175,12 @@ workloads and lists failed gates across all five runs per profile.
   hosted-fanout One publisher and four loopback viewers of the same mode.
                 Requires Studio, Live or preview.
   hosted-streams Four independent loopback streams on the same runner.
+  burst-study   Studio only. One sender and receiver on the same runner.
+                Alternate ordinary, interleaved, interleaved and ordinary
+                scheduling. Each round tests a clean path then a relay
+                dropping five consecutive video packets per 500. Compare
+                received pictures, repair counts and latency separately
+                for the two paths. Preserve the same coded byte budget.
   loss          Single-stream synthetic media drops at 0, 0.1, 0.5, 1, 3
                 and 5 percent. Compare deliveries, repairs, jitter and
                 deadlines. Additional loopback trials use a diagnostic relay

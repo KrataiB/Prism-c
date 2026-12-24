@@ -369,6 +369,8 @@ pub struct Sender {
     #[cfg(feature = "jpegxs")]
     studio_target: Option<usize>,
     #[cfg(feature = "jpegxs")]
+    studio_window: Option<media_tx::BurstWindow>,
+    #[cfg(feature = "jpegxs")]
     fps: (u16, u16),
     fec: FecMode,
     base_fec: FecMode,
@@ -698,6 +700,8 @@ impl Sender {
             #[cfg(feature = "jpegxs")]
             studio_target: None,
             #[cfg(feature = "jpegxs")]
+            studio_window: None,
+            #[cfg(feature = "jpegxs")]
             fps: (cfg.fps_num, cfg.fps_den),
             fec: effective_fec(cfg.fec, agreed_caps),
             base_fec: effective_fec(cfg.fec, agreed_caps),
@@ -756,6 +760,45 @@ impl Sender {
         self.closed
     }
 
+    /// Select cross-strip scheduling for this viewer before passing it
+    /// to [`crate::Publisher::attach`]. The default sends each Studio
+    /// strip as soon as it is ready. When enabled, the publisher waits
+    /// for several strips and spaces members of each XOR group apart,
+    /// including its repair. This adds buffering time without increasing
+    /// bandwidth. The receiver needs no additional configuration.
+    ///
+    /// # Errors
+    /// Returns an error for closed senders. Enabling requires a Studio
+    /// subscription with parallel strips and interleaved burst XOR.
+    #[cfg(feature = "jpegxs")]
+    pub fn set_studio_interleaving(&mut self, enabled: bool) -> Result<()> {
+        if self.closed {
+            return Err(SdkError::Closed);
+        }
+        if !enabled {
+            self.studio_window = None;
+        } else if self.admission.is_some()
+            && self.parallel.is_some()
+            && self.fps == (60, 1)
+            && self.burst_fec_negotiated
+            && matches!(
+                self.base_fec,
+                FecMode::BurstXor {
+                    interleaved: true,
+                    ..
+                }
+            )
+        {
+            self.studio_window
+                .get_or_insert_with(media_tx::BurstWindow::default);
+        } else {
+            return Err(SdkError::InvalidConfig(
+                "interleaving requires a Studio subscriber with burst XOR",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "jpegxs")]
     pub(crate) fn share_studio_encoder(&mut self) -> Result<EncoderPool> {
         self.enable_studio(225_000)?;
@@ -773,13 +816,52 @@ impl Sender {
         self.check_studio_wire(wire)?;
         let fid = self.frame_id;
         self.frame_id = fid.wrapping_add(1);
+        // For a single five-datagram burst, target six columns even in
+        // the longest group. Never leave a shorter tail. A whole picture
+        // below this threshold still gets the widest possible spacing.
+        let mut counts = [0usize; 9];
+        let mut minimum = 0;
+        if self.studio_window.is_some()
+            && let FecMode::BurstXor {
+                group_size,
+                interleaved: true,
+            } = self.fec
+        {
+            minimum = 6 * (usize::from(group_size.count()) + 1);
+            for (count, &size) in counts.iter_mut().zip(&picture.sizes) {
+                let n = media_wire::frag_count(size as u32, self.tx_cfg.mtu_width);
+                let repairs = media_wire::burst_num_groups(n, group_size).ok_or(Status::Invalid)?;
+                *count = usize::from(n) + usize::from(repairs);
+            }
+        }
+        let mut remaining = counts.iter().sum::<usize>();
+        let mut packets = 0;
+        let mut batch = [media_tx::Strip {
+            strip_id: 0,
+            data: &[],
+            is_idr: true,
+            est_decode_us: 100,
+        }; 9];
+        let mut len = 0;
         for (pos, slot) in picture.strips.iter().enumerate() {
             let Some((id, bytes)) = slot.wait() else {
                 return Ok(false);
             };
-            self.emit_strip(fid, pts, *id, bytes, true, pos + 1 == picture.strips.len())?;
-            self.stats.strips_sent += 1;
-            self.stats.coded_bytes += bytes.len() as u64;
+            batch[len].strip_id = *id;
+            batch[len].data = bytes;
+            len += 1;
+            let count = counts[usize::from(*id)];
+            packets += count;
+            remaining -= count;
+            let last = pos + 1 == picture.strips.len();
+            if last || (packets >= minimum && remaining >= minimum) {
+                let strips = &batch[..len];
+                self.emit_strips(fid, pts, strips, last)?;
+                self.stats.strips_sent += len as u64;
+                self.stats.coded_bytes += strips.iter().map(|s| s.data.len() as u64).sum::<u64>();
+                packets = 0;
+                len = 0;
+            }
         }
         self.stats.frames_sent += 1;
         Ok(true)
@@ -1355,6 +1437,16 @@ impl Sender {
             is_idr,
             est_decode_us: 100,
         };
+        self.emit_strips(frame_id, pts_90khz, &[strip], is_last)
+    }
+
+    fn emit_strips(
+        &mut self,
+        frame_id: u32,
+        pts_90khz: u32,
+        strips: &[media_tx::Strip<'_>],
+        is_last: bool,
+    ) -> Result<()> {
         let mut pkt_sent = self.stats.packets_sent;
         let mut pkt_drop = self.stats.packets_dropped;
         let mut wire_bytes = self.stats.wire_payload_bytes;
@@ -1366,43 +1458,78 @@ impl Sender {
         let pacer = &mut self.pacer;
         let pace_clock = &mut self.pace_clock;
 
-        let res = media_tx::send_strip_with_scratch(
-            &self.tx_cfg,
-            Some(self.session.media()?),
-            frame_id,
-            pts_90khz,
-            &strip,
-            is_last,
-            self.fec,
-            &mut self.parity_scratch,
-            &mut |pkt| {
-                if let Some(p) = pacer.as_mut() {
-                    p.pace(pkt.len() + ip_udp_overhead, pace_clock)
-                        .map_err(|_| prism::types::Error::Status(Status::Invalid))?;
+        let mut emit = |pkt: &[u8]| -> prism::types::Result<()> {
+            if let Some(p) = pacer.as_mut() {
+                p.pace(pkt.len() + ip_udp_overhead, pace_clock)
+                    .map_err(|_| prism::types::Error::Status(Status::Invalid))?;
+            }
+            pkt_sent += 1;
+            wire_bytes += pkt.len() as u64;
+            if drop_rate > 0.0 {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 17;
+                rng_state ^= rng_state << 5;
+                let r = f64::from(rng_state & 0xFF_FFFF) / f64::from(0x100_0000u32);
+                if r < drop_rate {
+                    pkt_drop += 1;
+                    return Ok(());
                 }
-                pkt_sent += 1;
-                wire_bytes += pkt.len() as u64;
-                if drop_rate > 0.0 {
-                    rng_state ^= rng_state << 13;
-                    rng_state ^= rng_state >> 17;
-                    rng_state ^= rng_state << 5;
-                    let r = f64::from(rng_state & 0xFF_FFFF) / f64::from(0x100_0000u32);
-                    if r < drop_rate {
-                        pkt_drop += 1;
-                        return Ok(());
-                    }
-                }
-                sock.send(dst, pkt).map_err(Into::into)
-            },
-        );
+            }
+            sock.send(dst, pkt).map_err(Into::into)
+        };
+        let keys = self.session.media()?;
+        #[cfg(feature = "jpegxs")]
+        let spread = self.studio_window.is_some();
+        #[cfg(not(feature = "jpegxs"))]
+        let spread = false;
+        let res = if let [strip] = strips
+            && !spread
+        {
+            media_tx::send_strip_with_scratch(
+                &self.tx_cfg,
+                Some(keys),
+                frame_id,
+                pts_90khz,
+                strip,
+                is_last,
+                self.fec,
+                &mut self.parity_scratch,
+                &mut emit,
+            )
+        } else {
+            #[cfg(feature = "jpegxs")]
+            {
+                let FecMode::BurstXor {
+                    group_size,
+                    interleaved: true,
+                } = self.fec
+                else {
+                    return Err(Status::Invalid.into());
+                };
+                self.studio_window.as_mut().ok_or(Status::Invalid)?.send(
+                    &self.tx_cfg,
+                    keys,
+                    frame_id,
+                    pts_90khz,
+                    strips,
+                    is_last,
+                    group_size,
+                    &mut emit,
+                )
+            }
+            #[cfg(not(feature = "jpegxs"))]
+            return Err(Status::Invalid.into());
+        };
         self.stats.packets_sent = pkt_sent;
         self.stats.packets_dropped = pkt_drop;
         self.stats.wire_payload_bytes = wire_bytes;
         self.drop_rng = rng_state;
         res?;
-        if is_idr {
-            self.last_idr[usize::from(strip_id)] = Some(frame_id);
-            self.stale_idr_mask &= !(1u64 << strip_id);
+        for strip in strips {
+            if strip.is_idr {
+                self.last_idr[usize::from(strip.strip_id)] = Some(frame_id);
+                self.stale_idr_mask &= !(1u64 << strip.strip_id);
+            }
         }
         let now_ns = clock::monotonic_ns();
         let _ = self.session.note_activity(now_ns, false);

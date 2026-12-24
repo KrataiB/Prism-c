@@ -1269,6 +1269,7 @@ fn studio_enforces_frame_budget_and_keeps_pts() {
         }
     });
     let mut sender = Sender::connect(cfg).unwrap();
+    assert!(sender.set_studio_interleaving(true).is_err());
     assert!(sender.enable_studio(0).is_err());
     assert!(sender.enable_studio(250_001).is_err());
     // At MTU 1390, the nine strips need 168 or 184 DATA packets plus

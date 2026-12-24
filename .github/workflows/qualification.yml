@@ -6,7 +6,7 @@ on:
       experiment:
         type: choice
         required: true
-        options: [compare, paired, quality, rate-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
+        options: [compare, paired, quality, rate-study, timing, sample, gate, hosted-codecs, hosted-studio, hosted-fanout, hosted-streams, loss, burst-study, lan, fanout, four-streams, soak-26h, soak-72h, interop, hardware]
       mode:
         description: Video format for comparisons, loss and LAN experiments
         type: choice
@@ -68,7 +68,7 @@ defaults:
 
 jobs:
   hosted:
-    if: contains(fromJSON('["compare","paired","quality","rate-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss"]'), inputs.experiment)
+    if: contains(fromJSON('["compare","paired","quality","rate-study","timing","sample","gate","hosted-codecs","hosted-studio","hosted-fanout","hosted-streams","loss","burst-study"]'), inputs.experiment)
     runs-on: ${{ inputs.hosted_os == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 350
     steps:
@@ -170,6 +170,19 @@ jobs:
               if [[ "$timer" == coarse ]]; then export PRISM_COARSE_TIMING=1; fi
               if [[ "$timer" == spin ]]; then export PRISM_SPIN_TIMING=1; fi
               trial performance 0
+            done
+            cat "$results" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$EXPERIMENT" == burst-study ]]; then
+            [[ "$MODE" == studio || "$MODE" == studio225 ]] || exit 2
+            for schedule in ordinary spread spread ordinary; do
+              args=()
+              if [[ "$schedule" == spread ]]; then args=(--studio-interleaving); fi
+              for effect in clean burst; do
+                extra=()
+                if [[ "$effect" == burst ]]; then extra=(--impairment burst); fi
+                python3 -I tools/qualify.py "$RUNNER_TEMP/performance" "$MODE" --profile performance \
+                  --frames "$FRAMES" ${args[@]+"${args[@]}"} ${extra[@]+"${extra[@]}"} | tee -a "$results"
+              done
             done
             cat "$results" >> "$GITHUB_STEP_SUMMARY"
           elif [[ "$EXPERIMENT" == loss ]]; then

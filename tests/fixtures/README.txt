@@ -159,3 +159,8 @@ datagrams against the ordinary sender after sorting. Removing each of
 the 52 possible five-packet runs in turn must leave all three original
 strips exactly recoverable. The schedule also covers G4, G16 and G32
 with unequal final groups, short payloads and error propagation.
+
+The release SDK test sends two synthetic detail pictures at 225,000
+and 250,000 bytes to two loopback viewers. The second subscriber uses
+cross-strip interleaving. Both sessions must deliver identical decoded
+planes, timestamps, coded byte counts, packet totals and payload sizes.
