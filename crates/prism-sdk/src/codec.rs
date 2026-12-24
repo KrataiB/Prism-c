@@ -422,6 +422,30 @@ impl VideoCodec for JpegXsCodec {
     }
 }
 
+// Spend the scarce Studio bit budget on edges instead of near-flat noise.
+// Only private, tightly packed 8-bit planes from prepare() enter this filter.
+#[cfg(feature = "jpegxs")]
+fn studio_filter(samples: &mut [u8], width: usize) {
+    for rows in samples.chunks_exact_mut(width * 4) {
+        for x in (0..width / 4 * 4).step_by(4) {
+            let (mut low, mut high, mut sum) = (u8::MAX, u8::MIN, 0_u16);
+            for row in rows.chunks_exact(width) {
+                for &value in &row[x..x + 4] {
+                    low = low.min(value);
+                    high = high.max(value);
+                    sum += u16::from(value);
+                }
+            }
+            if high - low <= 3 {
+                let mean = ((sum + 8) / 16) as u8;
+                for row in rows.chunks_exact_mut(width) {
+                    row[x..x + 4].fill(mean);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "jpegxs")]
 impl JpegXsCodec {
     pub(crate) fn prepare(strip: lossless::Strip<'_>) -> Result<oxideav_jpegxs::JpegXsImage> {
@@ -466,12 +490,15 @@ impl JpegXsCodec {
     // Ask the library to verify each declaration before releasing a strip.
     pub(crate) fn live_strip(
         self,
-        img: &oxideav_jpegxs::JpegXsImage,
+        img: &mut oxideav_jpegxs::JpegXsImage,
         target: usize,
         hint: &std::sync::atomic::AtomicU8,
     ) -> Result<Vec<u8>> {
         use oxideav_jpegxs::{EncodeOptions, Profile, Quantizer, Weights, signalling};
         use std::sync::atomic::Ordering;
+        for plane in &mut img.planes {
+            studio_filter(&mut plane.data, plane.stride);
+        }
         let profile = Profile::Main422_10;
         let previous = hint.load(Ordering::Relaxed);
         let start = if previous == 0 { 2 } else { previous };
@@ -482,7 +509,7 @@ impl JpegXsCodec {
             .with_sign_packet(true)
             .with_weights(Weights::AnnexH)
             .with_quantizer(Quantizer::Uniform);
-        for q in start..=6 {
+        for q in start..=10 {
             let Ok(mut data) = oxideav_jpegxs::encode(img, &options.clone().with_quantization(q))
             else {
                 break;
@@ -501,7 +528,7 @@ impl JpegXsCodec {
                 && data.len() == target
             {
                 hint.store(
-                    if 4 * used < 3 * target {
+                    if 4 * used < 3 * target && q == start {
                         q.saturating_sub(1).max(1)
                     } else {
                         q
@@ -671,4 +698,19 @@ pub(crate) fn validate_frame(frame: &VideoFrame, width: u16, height: u16) -> Res
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "jpegxs"))]
+#[test]
+fn studio_filter_preserves_edges_and_partial_tiles() {
+    let mut pixels = [0_u8; 40];
+    for line in pixels.chunks_exact_mut(8) {
+        line.copy_from_slice(&[252, 253, 254, 255, 0, 1, 2, 4]);
+    }
+    let original = pixels;
+    studio_filter(&mut pixels, 8);
+    for line in pixels[..32].chunks_exact(8) {
+        assert_eq!(line, &[254, 254, 254, 254, 0, 1, 2, 4]);
+    }
+    assert_eq!(pixels[32..], original[32..]);
 }

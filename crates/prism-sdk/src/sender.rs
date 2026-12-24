@@ -151,15 +151,19 @@ fn studio_allocation(frame: &VideoFrame, size: usize) -> Result<[usize; 9]> {
     let mut weights = [0u64; 9];
     for id in 0..STRIPS {
         let (_, strip) = frame.strip_view(GeometryId::EvenRowBoundaries, id)?;
-        let mut weight = u64::from(strip.height) * 1920;
+        let base = u64::from(strip.height) * 1920;
+        let mut weight = base;
         for (plane, width) in [(strip.y, 1920), (strip.u, 960), (strip.v, 960)] {
             for row in plane.chunks_exact(width).step_by(8) {
                 for samples in row.as_chunks::<4>().0 {
-                    weight += u64::from(samples[0].abs_diff(samples[1]).min(32)) * 8;
+                    let contrast = samples[0]
+                        .abs_diff(samples[1])
+                        .max(samples[0].abs_diff(samples[3]));
+                    weight += u64::from(contrast.saturating_sub(3).min(32)) * 16;
                 }
             }
         }
-        weights[usize::from(id)] = weight;
+        weights[usize::from(id)] = weight.min(base * 3);
     }
     let total = weights.iter().sum::<u64>();
     let (mut allocated, mut cumulative) = (0, 0);
@@ -190,12 +194,12 @@ pub(crate) fn shared_studio(
         pool,
         STRIPS,
         |id| {
-            let image = crate::JpegXsCodec::prepare(
+            let mut image = crate::JpegXsCodec::prepare(
                 frame.strip_view(GeometryId::EvenRowBoundaries, id)?.1,
             )?;
             let budget = allocation[usize::from(id)];
             let hints = Arc::clone(hints);
-            Ok(move || codec.live_strip(&image, budget, &hints[usize::from(id)]))
+            Ok(move || codec.live_strip(&mut image, budget, &hints[usize::from(id)]))
         },
         |id, bytes, _| {
             strips.push((id, bytes));

@@ -33,6 +33,9 @@ seeded low-amplitude noise and a high-contrast grid in
 ../../crates/prism-sdk/tests/studio_quality.rs. Constant black and white
 images give independent metric checks. sdk_integration.rs uses two literal
 G8 packet counts and a fragmented silent LPCM16 block near PTS wrap.
+The Studio filter test puts adjacent tiles of range three and four next
+to a partial row. nv12.rs checks unequal plane padding with marker 99
+and distinct chroma rows for the full-size hardware conversion.
 The Actions driver alternates the first two synthetic pictures and samples
 every other chroma row for NV12. ../../tools/test-qualification.py supplies
 handwritten timing records with clock uncertainty, drops and duplicates.

@@ -1,8 +1,8 @@
 use prism_sdk::VideoFrame;
 
-use crate::VtError;
-
-pub(super) fn from_i422(frame: &VideoFrame, output: &mut Vec<u8>) -> Result<(), VtError> {
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(super) fn from_i422(frame: &VideoFrame, output: &mut Vec<u8>) -> Result<(), crate::VtError> {
+    use crate::VtError;
     let (width, height) = (usize::from(frame.width), usize::from(frame.height));
     let luma_len = width * height;
     let chroma_width = width / 2;
@@ -43,6 +43,7 @@ pub(super) fn from_i422(frame: &VideoFrame, output: &mut Vec<u8>) -> Result<(), 
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(super) fn to_i422(data: &[u8], width: u16, height: u16, pts: u32) -> Option<VideoFrame> {
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return None;
@@ -51,28 +52,66 @@ pub(super) fn to_i422(data: &[u8], width: u16, height: u16, pts: u32) -> Option<
     let luma_len = w * h;
     let (y, uv) = data.split_at_checked(luma_len)?;
     let uv = uv.get(..luma_len / 2)?;
-    let mut u = vec![0; luma_len / 2];
-    let mut v = vec![0; luma_len / 2];
-    for ((u_rows, v_rows), row) in u
+    let mut frame = VideoFrame::blank(width, height, pts).ok()?;
+    unpack(&mut frame, y, w, uv, w);
+    Some(frame)
+}
+
+// Callers validate even geometry, plane lengths and strides. A chroma pair
+// covers two luma rows. Deinterleave it once, then copy the second row.
+pub(super) fn unpack(
+    frame: &mut VideoFrame,
+    y: &[u8],
+    stride_y: usize,
+    uv: &[u8],
+    stride_uv: usize,
+) {
+    let w = usize::from(frame.width);
+    if stride_y == w {
+        frame.y.copy_from_slice(y);
+    } else {
+        for (dst, src) in frame.y.chunks_exact_mut(w).zip(y.chunks_exact(stride_y)) {
+            dst.copy_from_slice(&src[..w]);
+        }
+    }
+    for ((u_rows, v_rows), row) in frame
+        .u
         .chunks_exact_mut(w)
-        .zip(v.chunks_exact_mut(w))
-        .zip(uv.chunks_exact(w))
+        .zip(frame.v.chunks_exact_mut(w))
+        .zip(uv.chunks_exact(stride_uv))
     {
         let (top_u, bottom_u) = u_rows.split_at_mut(w / 2);
         let (top_v, bottom_v) = v_rows.split_at_mut(w / 2);
-        for (i, &[u, v]) in row.as_chunks::<2>().0.iter().enumerate() {
-            top_u[i] = u;
-            bottom_u[i] = u;
-            top_v[i] = v;
-            bottom_v[i] = v;
+        for ((u, v), &[cb, cr]) in top_u
+            .iter_mut()
+            .zip(top_v.iter_mut())
+            .zip(row[..w].as_chunks::<2>().0)
+        {
+            *u = cb;
+            *v = cr;
         }
+        bottom_u.copy_from_slice(top_u);
+        bottom_v.copy_from_slice(top_v);
     }
-    VideoFrame::from_planes(width, height, y.to_vec(), u, v, pts).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_size_output_ignores_plane_padding_and_repeats_chroma_rows() {
+        let y = [
+            0, 1, 2, 3, 99, 4, 5, 6, 7, 99, 8, 9, 10, 11, 99, 12, 13, 14, 15, 99,
+        ];
+        let uv = [21, 31, 22, 32, 99, 99, 23, 33, 24, 34, 99, 99];
+        let mut frame = VideoFrame::blank(4, 4, 123).unwrap();
+        unpack(&mut frame, &y, 5, &uv, 6);
+        assert_eq!(frame.y, (0..16).collect::<Vec<_>>());
+        assert_eq!(frame.u, [21, 22, 21, 22, 23, 24, 23, 24]);
+        assert_eq!(frame.v, [31, 32, 31, 32, 33, 34, 33, 34]);
+        assert_eq!(frame.pts_90khz, 123);
+    }
 
     #[test]
     fn conversion_reuses_storage_and_preserves_rounded_chroma_and_pts() {

@@ -383,6 +383,10 @@ pub fn preview_pixel_buffer(
             std::slice::from_raw_parts(uv_ptr, stride_uv * rows_uv),
         )
     };
+    if !ten_bit && output_w == w {
+        crate::nv12::unpack(&mut frame, source_y, stride_y, source_uv, stride_uv);
+        return Ok(frame);
+    }
     let sample = |line: &[u8], i: usize| match bytes {
         2 => {
             let word = u16::from_le_bytes([line[2 * i], line[2 * i + 1]]);
@@ -401,12 +405,8 @@ pub fn preview_pixel_buffer(
         };
         let chroma = &source_uv[uv_row * stride_uv..];
         let out = row * output_w;
-        if bytes == 1 && output_w == w {
-            frame.y[out..][..w].copy_from_slice(&luma[..w]);
-        } else {
-            for (x, &input) in columns.iter().enumerate() {
-                frame.y[out + x] = sample(luma, input);
-            }
+        for (x, &input) in columns.iter().enumerate() {
+            frame.y[out + x] = sample(luma, input);
         }
         for (x, &input) in columns.iter().step_by(2).enumerate() {
             let input = input & !1;

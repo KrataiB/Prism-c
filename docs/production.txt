@@ -35,7 +35,7 @@ The multi-pass encoder may miss real-time deadlines. Measure before deployment.
   studio225       225,000        168 + 25         272,874         130.97952
   studio          250,000        184 + 25         298,962         143.50176
 
-These are calculated media budgets for 1,390-byte fragments, interleaved G8
+These are the fixed per-row Sender budgets for 1,390-byte fragments, interleaved G8
 parity and 68 bytes of Prism, authentication and UDP/IPv4 overhead per packet.
 Exclude Ethernet, feedback, audio and control. Recalculate for other MTUs.
 A 150 Mbps media ceiling includes repairs. The pacer separately limits bursts
@@ -56,9 +56,15 @@ Preview uses the original clock at 3000 ticks per picture. Measure encoder
 feedback to decoded IDR under 80 ms, and mean SSIM-Y no more than 0.01
 below the matched x264 or x265 veryfast, zerolatency reference. Check more
 than the synthetic scenes on the intended cameras before deployment.
-The Studio publisher tries a per-strip quantizer hint and valid codestream
-padding before falling back to full rate allocation. Its quality job uses
-this path at both budgets.
+Publisher::send_studio estimates detail on sampled rows and redistributes
+the same total coded bytes across strips. This can change the fragment and
+parity counts above. Each session checks its actual wire cost before sending.
+The publisher replaces a 4x4 block with its rounded mean only when all
+samples are within three code values of each other. This lossy step applies
+to private copies of all three planes. The encoder tries the previous
+strip quantizer with Annex H weights and codestream padding before falling
+back to full rate allocation. The quality job uses this path at both budgets
+and compares the output against the original, unfiltered pictures.
 
 Efficient uses prism-hw HwEncoderConfig::efficient_1080p60(25..50 Mbps),
 HEVC 4:2:2 and CodecKind::External. The argument is an integer encoder target.
@@ -92,7 +98,8 @@ A missing job or failed gate leaves the affected capability unqualified.
                 32 packets. Relay time is included and its CPU is excluded.
                 Repeat on a physical lab link before qualification.
   interop       Prepared prism-hardware runner with FFmpeg, ffprobe,
-                libx264 and libx265. Both software directions are required.
+                libx264 and libx265. Push CI also requires both software
+                codecs on Ubuntu with an isolated FFmpeg executable.
   hardware      Same runner. Require real AVC, HEVC and preview output,
                 independent decode, SSIM and forced IDR recovery. On macOS
                 Require the 4K format probe and sustained 1080p60 and 4K60
